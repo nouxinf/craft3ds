@@ -1,0 +1,532 @@
+//! Chunk storage, lighting and block access.
+//!
+//! Layout: a chunk is 16x16 columns of 128 blocks. Blocks are stored as 8-bit
+//! indices into a per-chunk palette, so a full chunk costs 32 KB of block data
+//! plus two 16 KB nibble light arrays: 64 KB, which is what makes a 6-chunk
+//! render distance fit in the old 3DS's 64 MB application memory.
+//!
+//! Index order is `y * 256 + z * 16 + x`, so a horizontal slice is contiguous
+//! and the vertical column walk used by lighting stays in one cache line group.
+
+use crate::blocks::{self, b};
+use std::collections::HashMap;
+
+pub const CHUNK_W: usize = 16;
+pub const CHUNK_H: usize = 128;
+pub const CHUNK_AREA: usize = CHUNK_W * CHUNK_W;
+pub const CHUNK_VOL: usize = CHUNK_AREA * CHUNK_H;
+pub const SECTIONS: usize = CHUNK_H / 16;
+pub const SECTION_VOL: usize = 16 * 16 * 16;
+/// Beta 1.8 sea level.
+pub const SEA_LEVEL: i32 = 63;
+
+#[inline]
+pub fn block_index(x: usize, y: usize, z: usize) -> usize {
+    y * CHUNK_AREA + z * CHUNK_W + x
+}
+
+#[inline]
+fn nibble_get(arr: &[u8], i: usize) -> u8 {
+    let byte = arr[i >> 1];
+    if i & 1 == 0 {
+        byte & 0x0F
+    } else {
+        byte >> 4
+    }
+}
+
+#[inline]
+fn nibble_set(arr: &mut [u8], i: usize, v: u8) {
+    let v = v & 0x0F;
+    let byte = &mut arr[i >> 1];
+    if i & 1 == 0 {
+        *byte = (*byte & 0xF0) | v;
+    } else {
+        *byte = (*byte & 0x0F) | (v << 4);
+    }
+}
+
+pub struct Chunk {
+    pub cx: i32,
+    pub cz: i32,
+    blocks: Vec<u8>,
+    palette: Vec<u16>,
+    sky: Vec<u8>,
+    block_light: Vec<u8>,
+    /// Highest non-air block per column, used for sky light and spawning.
+    pub height: [u8; CHUNK_AREA],
+    /// Set when the mesh must be rebuilt.
+    pub dirty: bool,
+    /// Set when the chunk has been modified since generation (for saving).
+    pub modified: bool,
+    pub generated: bool,
+    /// Count of non-air blocks, used to skip empty sections quickly.
+    pub non_air: u32,
+}
+
+impl Chunk {
+    pub fn new(cx: i32, cz: i32) -> Chunk {
+        let mut palette = Vec::with_capacity(16);
+        palette.push(b::AIR);
+        Chunk {
+            cx,
+            cz,
+            blocks: vec![0; CHUNK_VOL],
+            palette,
+            sky: vec![0; CHUNK_VOL / 2],
+            block_light: vec![0; CHUNK_VOL / 2],
+            height: [0; CHUNK_AREA],
+            dirty: true,
+            modified: false,
+            generated: false,
+            non_air: 0,
+        }
+    }
+
+    #[inline]
+    fn palette_index(&mut self, block: u16) -> u8 {
+        if let Some(i) = self.palette.iter().position(|&p| p == block) {
+            return i as u8;
+        }
+        if self.palette.len() >= 256 {
+            // Cannot happen with the shipped block set (well under 100 types per
+            // chunk), but never corrupt the world if it somehow does.
+            debug_assert!(false, "chunk palette overflow");
+            return 0;
+        }
+        self.palette.push(block);
+        (self.palette.len() - 1) as u8
+    }
+
+    #[inline]
+    pub fn get(&self, x: usize, y: usize, z: usize) -> u16 {
+        let i = block_index(x, y, z);
+        self.palette[self.blocks[i] as usize]
+    }
+
+    #[inline]
+    pub fn set(&mut self, x: usize, y: usize, z: usize, block: u16) {
+        let i = block_index(x, y, z);
+        let idx = self.palette_index(block);
+        let old = self.blocks[i];
+        if old == idx {
+            return;
+        }
+        let was_air = self.palette[old as usize] == b::AIR;
+        let is_air = block == b::AIR;
+        if was_air && !is_air {
+            self.non_air += 1;
+        } else if !was_air && is_air {
+            self.non_air = self.non_air.saturating_sub(1);
+        }
+        self.blocks[i] = idx;
+        // Keep the heightmap current for sky light and spawn search.
+        if is_air {
+            if self.height[z * CHUNK_W + x] as usize <= y {
+                let mut ny = y;
+                while ny > 0 {
+                    ny -= 1;
+                    if self.get(x, ny, z) != b::AIR {
+                        break;
+                    }
+                }
+                self.height[z * CHUNK_W + x] = ny as u8;
+            }
+        } else if y > self.height[z * CHUNK_W + x] as usize {
+            self.height[z * CHUNK_W + x] = y as u8;
+        }
+        self.dirty = true;
+        self.modified = true;
+    }
+
+    #[inline]
+    pub fn sky_light(&self, x: usize, y: usize, z: usize) -> u8 {
+        nibble_get(&self.sky, block_index(x, y, z))
+    }
+    #[inline]
+    pub fn set_sky_light(&mut self, x: usize, y: usize, z: usize, v: u8) {
+        nibble_set(&mut self.sky, block_index(x, y, z), v);
+    }
+    #[inline]
+    pub fn block_light(&self, x: usize, y: usize, z: usize) -> u8 {
+        nibble_get(&self.block_light, block_index(x, y, z))
+    }
+    #[inline]
+    pub fn set_block_light(&mut self, x: usize, y: usize, z: usize, v: u8) {
+        nibble_set(&mut self.block_light, block_index(x, y, z), v);
+    }
+
+    /// Light actually used by the mesher: the brighter of the two channels.
+    #[inline]
+    pub fn max_light(&self, x: usize, y: usize, z: usize) -> u8 {
+        self.sky_light(x, y, z).max(self.block_light(x, y, z))
+    }
+
+    /// Highest non-air block in a column, or 0.
+    pub fn height_at(&self, x: usize, z: usize) -> i32 {
+        self.height[z * CHUNK_W + x] as i32
+    }
+
+    pub fn recalc_height(&mut self) {
+        for z in 0..CHUNK_W {
+            for x in 0..CHUNK_W {
+                let mut y = CHUNK_H - 1;
+                loop {
+                    if self.get(x, y, z) != b::AIR {
+                        break;
+                    }
+                    if y == 0 {
+                        break;
+                    }
+                    y -= 1;
+                }
+                self.height[z * CHUNK_W + x] = y as u8;
+            }
+        }
+    }
+
+    /// Serialise to bytes: palette, block indices and both light layers.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + self.palette.len() * 2 + CHUNK_VOL * 3 / 2);
+        out.extend_from_slice(&(self.palette.len() as u16).to_le_bytes());
+        for p in &self.palette {
+            out.extend_from_slice(&p.to_le_bytes());
+        }
+        out.extend_from_slice(&self.blocks);
+        out.extend_from_slice(&self.sky);
+        out.extend_from_slice(&self.block_light);
+        out
+    }
+
+    pub fn from_bytes(cx: i32, cz: i32, data: &[u8]) -> Option<Chunk> {
+        if data.len() < 2 {
+            return None;
+        }
+        let plen = u16::from_le_bytes([data[0], data[1]]) as usize;
+        let expect = 2 + plen * 2 + CHUNK_VOL + CHUNK_VOL / 2 + CHUNK_VOL / 2;
+        if data.len() != expect || plen == 0 || plen > 256 {
+            return None;
+        }
+        let mut palette = Vec::with_capacity(plen);
+        for i in 0..plen {
+            let o = 2 + i * 2;
+            palette.push(u16::from_le_bytes([data[o], data[o + 1]]));
+        }
+        let o = 2 + plen * 2;
+        let blocks = data[o..o + CHUNK_VOL].to_vec();
+        let sky = data[o + CHUNK_VOL..o + CHUNK_VOL + CHUNK_VOL / 2].to_vec();
+        let block_light =
+            data[o + CHUNK_VOL + CHUNK_VOL / 2..o + CHUNK_VOL * 2].to_vec();
+        let mut c = Chunk {
+            cx,
+            cz,
+            blocks,
+            palette,
+            sky,
+            block_light,
+            height: [0; CHUNK_AREA],
+            dirty: true,
+            modified: false,
+            generated: true,
+            non_air: 0,
+        };
+        c.recalc_height();
+        for i in 0..CHUNK_VOL {
+            if c.palette[c.blocks[i] as usize] != b::AIR {
+                c.non_air += 1;
+            }
+        }
+        Some(c)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ChunkPos(pub i32, pub i32);
+
+impl ChunkPos {
+    #[inline]
+    pub fn from_block(x: i32, z: i32) -> ChunkPos {
+        ChunkPos(x >> 4, z >> 4)
+    }
+}
+
+pub struct World {
+    pub chunks: HashMap<ChunkPos, Chunk>,
+    pub seed: u64,
+}
+
+impl World {
+    pub fn new(seed: u64) -> World {
+        World {
+            chunks: HashMap::new(),
+            seed,
+        }
+    }
+
+    pub fn chunk(&self, pos: ChunkPos) -> Option<&Chunk> {
+        self.chunks.get(&pos)
+    }
+
+    pub fn chunk_mut(&mut self, pos: ChunkPos) -> Option<&mut Chunk> {
+        self.chunks.get_mut(&pos)
+    }
+
+    pub fn insert_chunk(&mut self, chunk: Chunk) {
+        self.chunks.insert(ChunkPos(chunk.cx, chunk.cz), chunk);
+    }
+
+    /// Block at world coordinates. Unloaded columns read as air.
+    #[inline]
+    pub fn get_block(&self, x: i32, y: i32, z: i32) -> u16 {
+        if y < 0 || y >= CHUNK_H as i32 {
+            return b::AIR;
+        }
+        let pos = ChunkPos::from_block(x, z);
+        match self.chunks.get(&pos) {
+            Some(c) => c.get((x & 15) as usize, y as usize, (z & 15) as usize),
+            None => b::AIR,
+        }
+    }
+
+    pub fn is_loaded(&self, x: i32, z: i32) -> bool {
+        self.chunks.contains_key(&ChunkPos::from_block(x, z))
+    }
+
+    #[inline]
+    pub fn sky_light(&self, x: i32, y: i32, z: i32) -> u8 {
+        if y < 0 || y >= CHUNK_H as i32 {
+            return 0;
+        }
+        match self.chunks.get(&ChunkPos::from_block(x, z)) {
+            Some(c) => c.sky_light((x & 15) as usize, y as usize, (z & 15) as usize),
+            // Unloaded neighbours read as fully lit so chunk borders do not
+            // look like a dark wall while the world streams in.
+            None => 15,
+        }
+    }
+
+    #[inline]
+    pub fn block_light(&self, x: i32, y: i32, z: i32) -> u8 {
+        if y < 0 || y >= CHUNK_H as i32 {
+            return 0;
+        }
+        match self.chunks.get(&ChunkPos::from_block(x, z)) {
+            Some(c) => c.block_light((x & 15) as usize, y as usize, (z & 15) as usize),
+            None => 0,
+        }
+    }
+
+    /// Set a block. Returns true when the world actually changed.
+    pub fn set_block(&mut self, x: i32, y: i32, z: i32, block: u16) -> bool {
+        if y < 0 || y >= CHUNK_H as i32 {
+            return false;
+        }
+        let pos = ChunkPos::from_block(x, z);
+        let (lx, ly, lz) = ((x & 15) as usize, y as usize, (z & 15) as usize);
+        if let Some(c) = self.chunks.get_mut(&pos) {
+            let old = c.get(lx, ly, lz);
+            if old == block {
+                return false;
+            }
+            c.set(lx, ly, lz, block);
+            // Rebuild the neighbouring chunk when the edit sits on a border.
+            if lx == 0 {
+                self.mark_dirty(pos.0 - 1, pos.1);
+            }
+            if lx == 15 {
+                self.mark_dirty(pos.0 + 1, pos.1);
+            }
+            if lz == 0 {
+                self.mark_dirty(pos.0, pos.1 - 1);
+            }
+            if lz == 15 {
+                self.mark_dirty(pos.0, pos.1 + 1);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn mark_dirty(&mut self, cx: i32, cz: i32) {
+        if let Some(c) = self.chunks.get_mut(&ChunkPos(cx, cz)) {
+            c.dirty = true;
+        }
+    }
+
+    pub fn mark_all_dirty(&mut self) {
+        for c in self.chunks.values_mut() {
+            c.dirty = true;
+        }
+    }
+
+    /// Ground height at a column: the y of the topmost solid block.
+    pub fn surface_y(&self, x: i32, z: i32) -> Option<i32> {
+        let c = self.chunk(ChunkPos::from_block(x, z))?;
+        Some(c.height_at((x & 15) as usize, (z & 15) as usize))
+    }
+
+    /// Find the first air block above the surface that fits a 2-block tall
+    /// entity, for spawning.
+    pub fn spawn_y(&self, x: i32, z: i32) -> Option<i32> {
+        let h = self.surface_y(x, z)?;
+        let below = self.get_block(x, h, z);
+        if below == b::AIR || blocks::is_liquid(below) {
+            return None;
+        }
+        if self.get_block(x, h + 1, z) != b::AIR || self.get_block(x, h + 2, z) != b::AIR {
+            return None;
+        }
+        Some(h + 1)
+    }
+
+    pub fn unload(&mut self, pos: ChunkPos) -> Option<Chunk> {
+        self.chunks.remove(&pos)
+    }
+
+    pub fn loaded_count(&self) -> usize {
+        self.chunks.len()
+    }
+}
+
+/// Binary heap-free flood fill used by both light channels.
+pub struct LightQueue {
+    data: Vec<u32>,
+    head: usize,
+}
+
+impl LightQueue {
+    pub fn new() -> LightQueue {
+        LightQueue {
+            data: Vec::with_capacity(1024),
+            head: 0,
+        }
+    }
+    pub fn clear(&mut self) {
+        self.data.clear();
+        self.head = 0;
+    }
+    pub fn push(&mut self, packed: u32) {
+        self.data.push(packed);
+    }
+    pub fn pop(&mut self) -> Option<u32> {
+        if self.head < self.data.len() {
+            let v = self.data[self.head];
+            self.head += 1;
+            Some(v)
+        } else {
+            None
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.head >= self.data.len()
+    }
+}
+
+impl Default for LightQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[inline]
+pub fn pack_pos(x: usize, y: usize, z: usize) -> u32 {
+    (x as u32) | ((z as u32) << 5) | ((y as u32) << 10)
+}
+#[inline]
+pub fn unpack_pos(p: u32) -> (usize, usize, usize) {
+    ((p & 31) as usize, (p >> 10) as usize, ((p >> 5) & 31) as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_get_roundtrip() {
+        let mut c = Chunk::new(0, 0);
+        assert_eq!(c.get(0, 0, 0), b::AIR);
+        c.set(3, 70, 5, b::STONE);
+        assert_eq!(c.get(3, 70, 5), b::STONE);
+        assert_eq!(c.non_air, 1);
+        c.set(3, 70, 5, b::AIR);
+        assert_eq!(c.non_air, 0);
+    }
+
+    #[test]
+    fn heightmap_tracks_edits() {
+        let mut c = Chunk::new(0, 0);
+        c.set(2, 10, 2, b::STONE);
+        assert_eq!(c.height_at(2, 2), 10);
+        c.set(2, 10, 2, b::AIR);
+        assert_eq!(c.height_at(2, 2), 0);
+        c.set(2, 20, 2, b::DIRT);
+        c.set(2, 15, 2, b::DIRT);
+        assert_eq!(c.height_at(2, 2), 20);
+        c.set(2, 20, 2, b::AIR);
+        assert_eq!(c.height_at(2, 2), 15);
+    }
+
+    #[test]
+    fn palette_grows_but_stays_small() {
+        let mut c = Chunk::new(0, 0);
+        for (i, blk) in [b::STONE, b::DIRT, b::GRASS, b::SAND].iter().enumerate() {
+            c.set(i, 5, 0, *blk);
+        }
+        // 4 blocks + air
+        assert_eq!(c.palette.len(), 5);
+        assert_eq!(c.get(0, 5, 0), b::STONE);
+        assert_eq!(c.get(3, 5, 0), b::SAND);
+    }
+
+    #[test]
+    fn nibble_light_roundtrip() {
+        let mut c = Chunk::new(0, 0);
+        c.set_sky_light(1, 2, 3, 15);
+        c.set_sky_light(2, 2, 3, 7);
+        assert_eq!(c.sky_light(1, 2, 3), 15);
+        assert_eq!(c.sky_light(2, 2, 3), 7);
+        assert_eq!(c.sky_light(3, 2, 3), 0);
+        c.set_block_light(5, 5, 5, 12);
+        assert_eq!(c.max_light(5, 5, 5), 12);
+    }
+
+    #[test]
+    fn save_roundtrip() {
+        let mut c = Chunk::new(3, -2);
+        c.set(1, 64, 1, b::GRASS);
+        c.set(2, 64, 1, b::WATER);
+        c.set_sky_light(1, 64, 1, 9);
+        let bytes = c.to_bytes();
+        let d = Chunk::from_bytes(3, -2, &bytes).expect("parse");
+        assert_eq!(d.get(1, 64, 1), b::GRASS);
+        assert_eq!(d.get(2, 64, 1), b::WATER);
+        assert_eq!(d.sky_light(1, 64, 1), 9);
+        assert_eq!(d.height_at(1, 1), 64);
+    }
+
+    #[test]
+    fn world_coords_map_to_chunks() {
+        let mut w = World::new(1);
+        w.insert_chunk(Chunk::new(0, 0));
+        w.insert_chunk(Chunk::new(-1, 0));
+        assert!(w.set_block(15, 30, 15, b::STONE));
+        assert!(w.set_block(-1, 30, 0, b::DIRT));
+        assert_eq!(w.get_block(15, 30, 15), b::STONE);
+        assert_eq!(w.get_block(-1, 30, 0), b::DIRT);
+        assert_eq!(w.get_block(500, 30, 500), b::AIR);
+        // out of range y is air
+        assert_eq!(w.get_block(15, -5, 15), b::AIR);
+        assert_eq!(w.get_block(15, 200, 15), b::AIR);
+    }
+
+    #[test]
+    fn edits_mark_neighbour_borders_dirty() {
+        let mut w = World::new(1);
+        w.insert_chunk(Chunk::new(0, 0));
+        w.insert_chunk(Chunk::new(1, 0));
+        w.chunk_mut(ChunkPos(1, 0)).unwrap().dirty = false;
+        w.set_block(15, 10, 3, b::STONE);
+        assert!(w.chunk(ChunkPos(1, 0)).unwrap().dirty);
+    }
+}

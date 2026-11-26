@@ -1,0 +1,9 @@
+[package]
+name = "assetgen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bakes texture atlases, fonts and sound effects for craft3ds"
+
+[dependencies]
+craft_core = { path = "../craft_core" }

@@ -1,0 +1,32 @@
+; craft3ds flat vertex shader: float positions, used for the 2D interface and for
+; solid-colour entity boxes. Unlike the terrain shader this takes full float
+; coordinates (the interface is 400x240, which does not fit in a byte).
+
+.fvec proj[4]
+.fvec texscale          ; (1, 1, 1, 1); integer attributes arrive already normalised
+
+.constf kconst(0.0, 1.0, 0.0, 0.0)
+.alias ones kconst.yyyy
+
+.out outpos position
+.out outtex0 texcoord0
+.out outclr color
+
+.alias inpos v0
+.alias inuv v1
+.alias inclr v2
+
+.proc main
+	mov r0.xyz, inpos
+	mov r0.w, ones
+
+	dp4 outpos.x, proj[0], r0
+	dp4 outpos.y, proj[1], r0
+	dp4 outpos.z, proj[2], r0
+	dp4 outpos.w, proj[3], r0
+
+	mov outtex0, inuv
+	mov outclr, inclr
+
+	end
+.end

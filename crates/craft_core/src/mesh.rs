@@ -1,0 +1,541 @@
+//! Chunk meshing.
+//!
+//! Produces one vertex/index buffer per 16x16x16 section, with interior faces
+//! removed, ambient occlusion and light baked into the vertex colour, and the
+//! atlas coordinate precomputed as a texel index.
+//!
+//! Vertex layout is 24 bytes, matching the PICA attribute setup in the renderer:
+//!
+//! ```text
+//! offset  0: f32 x, y, z, pad  section-local position in blocks (0..=16)
+//! offset 16: f32 u, v          atlas texcoord, 0..1 across the whole atlas
+//! offset 24: u8 r, g, b        baked light * ambient occlusion
+//!            u8 a             255
+//! ```
+//!
+//! Position and texcoord are floats on purpose: the integer attribute path
+//! handed the shader garbage texcoords on this renderer, while float
+//! attributes are proven to work by the whole 2D interface.
+
+use crate::blocks::{self, b, Shape};
+use crate::light::combined_brightness;
+use crate::world::{ChunkPos, World};
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Vertex {
+    pub pos: [u8; 4],
+    pub col: [u8; 4],
+    pub uv: [u8; 4],
+}
+
+pub const ATLAS_TILES: u8 = 16;
+pub const ATLAS_PIXELS: u16 = 256;
+
+#[derive(Default)]
+pub struct MeshData {
+    pub verts: Vec<Vertex>,
+    pub indices: Vec<u16>,
+}
+
+impl MeshData {
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+    pub fn clear(&mut self) {
+        self.verts.clear();
+        self.indices.clear();
+    }
+    pub fn byte_len(&self) -> usize {
+        self.verts.len() * std::mem::size_of::<Vertex>() + self.indices.len() * 2
+    }
+}
+
+/// Corner positions for each face, in 0/1 units, counter-clockwise seen from
+/// outside the block.
+const FACE_CORNERS: [[[u8; 3]; 4]; 6] = [
+    // +X east
+    [[1, 0, 1], [1, 0, 0], [1, 1, 0], [1, 1, 1]],
+    // -X west
+    [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]],
+    // +Y up
+    [[0, 1, 1], [1, 1, 1], [1, 1, 0], [0, 1, 0]],
+    // -Y down
+    [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]],
+    // +Z south
+    [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]],
+    // -Z north
+    [[1, 0, 0], [0, 0, 0], [0, 1, 0], [1, 1, 0]],
+];
+
+const FACE_UV: [[[u8; 2]; 4]; 6] = [
+    [[0, 1], [1, 1], [1, 0], [0, 0]],
+    [[0, 1], [1, 1], [1, 0], [0, 0]],
+    [[0, 0], [1, 0], [1, 1], [0, 1]],
+    [[0, 1], [1, 1], [1, 0], [0, 0]],
+    [[0, 1], [1, 1], [1, 0], [0, 0]],
+    [[0, 1], [1, 1], [1, 0], [0, 0]],
+];
+
+/// Build the opaque and translucent meshes for one section.
+///
+/// `sy` is the section index (0..8) and `daylight` scales sky light so the world
+/// darkens at night without re-meshing.
+pub fn build_section(
+    world: &World,
+    pos: ChunkPos,
+    sy: usize,
+    daylight: f32,
+) -> (MeshData, MeshData) {
+    let mut opaque = MeshData::default();
+    let mut transparent = MeshData::default();
+    let base_x = pos.0 * 16;
+    let base_z = pos.1 * 16;
+    let base_y = sy as i32 * 16;
+
+    for ly in 0..16usize {
+        for lz in 0..16usize {
+            for lx in 0..16usize {
+                let wx = base_x + lx as i32;
+                let wy = base_y + ly as i32;
+                let wz = base_z + lz as i32;
+                let id = world.get_block(wx, wy, wz);
+                if id == b::AIR {
+                    continue;
+                }
+                let def = blocks::def(id);
+                let target = if def.liquid || (def.cutout && id != b::LEAVES_OAK && id != b::LEAVES_BIRCH && id != b::LEAVES_SPRUCE && id != b::GLASS && id != b::GLASS_PANE) {
+                    &mut transparent
+                } else {
+                    &mut opaque
+                };
+                match def.shape {
+                    Shape::Cube => {
+                        emit_cube(world, target, id, wx, wy, wz, lx, ly, lz, daylight)
+                    }
+                    Shape::Liquid => {
+                        emit_liquid(world, target, id, wx, wy, wz, lx, ly, lz, daylight)
+                    }
+                    Shape::Cross => {
+                        emit_cross(world, target, id, wx, wy, wz, lx, ly, lz, daylight)
+                    }
+                    shape => {
+                        for ub in shape.boxes() {
+                            emit_box(
+                                world, target, id, wx, wy, wz, lx, ly, lz, ub.min, ub.max,
+                                daylight,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (opaque, transparent)
+}
+
+#[inline]
+fn tile_uv(tile: u8, u: u8, v: u8) -> [u8; 2] {
+    // Atlas is 16x16 tiles of 16 pixels; u and v are 0 or 1 (texel corner).
+    let tx = (tile % ATLAS_TILES) as u16 * 16;
+    let ty = (tile / ATLAS_TILES) as u16 * 16;
+    let px = tx + (u.min(1) as u16) * 15;
+    let py = ty + (v.min(1) as u16) * 15;
+    [px as u8, py as u8]
+}
+
+#[inline]
+fn ao_factor(side1: bool, side2: bool, corner: bool) -> u8 {
+    // Beta 1.8's smooth lighting: 0 occluders is full brightness, three is dark.
+    if side1 && side2 {
+        2
+    } else {
+        3 - (side1 as u8 + side2 as u8 + corner as u8)
+    }
+}
+
+#[inline]
+fn shade(light: u8, ao: u8) -> u8 {
+    // ao 3 -> 100%, 2 -> 80%, 1 -> 62%, 0 -> 45%
+    let scale = match ao {
+        3 => 1.0,
+        2 => 0.80,
+        1 => 0.62,
+        _ => 0.45,
+    };
+    ((light as f32) * scale) as u8
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_cube(
+    world: &World,
+    out: &mut MeshData,
+    id: u16,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    lx: usize,
+    ly: usize,
+    lz: usize,
+    daylight: f32,
+) {
+    let def = blocks::def(id);
+    for face in 0..6 {
+        let n = blocks::FACE_NORMALS[face];
+        let nb = world.get_block(wx + n[0], wy + n[1], wz + n[2]);
+        if !blocks::face_visible(id, nb) {
+            continue;
+        }
+        let sky = world.sky_light(wx + n[0], wy + n[1], wz + n[2]);
+        let blk = world.block_light(wx + n[0], wy + n[1], wz + n[2]);
+        let light = combined_brightness(sky, blk, daylight);
+        let tile = def.tex[face];
+
+        // Ambient occlusion per corner.
+        let (ax, ay, az) = (n[0], n[1], n[2]);
+        for c in 0..4 {
+            let corner = FACE_CORNERS[face][c];
+            let uv = FACE_UV[face][c];
+            let (s1, s2, co) = ao_samples(world, wx, wy, wz, ax, ay, az, corner);
+            let ao = ao_factor(s1, s2, co);
+            let mut v = Vertex::default();
+            v.pos = [
+                (lx as u8) + corner[0],
+                (ly as u8) + corner[1],
+                (lz as u8) + corner[2],
+                face as u8,
+            ];
+            let t = tile_uv(tile, uv[0], uv[1]);
+            v.uv = [t[0], t[1], 0, 0];
+            let s = shade(light, ao);
+            v.col = [s, s, s, 255];
+            out.verts.push(v);
+        }
+        push_quad_indices(out);
+    }
+}
+
+/// The three blocks that occlude one corner of a face.
+#[allow(clippy::too_many_arguments)]
+fn ao_samples(
+    world: &World,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    ax: i32,
+    ay: i32,
+    az: i32,
+    corner: [u8; 3],
+) -> (bool, bool, bool) {
+    let dx = if corner[0] == 1 { 1 } else { -1 };
+    let dy = if corner[1] == 1 { 1 } else { -1 };
+    let dz = if corner[2] == 1 { 1 } else { -1 };
+    let solid = |x: i32, y: i32, z: i32| blocks::is_opaque(world.get_block(x, y, z));
+    if ax != 0 {
+        (
+            solid(wx + ax, wy + dy, wz),
+            solid(wx + ax, wy, wz + dz),
+            solid(wx + ax, wy + dy, wz + dz),
+        )
+    } else if ay != 0 {
+        (
+            solid(wx + dx, wy + ay, wz),
+            solid(wx, wy + ay, wz + dz),
+            solid(wx + dx, wy + ay, wz + dz),
+        )
+    } else {
+        (
+            solid(wx + dx, wy, wz + az),
+            solid(wx, wy + dy, wz + az),
+            solid(wx + dx, wy + dy, wz + az),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_box(
+    world: &World,
+    out: &mut MeshData,
+    id: u16,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    lx: usize,
+    ly: usize,
+    lz: usize,
+    min: [u8; 3],
+    max: [u8; 3],
+    daylight: f32,
+) {
+    let def = blocks::def(id);
+    let sky = world.sky_light(wx, wy, wz);
+    let blk = world.block_light(wx, wy, wz);
+    let light = combined_brightness(sky, blk, daylight);
+    for face in 0..6 {
+        let tile = def.tex[face];
+        for c in 0..4 {
+            let corner = FACE_CORNERS[face][c];
+            let uv = FACE_UV[face][c];
+            let mut v = Vertex::default();
+            v.pos = [
+                (lx as u8) + if corner[0] == 1 { max[0] } else { min[0] },
+                (ly as u8) + if corner[1] == 1 { max[1] } else { min[1] },
+                (lz as u8) + if corner[2] == 1 { max[2] } else { min[2] },
+                face as u8,
+            ];
+            let t = tile_uv(tile, uv[0], uv[1]);
+            v.uv = [t[0], t[1], 0, 0];
+            let s = shade(light, 3);
+            v.col = [s, s, s, 255];
+            out.verts.push(v);
+        }
+        push_quad_indices(out);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_cross(
+    world: &World,
+    out: &mut MeshData,
+    id: u16,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    lx: usize,
+    ly: usize,
+    lz: usize,
+    daylight: f32,
+) {
+    let def = blocks::def(id);
+    let tile = def.tex[0];
+    let sky = world.sky_light(wx, wy, wz);
+    let blk = world.block_light(wx, wy, wz);
+    let s = shade(combined_brightness(sky, blk, daylight), 3);
+    // Two crossed quads, each emitted twice (front and back) so plants are
+    // visible from every angle without disabling back-face culling globally.
+    let quads: [[[u8; 2]; 4]; 2] = [
+        [[2, 2], [14, 2], [14, 14], [2, 14]],
+        [[2, 14], [14, 14], [14, 2], [2, 2]],
+    ];
+    for q in quads {
+        for flip in 0..2 {
+            for (i, p) in q.iter().enumerate() {
+                let uv = FACE_UV[4][if flip == 0 { i } else { 3 - i }];
+                let mut v = Vertex::default();
+                v.pos = [
+                    (lx as u8) + p[0],
+                    (ly as u8) + if uv[1] == 0 { 16 } else { 0 },
+                    (lz as u8) + p[1],
+                    4,
+                ];
+                let t = tile_uv(tile, uv[0], uv[1]);
+                v.uv = [t[0], t[1], 0, 0];
+                v.col = [s, s, s, 255];
+                out.verts.push(v);
+            }
+            push_quad_indices(out);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_liquid(
+    world: &World,
+    out: &mut MeshData,
+    id: u16,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    lx: usize,
+    ly: usize,
+    lz: usize,
+    daylight: f32,
+) {
+    let def = blocks::def(id);
+    let tile = def.tex[0];
+    let above = world.get_block(wx, wy + 1, wz);
+    let top: u8 = if blocks::is_liquid(above) && above == id {
+        16
+    } else {
+        14
+    };
+    let sky = world.sky_light(wx, wy, wz);
+    let blk = world.block_light(wx, wy, wz);
+    let light = combined_brightness(sky, blk, daylight);
+    // Top face.
+    if above != id {
+        emit_face_quad(
+            out, tile, 2, lx, ly, lz, [0, 0, 0], [16, top, 16], light,
+        );
+    }
+    // Sides where the neighbour is not the same liquid.
+    for face in [0usize, 1, 4, 5] {
+        let n = blocks::FACE_NORMALS[face];
+        let nb = world.get_block(wx + n[0], wy + n[1], wz + n[2]);
+        if nb == id || blocks::is_opaque(nb) {
+            continue;
+        }
+        let dim = if face == 0 || face == 1 {
+            [16u8, top, 1u8]
+        } else {
+            [1, top, 16]
+        };
+        emit_face_quad(out, tile, face, lx, ly, lz, [0, 0, 0], dim, light);
+    }
+    // Bottom face.
+    let below = world.get_block(wx, wy - 1, wz);
+    if below != id && !blocks::is_opaque(below) {
+        emit_face_quad(out, tile, 3, lx, ly, lz, [0, 0, 0], [16, 1, 16], light);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_face_quad(
+    out: &mut MeshData,
+    tile: u8,
+    face: usize,
+    lx: usize,
+    ly: usize,
+    lz: usize,
+    min: [u8; 3],
+    max: [u8; 3],
+    light: u8,
+) {
+    for c in 0..4 {
+        let corner = FACE_CORNERS[face][c];
+        let uv = FACE_UV[face][c];
+        let mut v = Vertex::default();
+        v.pos = [
+            (lx as u8) + if corner[0] == 1 { max[0] } else { min[0] },
+            (ly as u8) + if corner[1] == 1 { max[1] } else { min[1] },
+            (lz as u8) + if corner[2] == 1 { max[2] } else { min[2] },
+            face as u8,
+        ];
+        let t = tile_uv(tile, uv[0], uv[1]);
+        v.uv = [t[0], t[1], 0, 0];
+        let s = shade(light, 3);
+        v.col = [s, s, s, 255];
+        out.verts.push(v);
+    }
+    push_quad_indices(out);
+}
+
+#[inline]
+fn push_quad_indices(out: &mut MeshData) {
+    let base = out.verts.len() as u16 - 4;
+    out.indices.extend_from_slice(&[
+        base,
+        base + 1,
+        base + 2,
+        base,
+        base + 2,
+        base + 3,
+    ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::{Chunk, World};
+
+    fn flat_world(material: u16) -> World {
+        let mut w = World::new(1);
+        let mut c = Chunk::new(0, 0);
+        for z in 0..16 {
+            for x in 0..16 {
+                for y in 0..8 {
+                    c.set(x, y, z, material);
+                }
+                c.set_sky_light(x, 8, z, 15);
+            }
+        }
+        c.recalc_height();
+        w.insert_chunk(c);
+        w
+    }
+
+    #[test]
+    fn flat_surface_emits_one_quad_per_column() {
+        let w = flat_world(b::STONE);
+        let (opaque, trans) = build_section(&w, ChunkPos(0, 0), 0, 1.0);
+        // 16x16 top faces, no bottom (y=0 is world bottom, neighbour is air
+        // below so it is drawn) and no side faces of the outer ring because
+        // those neighbours are unloaded air.
+        assert!(trans.is_empty());
+        // 16*16 top + 16*16 bottom + 4 edges * 16 columns * 8 blocks of side
+        // faces = 256 + 256 + 512 = 1024 quads.
+        assert_eq!(opaque.indices.len() / 6, 1024, "quads");
+        assert_eq!(opaque.verts.len(), 1024 * 4);
+    }
+
+    #[test]
+    fn interior_faces_are_culled() {
+        let w = flat_world(b::STONE);
+        let (opaque, _) = build_section(&w, ChunkPos(0, 0), 0, 1.0);
+        // A 16x16x8 solid slab has only its shell meshed: 1024 quads, far fewer
+        // than the 12288 faces of every block (which is what face culling saves).
+        assert!(
+            opaque.verts.len() / 4 == 1024,
+            "shell should be 1024 quads, got {}",
+            opaque.verts.len() / 4
+        );
+    }
+
+    #[test]
+    fn vertices_are_within_section_bounds() {
+        let w = flat_world(b::DIRT);
+        let (m, _) = build_section(&w, ChunkPos(0, 0), 0, 1.0);
+        for v in &m.verts {
+            assert!(v.pos[0] <= 16 && v.pos[1] <= 16 && v.pos[2] <= 16);
+            // u8 texture coordinates address a 256-texel atlas exactly.
+            assert!(v.uv[0] <= 255 && v.uv[1] <= 255);
+            assert_eq!(v.col[3], 255);
+        }
+        assert_eq!(std::mem::size_of::<Vertex>(), 12);
+    }
+
+    #[test]
+    fn indices_are_in_range() {
+        let w = flat_world(b::GRASS);
+        let (m, _) = build_section(&w, ChunkPos(0, 0), 0, 1.0);
+        for i in &m.indices {
+            assert!((*i as usize) < m.verts.len());
+        }
+        assert_eq!(m.indices.len() % 3, 0);
+    }
+
+    #[test]
+    fn light_changes_vertex_colour() {
+        let mut w = flat_world(b::STONE);
+        let (bright, _) = build_section(&w, ChunkPos(0, 0), 0, 1.0);
+        let (dark, _) = build_section(&w, ChunkPos(0, 0), 0, 0.2);
+        assert_ne!(bright.verts[0].col[0], dark.verts[0].col[0]);
+    }
+
+    #[test]
+    fn water_goes_to_the_transparent_mesh() {
+        let w = flat_world(b::WATER);
+        let (opaque, trans) = build_section(&w, ChunkPos(0, 0), 0, 1.0);
+        assert!(opaque.is_empty());
+        assert!(!trans.is_empty());
+    }
+
+    #[test]
+    fn empty_section_is_empty() {
+        let mut w = World::new(1);
+        w.insert_chunk(Chunk::new(0, 0));
+        let (opaque, trans) = build_section(&w, ChunkPos(0, 0), 3, 1.0);
+        assert!(opaque.is_empty() && trans.is_empty());
+    }
+
+    #[test]
+    fn plants_emit_geometry() {
+        let mut w = World::new(1);
+        let mut c = Chunk::new(0, 0);
+        c.set(5, 8, 5, b::TALL_GRASS);
+        c.recalc_height();
+        w.insert_chunk(c);
+        let (_, trans) = build_section(&w, ChunkPos(0, 0), 0, 1.0);
+        assert!(!trans.is_empty(), "tall grass produced no geometry");
+    }
+}

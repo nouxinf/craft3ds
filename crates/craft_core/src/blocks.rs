@@ -1,0 +1,658 @@
+//! Block and tile registry.
+//!
+//! Block ids and texture-tile slots are both produced by numbering macros from
+//! a single ordered list, so `craft_core` and the asset baker can never disagree
+//! about which tile belongs to which block face.
+//!
+//! The block set covers Minecraft Beta 1.8's building blocks, ores, plants,
+//! liquids and utility blocks. Where Beta 1.8 used metadata for variants (wood
+//! types, wool colours, slab halves) this port uses distinct ids instead: it is
+//! the same information, in a form that keeps the mesh and save code simple.
+
+#![allow(clippy::needless_range_loop)]
+
+/// Texture tile ids. `TILE_NAMES[i]` is the file stem the asset baker looks for
+/// and the procedural fallback it generates when no resource pack is supplied.
+macro_rules! tiles {
+    ( $( $id:ident => $name:literal ),* $(,)? ) => {
+        pub mod tile {
+            tiles!(@ids 0u8; $( $id ),*);
+        }
+        pub static TILE_NAMES: &[&str] = &[ $( $name ),* ];
+    };
+    (@ids $n:expr; $first:ident $(, $rest:ident )* ) => {
+        pub const $first: u8 = $n;
+        tiles!(@ids $n + 1u8; $( $rest ),*);
+    };
+    (@ids $n:expr;) => {
+        pub const COUNT: u8 = $n;
+    };
+}
+
+tiles! {
+    STONE => "stone",
+    COBBLESTONE => "cobblestone",
+    DIRT => "dirt",
+    GRASS_TOP => "grass_top",
+    GRASS_SIDE => "grass_side",
+    SAND => "sand",
+    GRAVEL => "gravel",
+    GOLD_ORE => "gold_ore",
+    IRON_ORE => "iron_ore",
+    COAL_ORE => "coal_ore",
+    DIAMOND_ORE => "diamond_ore",
+    REDSTONE_ORE => "redstone_ore",
+    LAPIS_ORE => "lapis_ore",
+    LOG_OAK => "log_oak",
+    LOG_OAK_TOP => "log_oak_top",
+    LOG_SPRUCE => "log_spruce",
+    LOG_SPRUCE_TOP => "log_spruce_top",
+    LOG_BIRCH => "log_birch",
+    LOG_BIRCH_TOP => "log_birch_top",
+    LEAVES_OAK => "leaves_oak",
+    LEAVES_SPRUCE => "leaves_spruce",
+    LEAVES_BIRCH => "leaves_birch",
+    GLASS => "glass",
+    LAPIS_BLOCK => "lapis_block",
+    SANDSTONE_TOP => "sandstone_top",
+    SANDSTONE_SIDE => "sandstone_side",
+    SANDSTONE_BOTTOM => "sandstone_bottom",
+    WOOL_WHITE => "wool_white",
+    WOOL_ORANGE => "wool_orange",
+    WOOL_MAGENTA => "wool_magenta",
+    WOOL_LIGHT_BLUE => "wool_light_blue",
+    WOOL_YELLOW => "wool_yellow",
+    WOOL_LIME => "wool_lime",
+    WOOL_PINK => "wool_pink",
+    WOOL_GRAY => "wool_gray",
+    WOOL_LIGHT_GRAY => "wool_light_gray",
+    WOOL_CYAN => "wool_cyan",
+    WOOL_PURPLE => "wool_purple",
+    WOOL_BLUE => "wool_blue",
+    WOOL_BROWN => "wool_brown",
+    WOOL_GREEN => "wool_green",
+    WOOL_RED => "wool_red",
+    WOOL_BLACK => "wool_black",
+    DANDELION => "dandelion",
+    ROSE => "rose",
+    BROWN_MUSHROOM => "brown_mushroom",
+    RED_MUSHROOM => "red_mushroom",
+    GOLD_BLOCK => "gold_block",
+    IRON_BLOCK => "iron_block",
+    DIAMOND_BLOCK => "diamond_block",
+    BRICK => "brick",
+    TNT_TOP => "tnt_top",
+    TNT_SIDE => "tnt_side",
+    TNT_BOTTOM => "tnt_bottom",
+    BOOKSHELF => "bookshelf",
+    MOSSY_COBBLESTONE => "mossy_cobblestone",
+    OBSIDIAN => "obsidian",
+    TORCH => "torch",
+    FIRE => "fire",
+    MOB_SPAWNER => "mob_spawner",
+    CHEST_TOP => "chest_top",
+    CHEST_SIDE => "chest_side",
+    CHEST_FRONT => "chest_front",
+    REDSTONE_WIRE => "redstone_wire",
+    CRAFTING_TABLE_TOP => "crafting_table_top",
+    CRAFTING_TABLE_SIDE => "crafting_table_side",
+    CRAFTING_TABLE_FRONT => "crafting_table_front",
+    WHEAT => "wheat",
+    FARMLAND => "farmland",
+    FURNACE_TOP => "furnace_top",
+    FURNACE_SIDE => "furnace_side",
+    FURNACE_FRONT => "furnace_front",
+    FURNACE_FRONT_LIT => "furnace_front_lit",
+    LADDER => "ladder",
+    RAIL => "rail",
+    LEVER => "lever",
+    REDSTONE_TORCH => "redstone_torch",
+    SNOW => "snow",
+    ICE => "ice",
+    CACTUS_TOP => "cactus_top",
+    CACTUS_SIDE => "cactus_side",
+    CACTUS_BOTTOM => "cactus_bottom",
+    CLAY => "clay",
+    SUGAR_CANE => "sugar_cane",
+    JUKEBOX_TOP => "jukebox_top",
+    JUKEBOX_SIDE => "jukebox_side",
+    FENCE => "fence",
+    PUMPKIN_TOP => "pumpkin_top",
+    PUMPKIN_SIDE => "pumpkin_side",
+    PUMPKIN_FACE => "pumpkin_face",
+    NETHERRACK => "netherrack",
+    SOUL_SAND => "soul_sand",
+    GLOWSTONE => "glowstone",
+    PORTAL => "portal",
+    CAKE_TOP => "cake_top",
+    CAKE_SIDE => "cake_side",
+    REPEATER => "repeater",
+    STONE_BRICKS => "stone_bricks",
+    MOSSY_STONE_BRICKS => "mossy_stone_bricks",
+    CRACKED_STONE_BRICKS => "cracked_stone_bricks",
+    MELON_TOP => "melon_top",
+    MELON_SIDE => "melon_side",
+    VINE => "vine",
+    IRON_BARS => "iron_bars",
+    GLASS_PANE => "glass_pane",
+    MUSHROOM_BLOCK_SKIN => "mushroom_block_skin",
+    MUSHROOM_BLOCK_INSIDE => "mushroom_block_inside",
+    TALL_GRASS => "tall_grass",
+    DEAD_BUSH => "dead_bush",
+    SAPLING_OAK => "sapling_oak",
+    SAPLING_SPRUCE => "sapling_spruce",
+    SAPLING_BIRCH => "sapling_birch",
+    DOOR_WOOD_UPPER => "door_wood_upper",
+    DOOR_WOOD_LOWER => "door_wood_lower",
+    DOOR_IRON_UPPER => "door_iron_upper",
+    DOOR_IRON_LOWER => "door_iron_lower",
+    PLANKS_OAK => "planks_oak",
+    PLANKS_SPRUCE => "planks_spruce",
+    PLANKS_BIRCH => "planks_birch",
+    BEDROCK => "bedrock",
+    WATER => "water",
+    LAVA => "lava",
+    SNOW_GRASS_SIDE => "snow_grass_side",
+}
+
+/// Item icons live in the same atlas, after the block tiles.
+macro_rules! itemtiles {
+    ( $( $id:ident => $name:literal ),* $(,)? ) => {
+        pub mod ic {
+            itemtiles!(@ids 0u8; $( $id ),*);
+        }
+        pub static ICON_NAMES: &[&str] = &[ $( $name ),* ];
+    };
+    (@ids $n:expr; $first:ident $(, $rest:ident )* ) => {
+        pub const $first: u8 = $n;
+        itemtiles!(@ids $n + 1u8; $( $rest ),*);
+    };
+    (@ids $n:expr;) => {
+        pub const COUNT: u8 = $n;
+    };
+}
+
+// Icon tile ids are relative to `tile::COUNT`.
+itemtiles! {
+    STICK => "item_stick",
+    COAL => "item_coal",
+    CHARCOAL => "item_charcoal",
+    DIAMOND => "item_diamond",
+    IRON_INGOT => "item_iron_ingot",
+    GOLD_INGOT => "item_gold_ingot",
+    REDSTONE => "item_redstone",
+    CLAY_BALL => "item_clay_ball",
+    BRICK_ITEM => "item_brick",
+    FLINT => "item_flint",
+    BOW => "item_bow",
+    ARROW => "item_arrow",
+    SWORD_WOOD => "item_sword_wood",
+    SWORD_STONE => "item_sword_stone",
+    SWORD_IRON => "item_sword_iron",
+    SWORD_GOLD => "item_sword_gold",
+    SWORD_DIAMOND => "item_sword_diamond",
+    PICK_WOOD => "item_pick_wood",
+    PICK_STONE => "item_pick_stone",
+    PICK_IRON => "item_pick_iron",
+    PICK_GOLD => "item_pick_gold",
+    PICK_DIAMOND => "item_pick_diamond",
+    AXE_WOOD => "item_axe_wood",
+    AXE_STONE => "item_axe_stone",
+    AXE_IRON => "item_axe_iron",
+    SHOVEL_WOOD => "item_shovel_wood",
+    SHOVEL_STONE => "item_shovel_stone",
+    SHOVEL_IRON => "item_shovel_iron",
+    SHOVEL_DIAMOND => "item_shovel_diamond",
+    HOE_WOOD => "item_hoe_wood",
+    HOE_STONE => "item_hoe_stone",
+    HOE_IRON => "item_hoe_iron",
+    APPLE => "item_apple",
+    BREAD => "item_bread",
+    PORKCHOP => "item_porkchop",
+    COOKED_PORKCHOP => "item_cooked_porkchop",
+    RAW_BEEF => "item_raw_beef",
+    STEAK => "item_steak",
+    RAW_CHICKEN => "item_raw_chicken",
+    COOKED_CHICKEN => "item_cooked_chicken",
+    ROTTEN_FLESH => "item_rotten_flesh",
+    MELON_SLICE => "item_melon_slice",
+    MUSHROOM_STEW => "item_mushroom_stew",
+    GOLDEN_APPLE => "item_golden_apple",
+    WHEAT_ITEM => "item_wheat",
+    SEEDS => "item_seeds",
+    BUCKET => "item_bucket",
+    BONE => "item_bone",
+    STRING => "item_string",
+    FEATHER => "item_feather",
+    GUNPOWDER => "item_gunpowder",
+    SLIMEBALL => "item_slimeball",
+    ENDER_PEARL => "item_ender_pearl",
+    LEATHER => "item_leather",
+}
+
+/// A cuboid in sixteenths of a block, used for collision and for rendering
+/// non-cube blocks.
+#[derive(Clone, Copy, Debug)]
+pub struct UBox {
+    pub min: [u8; 3],
+    pub max: [u8; 3],
+}
+
+const fn ub(min: [u8; 3], max: [u8; 3]) -> UBox {
+    UBox { min, max }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Shape {
+    /// Full cube.
+    Cube,
+    /// Two crossed quads (flowers, saplings, crops, tall grass).
+    Cross,
+    /// Lower half of a block.
+    SlabLower,
+    /// Upper half of a block.
+    SlabUpper,
+    /// Flowing/still liquid, rendered at 14/16 height.
+    Liquid,
+    /// Small post (torches, levers).
+    Post,
+    /// Thin centre pane (glass panes, iron bars).
+    Pane,
+    /// Fence: centre post plus two rails.
+    Fence,
+    /// Door: flat panel against one side.
+    Door,
+    /// Ladder/vine: flat panel flush with a wall.
+    WallPlate,
+    /// Cactus: full cube inset by one sixteenth.
+    Inset,
+}
+
+impl Shape {
+    /// Collision boxes in block-local units of 1/16.
+    pub fn boxes(self) -> &'static [UBox] {
+        const FULL: &[UBox] = &[ub([0, 0, 0], [16, 16, 16])];
+        const LOWER: &[UBox] = &[ub([0, 0, 0], [16, 8, 16])];
+        const UPPER: &[UBox] = &[ub([0, 8, 0], [16, 16, 16])];
+        const POST: &[UBox] = &[ub([6, 0, 6], [10, 10, 10])];
+        const PANE: &[UBox] = &[ub([7, 0, 0], [9, 16, 16])];
+        const FENCE: &[UBox] = &[ub([6, 0, 6], [10, 24, 10])];
+        const DOOR: &[UBox] = &[ub([0, 0, 0], [3, 16, 16])];
+        const PLATE: &[UBox] = &[ub([0, 0, 15], [16, 16, 16])];
+        const INSET: &[UBox] = &[ub([1, 0, 1], [15, 16, 15])];
+        const NONE: &[UBox] = &[];
+        match self {
+            Shape::Cube => FULL,
+            Shape::SlabLower => LOWER,
+            Shape::SlabUpper => UPPER,
+            Shape::Liquid => NONE,
+            Shape::Cross => NONE,
+            Shape::Post => POST,
+            Shape::Pane => PANE,
+            Shape::Fence => FENCE,
+            Shape::Door => DOOR,
+            Shape::WallPlate => PLATE,
+            Shape::Inset => INSET,
+        }
+    }
+
+    pub fn is_cube(self) -> bool {
+        matches!(self, Shape::Cube)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tool {
+    None,
+    Pickaxe,
+    Axe,
+    Shovel,
+    Shears,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Drop {
+    /// Drops itself.
+    SelfBlock,
+    /// Drops nothing (leaves without shears, glass, etc.).
+    Nothing,
+    /// Drops a specific block.
+    Block(u16),
+    /// Drops a specific item id (see `items`).
+    Item(u16),
+    /// Drops itself, or `Item` when broken with shears.
+    SelfOrShears(u16),
+}
+
+pub struct BlockDef {
+    pub name: &'static str,
+    /// Tile per face: +X, -X, +Y (top), -Y (bottom), +Z, -Z.
+    pub tex: [u8; 6],
+    pub shape: Shape,
+    /// Blocks movement.
+    pub solid: bool,
+    /// Fully blocks light and hides neighbouring faces.
+    pub opaque: bool,
+    /// Light emitted, 0..=15.
+    pub light: u8,
+    /// Light lost passing through, 1..=15 (1 for air-like).
+    pub filter: u8,
+    /// Alpha-tested rather than blended.
+    pub cutout: bool,
+    /// Can be replaced by placing a block into it.
+    pub replaceable: bool,
+    pub liquid: bool,
+    /// Seconds to break bare-handed (0 = instant).
+    pub hardness: f32,
+    pub tool: Tool,
+    pub drop: Drop,
+}
+
+const fn tex_all(t: u8) -> [u8; 6] {
+    [t, t, t, t, t, t]
+}
+
+const fn tex_tsb(top: u8, side: u8, bottom: u8) -> [u8; 6] {
+    [side, side, top, bottom, side, side]
+}
+
+const fn tex_tb(top: u8, bottom: u8, side: u8) -> [u8; 6] {
+    [side, side, top, bottom, side, side]
+}
+
+/// Simple block with uniform texture.
+const fn simple(name: &'static str, t: u8) -> BlockDef {
+    BlockDef {
+        name,
+        tex: tex_all(t),
+        shape: Shape::Cube,
+        solid: true,
+        opaque: true,
+        light: 0,
+        filter: 15,
+        cutout: false,
+        replaceable: false,
+        liquid: false,
+        hardness: 1.0,
+        tool: Tool::None,
+        drop: Drop::SelfBlock,
+    }
+}
+
+/// Block ids are numbered from the same list as `BLOCKS`; `b::COUNT` is the
+/// number of blocks.
+macro_rules! blocks {
+    ( $( $id:ident { $($field:tt)* } ),* $(,)? ) => {
+        pub mod b {
+            blocks!(@ids 0u16; $( $id ),*);
+        }
+        pub static BLOCKS: &[BlockDef] = &[ $( BlockDef { $($field)* } ),* ];
+    };
+    (@ids $n:expr; $first:ident $(, $rest:ident )* ) => {
+        pub const $first: u16 = $n;
+        blocks!(@ids $n + 1u16; $( $rest ),*);
+    };
+    (@ids $n:expr;) => {
+        pub const COUNT: u16 = $n;
+    };
+}
+
+blocks! {
+    AIR { name: "air", tex: tex_all(0), shape: Shape::Cube, solid: false, opaque: false, light: 0, filter: 1, cutout: false, replaceable: true, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::Nothing },
+    STONE { name: "stone", tex: tex_all(tile::STONE), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 1.5, tool: Tool::Pickaxe, drop: Drop::Block(b::COBBLESTONE) },
+    GRASS { name: "grass", tex: tex_tsb(tile::GRASS_TOP, tile::GRASS_SIDE, tile::DIRT), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.6, tool: Tool::Shovel, drop: Drop::Block(b::DIRT) },
+    DIRT { name: "dirt", tex: tex_all(tile::DIRT), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.5, tool: Tool::Shovel, drop: Drop::SelfBlock },
+    COBBLESTONE { name: "cobblestone", tex: tex_all(tile::COBBLESTONE), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    PLANKS_OAK { name: "planks_oak", tex: tex_all(tile::PLANKS_OAK), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Axe, drop: Drop::SelfBlock },
+    PLANKS_SPRUCE { name: "planks_spruce", tex: tex_all(tile::PLANKS_SPRUCE), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Axe, drop: Drop::SelfBlock },
+    PLANKS_BIRCH { name: "planks_birch", tex: tex_all(tile::PLANKS_BIRCH), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Axe, drop: Drop::SelfBlock },
+    BEDROCK { name: "bedrock", tex: tex_all(tile::BEDROCK), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: -1.0, tool: Tool::None, drop: Drop::Nothing },
+    WATER { name: "water", tex: tex_all(tile::WATER), shape: Shape::Liquid, solid: false, opaque: false, light: 0, filter: 2, cutout: false, replaceable: true, liquid: true, hardness: -1.0, tool: Tool::None, drop: Drop::Nothing },
+    LAVA { name: "lava", tex: tex_all(tile::LAVA), shape: Shape::Liquid, solid: false, opaque: false, light: 15, filter: 1, cutout: false, replaceable: true, liquid: true, hardness: -1.0, tool: Tool::None, drop: Drop::Nothing },
+    SAND { name: "sand", tex: tex_all(tile::SAND), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.5, tool: Tool::Shovel, drop: Drop::SelfBlock },
+    GRAVEL { name: "gravel", tex: tex_all(tile::GRAVEL), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.6, tool: Tool::Shovel, drop: Drop::SelfBlock },
+    GOLD_ORE { name: "gold_ore", tex: tex_all(tile::GOLD_ORE), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 3.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    IRON_ORE { name: "iron_ore", tex: tex_all(tile::IRON_ORE), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 3.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    COAL_ORE { name: "coal_ore", tex: tex_all(tile::COAL_ORE), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 3.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    LOG_OAK { name: "log_oak", tex: tex_tsb(tile::LOG_OAK_TOP, tile::LOG_OAK, tile::LOG_OAK_TOP), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Axe, drop: Drop::SelfBlock },
+    LOG_SPRUCE { name: "log_spruce", tex: tex_tsb(tile::LOG_SPRUCE_TOP, tile::LOG_SPRUCE, tile::LOG_SPRUCE_TOP), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Axe, drop: Drop::SelfBlock },
+    LOG_BIRCH { name: "log_birch", tex: tex_tsb(tile::LOG_BIRCH_TOP, tile::LOG_BIRCH, tile::LOG_BIRCH_TOP), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Axe, drop: Drop::SelfBlock },
+    LEAVES_OAK { name: "leaves_oak", tex: tex_all(tile::LEAVES_OAK), shape: Shape::Cube, solid: true, opaque: false, light: 0, filter: 2, cutout: true, replaceable: false, liquid: false, hardness: 0.2, tool: Tool::Shears, drop: Drop::SelfOrShears(crate::items::SAPLING_OAK_ITEM) },
+    LEAVES_SPRUCE { name: "leaves_spruce", tex: tex_all(tile::LEAVES_SPRUCE), shape: Shape::Cube, solid: true, opaque: false, light: 0, filter: 2, cutout: true, replaceable: false, liquid: false, hardness: 0.2, tool: Tool::Shears, drop: Drop::SelfOrShears(crate::items::SAPLING_SPRUCE_ITEM) },
+    LEAVES_BIRCH { name: "leaves_birch", tex: tex_all(tile::LEAVES_BIRCH), shape: Shape::Cube, solid: true, opaque: false, light: 0, filter: 2, cutout: true, replaceable: false, liquid: false, hardness: 0.2, tool: Tool::Shears, drop: Drop::SelfOrShears(crate::items::SAPLING_BIRCH_ITEM) },
+    GLASS { name: "glass", tex: tex_all(tile::GLASS), shape: Shape::Cube, solid: true, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 0.3, tool: Tool::None, drop: Drop::Nothing },
+    LAPIS_ORE { name: "lapis_ore", tex: tex_all(tile::LAPIS_ORE), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 3.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    LAPIS_BLOCK { name: "lapis_block", tex: tex_all(tile::LAPIS_BLOCK), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 3.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    SANDSTONE { name: "sandstone", tex: tex_tsb(tile::SANDSTONE_TOP, tile::SANDSTONE_SIDE, tile::SANDSTONE_BOTTOM), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.8, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    WOOL_WHITE { name: "wool_white", tex: tex_all(tile::WOOL_WHITE), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.8, tool: Tool::Shears, drop: Drop::SelfBlock },
+    WOOL_ORANGE { name: "wool_orange", tex: tex_all(tile::WOOL_ORANGE), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.8, tool: Tool::Shears, drop: Drop::SelfBlock },
+    WOOL_MAGENTA { name: "wool_magenta", tex: tex_all(tile::WOOL_MAGENTA), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.8, tool: Tool::Shears, drop: Drop::SelfBlock },
+    WOOL_LIGHT_BLUE { name: "wool_light_blue", tex: tex_all(tile::WOOL_LIGHT_BLUE), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.8, tool: Tool::Shears, drop: Drop::SelfBlock },
+    WOOL_YELLOW { name: "wool_yellow", tex: tex_all(tile::WOOL_YELLOW), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.8, tool: Tool::Shears, drop: Drop::SelfBlock },
+    WOOL_LIME { name: "wool_lime", tex: tex_all(tile::WOOL_LIME), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.8, tool: Tool::Shears, drop: Drop::SelfBlock },
+    WOOL_PINK { name: "wool_pink", tex: tex_all(tile::WOOL_PINK), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.8, tool: Tool::Shears, drop: Drop::SelfBlock },
+    WOOL_GRAY { name: "wool_gray", tex: tex_all(tile::WOOL_GRAY), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.8, tool: Tool::Shears, drop: Drop::SelfBlock },
+    WOOL_LIGHT_GRAY { name: "wool_light_gray", tex: tex_all(tile::WOOL_LIGHT_GRAY), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.8, tool: Tool::Shears, drop: Drop::SelfBlock },
+    WOOL_CYAN { name: "wool_cyan", tex: tex_all(tile::WOOL_CYAN), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.8, tool: Tool::Shears, drop: Drop::SelfBlock },
+    WOOL_PURPLE { name: "wool_purple", tex: tex_all(tile::WOOL_PURPLE), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.8, tool: Tool::Shears, drop: Drop::SelfBlock },
+    WOOL_BLUE { name: "wool_blue", tex: tex_all(tile::WOOL_BLUE), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.8, tool: Tool::Shears, drop: Drop::SelfBlock },
+    WOOL_BROWN { name: "wool_brown", tex: tex_all(tile::WOOL_BROWN), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.8, tool: Tool::Shears, drop: Drop::SelfBlock },
+    WOOL_GREEN { name: "wool_green", tex: tex_all(tile::WOOL_GREEN), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.8, tool: Tool::Shears, drop: Drop::SelfBlock },
+    WOOL_RED { name: "wool_red", tex: tex_all(tile::WOOL_RED), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.8, tool: Tool::Shears, drop: Drop::SelfBlock },
+    WOOL_BLACK { name: "wool_black", tex: tex_all(tile::WOOL_BLACK), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.8, tool: Tool::Shears, drop: Drop::SelfBlock },
+    DANDELION { name: "dandelion", tex: tex_all(tile::DANDELION), shape: Shape::Cross, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::SelfBlock },
+    ROSE { name: "rose", tex: tex_all(tile::ROSE), shape: Shape::Cross, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::SelfBlock },
+    BROWN_MUSHROOM { name: "brown_mushroom", tex: tex_all(tile::BROWN_MUSHROOM), shape: Shape::Cross, solid: false, opaque: false, light: 1, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::SelfBlock },
+    RED_MUSHROOM { name: "red_mushroom", tex: tex_all(tile::RED_MUSHROOM), shape: Shape::Cross, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::SelfBlock },
+    GOLD_BLOCK { name: "gold_block", tex: tex_all(tile::GOLD_BLOCK), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 3.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    IRON_BLOCK { name: "iron_block", tex: tex_all(tile::IRON_BLOCK), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 5.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    DIAMOND_BLOCK { name: "diamond_block", tex: tex_all(tile::DIAMOND_BLOCK), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 5.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    DIAMOND_ORE { name: "diamond_ore", tex: tex_all(tile::DIAMOND_ORE), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 3.0, tool: Tool::Pickaxe, drop: Drop::Item(crate::items::DIAMOND) },
+    REDSTONE_ORE { name: "redstone_ore", tex: tex_all(tile::REDSTONE_ORE), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 3.0, tool: Tool::Pickaxe, drop: Drop::Item(crate::items::REDSTONE) },
+    STONE_SLAB { name: "stone_slab", tex: tex_all(tile::STONE), shape: Shape::SlabLower, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    STONE_SLAB_TOP { name: "stone_slab_top", tex: tex_all(tile::STONE), shape: Shape::SlabUpper, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Pickaxe, drop: Drop::Block(b::STONE_SLAB) },
+    BRICK { name: "brick", tex: tex_all(tile::BRICK), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    TNT { name: "tnt", tex: tex_tsb(tile::TNT_TOP, tile::TNT_SIDE, tile::TNT_BOTTOM), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::SelfBlock },
+    BOOKSHELF { name: "bookshelf", tex: tex_tsb(tile::PLANKS_OAK, tile::BOOKSHELF, tile::PLANKS_OAK), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 1.5, tool: Tool::Axe, drop: Drop::SelfBlock },
+    MOSSY_COBBLESTONE { name: "mossy_cobblestone", tex: tex_all(tile::MOSSY_COBBLESTONE), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    OBSIDIAN { name: "obsidian", tex: tex_all(tile::OBSIDIAN), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 10.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    TORCH { name: "torch", tex: tex_all(tile::TORCH), shape: Shape::Post, solid: false, opaque: false, light: 14, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::SelfBlock },
+    FIRE { name: "fire", tex: tex_all(tile::FIRE), shape: Shape::Cross, solid: false, opaque: false, light: 15, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::Nothing },
+    MOB_SPAWNER { name: "mob_spawner", tex: tex_all(tile::MOB_SPAWNER), shape: Shape::Cube, solid: true, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 5.0, tool: Tool::Pickaxe, drop: Drop::Nothing },
+    CHEST { name: "chest", tex: [tile::CHEST_SIDE, tile::CHEST_SIDE, tile::CHEST_TOP, tile::CHEST_TOP, tile::CHEST_FRONT, tile::CHEST_SIDE], shape: Shape::Cube, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 2.5, tool: Tool::Axe, drop: Drop::SelfBlock },
+    REDSTONE_WIRE { name: "redstone_wire", tex: tex_all(tile::REDSTONE_WIRE), shape: Shape::WallPlate, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::Item(crate::items::REDSTONE) },
+    CRAFTING_TABLE { name: "crafting_table", tex: [tile::CRAFTING_TABLE_SIDE, tile::CRAFTING_TABLE_FRONT, tile::CRAFTING_TABLE_TOP, tile::PLANKS_OAK, tile::CRAFTING_TABLE_SIDE, tile::CRAFTING_TABLE_FRONT], shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 2.5, tool: Tool::Axe, drop: Drop::SelfBlock },
+    WHEAT { name: "wheat", tex: tex_all(tile::WHEAT), shape: Shape::Cross, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::Item(crate::items::SEEDS) },
+    FARMLAND { name: "farmland", tex: tex_tsb(tile::FARMLAND, tile::DIRT, tile::DIRT), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.6, tool: Tool::Shovel, drop: Drop::Block(b::DIRT) },
+    FURNACE { name: "furnace", tex: [tile::FURNACE_SIDE, tile::FURNACE_SIDE, tile::FURNACE_TOP, tile::FURNACE_TOP, tile::FURNACE_FRONT, tile::FURNACE_SIDE], shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 3.5, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    FURNACE_LIT { name: "furnace_lit", tex: [tile::FURNACE_SIDE, tile::FURNACE_SIDE, tile::FURNACE_TOP, tile::FURNACE_TOP, tile::FURNACE_FRONT_LIT, tile::FURNACE_SIDE], shape: Shape::Cube, solid: true, opaque: true, light: 13, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 3.5, tool: Tool::Pickaxe, drop: Drop::Block(b::FURNACE) },
+    LADDER { name: "ladder", tex: tex_all(tile::LADDER), shape: Shape::WallPlate, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 0.4, tool: Tool::Axe, drop: Drop::SelfBlock },
+    RAIL { name: "rail", tex: tex_all(tile::RAIL), shape: Shape::WallPlate, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.7, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    LEVER { name: "lever", tex: tex_all(tile::LEVER), shape: Shape::Post, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 0.5, tool: Tool::None, drop: Drop::SelfBlock },
+    REDSTONE_TORCH { name: "redstone_torch", tex: tex_all(tile::REDSTONE_TORCH), shape: Shape::Post, solid: false, opaque: false, light: 7, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::Item(crate::items::REDSTONE) },
+    SNOW_LAYER { name: "snow_layer", tex: tex_all(tile::SNOW), shape: Shape::SlabLower, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: true, liquid: false, hardness: 0.1, tool: Tool::Shovel, drop: Drop::Nothing },
+    SNOW_BLOCK { name: "snow_block", tex: tex_all(tile::SNOW), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.2, tool: Tool::Shovel, drop: Drop::Nothing },
+    ICE { name: "ice", tex: tex_all(tile::ICE), shape: Shape::Cube, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 0.5, tool: Tool::Pickaxe, drop: Drop::Nothing },
+    CACTUS { name: "cactus", tex: tex_tsb(tile::CACTUS_TOP, tile::CACTUS_SIDE, tile::CACTUS_BOTTOM), shape: Shape::Inset, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.4, tool: Tool::None, drop: Drop::SelfBlock },
+    CLAY { name: "clay", tex: tex_all(tile::CLAY), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.6, tool: Tool::Shovel, drop: Drop::SelfBlock },
+    SUGAR_CANE { name: "sugar_cane", tex: tex_all(tile::SUGAR_CANE), shape: Shape::Cross, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::SelfBlock },
+    JUKEBOX { name: "jukebox", tex: tex_tsb(tile::JUKEBOX_TOP, tile::JUKEBOX_SIDE, tile::PLANKS_OAK), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Axe, drop: Drop::SelfBlock },
+    FENCE_OAK { name: "fence_oak", tex: tex_all(tile::FENCE), shape: Shape::Fence, solid: true, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Axe, drop: Drop::SelfBlock },
+    PUMPKIN { name: "pumpkin", tex: [tile::PUMPKIN_SIDE, tile::PUMPKIN_SIDE, tile::PUMPKIN_TOP, tile::PUMPKIN_TOP, tile::PUMPKIN_FACE, tile::PUMPKIN_SIDE], shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 1.0, tool: Tool::Axe, drop: Drop::SelfBlock },
+    NETHERRACK { name: "netherrack", tex: tex_all(tile::NETHERRACK), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.4, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    SOUL_SAND { name: "soul_sand", tex: tex_all(tile::SOUL_SAND), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.5, tool: Tool::Shovel, drop: Drop::SelfBlock },
+    GLOWSTONE { name: "glowstone", tex: tex_all(tile::GLOWSTONE), shape: Shape::Cube, solid: true, opaque: true, light: 15, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.3, tool: Tool::None, drop: Drop::SelfBlock },
+    PORTAL { name: "portal", tex: tex_all(tile::PORTAL), shape: Shape::Cube, solid: false, opaque: false, light: 11, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: -1.0, tool: Tool::None, drop: Drop::Nothing },
+    JACK_O_LANTERN { name: "jack_o_lantern", tex: [tile::PUMPKIN_SIDE, tile::PUMPKIN_SIDE, tile::PUMPKIN_TOP, tile::PUMPKIN_TOP, tile::PUMPKIN_FACE, tile::PUMPKIN_SIDE], shape: Shape::Cube, solid: true, opaque: true, light: 15, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 1.0, tool: Tool::Axe, drop: Drop::SelfBlock },
+    CAKE { name: "cake", tex: tex_tsb(tile::CAKE_TOP, tile::CAKE_SIDE, tile::CAKE_SIDE), shape: Shape::SlabLower, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 0.5, tool: Tool::None, drop: Drop::Nothing },
+    REPEATER { name: "repeater", tex: tex_all(tile::REPEATER), shape: Shape::SlabLower, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::SelfBlock },
+    STONE_BRICKS { name: "stone_bricks", tex: tex_all(tile::STONE_BRICKS), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 1.5, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    MOSSY_STONE_BRICKS { name: "mossy_stone_bricks", tex: tex_all(tile::MOSSY_STONE_BRICKS), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 1.5, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    CRACKED_STONE_BRICKS { name: "cracked_stone_bricks", tex: tex_all(tile::CRACKED_STONE_BRICKS), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 1.5, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    MELON { name: "melon", tex: tex_tsb(tile::MELON_TOP, tile::MELON_SIDE, tile::MELON_TOP), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 1.0, tool: Tool::Axe, drop: Drop::Item(crate::items::MELON_SLICE) },
+    VINE { name: "vine", tex: tex_all(tile::VINE), shape: Shape::WallPlate, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.2, tool: Tool::Shears, drop: Drop::Nothing },
+    IRON_BARS { name: "iron_bars", tex: tex_all(tile::IRON_BARS), shape: Shape::Pane, solid: true, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 5.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    GLASS_PANE { name: "glass_pane", tex: tex_all(tile::GLASS_PANE), shape: Shape::Pane, solid: true, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 0.3, tool: Tool::None, drop: Drop::Nothing },
+    FENCE_GATE { name: "fence_gate", tex: tex_all(tile::FENCE), shape: Shape::Fence, solid: true, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Axe, drop: Drop::SelfBlock },
+    HUGE_MUSHROOM_BROWN { name: "huge_mushroom_brown", tex: tex_tsb(tile::MUSHROOM_BLOCK_SKIN, tile::MUSHROOM_BLOCK_SKIN, tile::MUSHROOM_BLOCK_INSIDE), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.2, tool: Tool::Axe, drop: Drop::SelfBlock },
+    HUGE_MUSHROOM_RED { name: "huge_mushroom_red", tex: tex_tsb(tile::MUSHROOM_BLOCK_SKIN, tile::MUSHROOM_BLOCK_SKIN, tile::MUSHROOM_BLOCK_INSIDE), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.2, tool: Tool::Axe, drop: Drop::SelfBlock },
+    TALL_GRASS { name: "tall_grass", tex: tex_all(tile::TALL_GRASS), shape: Shape::Cross, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::Nothing },
+    DEAD_BUSH { name: "dead_bush", tex: tex_all(tile::DEAD_BUSH), shape: Shape::Cross, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::Nothing },
+    SAPLING_OAK { name: "sapling_oak", tex: tex_all(tile::SAPLING_OAK), shape: Shape::Cross, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::SelfBlock },
+    SAPLING_SPRUCE { name: "sapling_spruce", tex: tex_all(tile::SAPLING_SPRUCE), shape: Shape::Cross, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::SelfBlock },
+    SAPLING_BIRCH { name: "sapling_birch", tex: tex_all(tile::SAPLING_BIRCH), shape: Shape::Cross, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::SelfBlock },
+    DOOR_WOOD { name: "door_wood", tex: [tile::DOOR_WOOD_LOWER, tile::DOOR_WOOD_LOWER, tile::DOOR_WOOD_UPPER, tile::DOOR_WOOD_LOWER, tile::DOOR_WOOD_UPPER, tile::DOOR_WOOD_LOWER], shape: Shape::Door, solid: true, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 1.5, tool: Tool::Axe, drop: Drop::SelfBlock },
+    DOOR_IRON { name: "door_iron", tex: [tile::DOOR_IRON_LOWER, tile::DOOR_IRON_LOWER, tile::DOOR_IRON_UPPER, tile::DOOR_IRON_LOWER, tile::DOOR_IRON_UPPER, tile::DOOR_IRON_LOWER], shape: Shape::Door, solid: true, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 3.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+}
+
+/// Face indices used everywhere: +X, -X, +Y, -Y, +Z, -Z.
+pub const FACE_EAST: usize = 0;
+pub const FACE_WEST: usize = 1;
+pub const FACE_UP: usize = 2;
+pub const FACE_DOWN: usize = 3;
+pub const FACE_SOUTH: usize = 4;
+pub const FACE_NORTH: usize = 5;
+
+pub const FACE_NORMALS: [[i32; 3]; 6] = [
+    [1, 0, 0],
+    [-1, 0, 0],
+    [0, 1, 0],
+    [0, -1, 0],
+    [0, 0, 1],
+    [0, 0, -1],
+];
+
+#[inline]
+pub fn def(id: u16) -> &'static BlockDef {
+    let idx = id as usize;
+    if idx < BLOCKS.len() {
+        &BLOCKS[idx]
+    } else {
+        &BLOCKS[0]
+    }
+}
+
+#[inline]
+pub fn is_air(id: u16) -> bool {
+    id == b::AIR
+}
+
+#[inline]
+pub fn is_opaque(id: u16) -> bool {
+    def(id).opaque
+}
+
+#[inline]
+pub fn is_solid(id: u16) -> bool {
+    def(id).solid
+}
+
+#[inline]
+pub fn light_emission(id: u16) -> u8 {
+    def(id).light
+}
+
+#[inline]
+pub fn light_filter(id: u16) -> u8 {
+    def(id).filter
+}
+
+#[inline]
+pub fn is_liquid(id: u16) -> bool {
+    def(id).liquid
+}
+
+#[inline]
+pub fn is_replaceable(id: u16) -> bool {
+    def(id).replaceable
+}
+
+/// Whether a face between `self_id` and `neighbour` should be drawn.
+///
+/// Leaves and glass deliberately do not cull against the same block, which is
+/// what makes their cutout look right in Beta 1.8.
+#[inline]
+pub fn face_visible(self_id: u16, neighbour: u16) -> bool {
+    if self_id == neighbour && def(self_id).cutout {
+        return true;
+    }
+    if is_opaque(neighbour) {
+        return false;
+    }
+    // Liquids hide their faces against other liquids of the same kind.
+    if def(self_id).liquid && def(neighbour).liquid {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_match_table_order() {
+        assert_eq!(BLOCKS.len(), b::COUNT as usize);
+        assert_eq!(BLOCKS[b::AIR as usize].name, "air");
+        assert_eq!(BLOCKS[b::STONE as usize].name, "stone");
+        assert_eq!(BLOCKS[b::GRASS as usize].name, "grass");
+        assert_eq!(BLOCKS[b::WATER as usize].name, "water");
+        assert_eq!(BLOCKS[b::COBBLESTONE as usize].name, "cobblestone");
+        assert_eq!(BLOCKS[b::BEDROCK as usize].name, "bedrock");
+        assert_eq!(BLOCKS[b::DOOR_IRON as usize].name, "door_iron");
+        // Every id must be in range.
+        for (i, blk) in BLOCKS.iter().enumerate() {
+            assert_eq!(i as u16, blk_id_of(blk.name), "id mismatch for {}", blk.name);
+        }
+    }
+
+    fn blk_id_of(name: &str) -> u16 {
+        BLOCKS.iter().position(|b| b.name == name).unwrap() as u16
+    }
+
+    #[test]
+    fn tile_ids_are_dense() {
+        assert_eq!(TILE_NAMES.len(), tile::COUNT as usize);
+        assert_eq!(ICON_NAMES.len(), ic::COUNT as usize);
+        // The atlas is 16x16 tiles; block tiles plus icon tiles must fit.
+        assert!(
+            tile::COUNT as usize + ic::COUNT as usize <= 256,
+            "atlas overflow: {} + {} tiles",
+            tile::COUNT,
+            ic::COUNT
+        );
+    }
+
+    #[test]
+    fn every_texture_slot_is_named() {
+        for blk in BLOCKS {
+            for t in blk.tex {
+                // Tile 0 is a valid "missing" placeholder.
+                assert!(
+                    (t as usize) < TILE_NAMES.len(),
+                    "block {} references tile {}",
+                    blk.name,
+                    t
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_blocks_hide_neighbour_faces() {
+        assert!(!face_visible(b::STONE, b::DIRT));
+        assert!(face_visible(b::STONE, b::AIR));
+        assert!(face_visible(b::LEAVES_OAK, b::LEAVES_OAK));
+        assert!(!face_visible(b::WATER, b::WATER));
+        assert!(face_visible(b::WATER, b::AIR));
+    }
+
+    #[test]
+    fn shapes_have_sane_collision() {
+        assert!(Shape::Cross.boxes().is_empty());
+        assert!(Shape::Liquid.boxes().is_empty());
+        assert_eq!(Shape::Cube.boxes().len(), 1);
+        assert_eq!(Shape::SlabLower.boxes()[0].max[1], 8);
+        assert_eq!(Shape::SlabUpper.boxes()[0].min[1], 8);
+    }
+}

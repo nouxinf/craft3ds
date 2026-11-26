@@ -1,0 +1,742 @@
+//! World generation in the style of Minecraft Beta 1.8: fractal terrain with
+//! distinct biomes, oceans and rivers, caves, ore veins and vegetation.
+//!
+//! Everything is a pure function of the world seed and the column position, so
+//! trees and other features can straddle chunk borders without any cross-chunk
+//! coupling: a chunk asks each nearby column "would you have a tree?" and writes
+//! the parts that fall inside itself.
+//!
+//! Cost matters: a 16x16x128 column has to be produced in a few milliseconds on
+//! a 268 MHz core. Caves therefore sample 3D noise on a coarse lattice and
+//! interpolate, and the hot loops touch only integers and `f32`.
+
+use crate::blocks::b;
+use crate::noise::Noise;
+use crate::rng::Rng;
+use crate::world::{block_index, Chunk, CHUNK_H, CHUNK_W, SEA_LEVEL};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Biome {
+    Ocean,
+    River,
+    Plains,
+    Forest,
+    Desert,
+    Taiga,
+    Swamp,
+    ExtremeHills,
+}
+
+impl Biome {
+    pub fn name(self) -> &'static str {
+        match self {
+            Biome::Ocean => "ocean",
+            Biome::River => "river",
+            Biome::Plains => "plains",
+            Biome::Forest => "forest",
+            Biome::Desert => "desert",
+            Biome::Taiga => "taiga",
+            Biome::Swamp => "swamp",
+            Biome::ExtremeHills => "extreme_hills",
+        }
+    }
+
+    pub fn from_index(i: u8) -> Biome {
+        match i {
+            0 => Biome::Ocean,
+            1 => Biome::River,
+            2 => Biome::Plains,
+            3 => Biome::Forest,
+            4 => Biome::Desert,
+            5 => Biome::Taiga,
+            6 => Biome::Swamp,
+            _ => Biome::ExtremeHills,
+        }
+    }
+
+    pub fn index(self) -> u8 {
+        match self {
+            Biome::Ocean => 0,
+            Biome::River => 1,
+            Biome::Plains => 2,
+            Biome::Forest => 3,
+            Biome::Desert => 4,
+            Biome::Taiga => 5,
+            Biome::Swamp => 6,
+            Biome::ExtremeHills => 7,
+        }
+    }
+}
+
+pub struct WorldGen {
+    pub seed: u64,
+    elevation: Noise,
+    detail: Noise,
+    hill: Noise,
+    temperature: Noise,
+    humidity: Noise,
+    river: Noise,
+    cave: Noise,
+    cave2: Noise,
+    trees: Noise,
+}
+
+const CAVE_STEP: usize = 4;
+const CAVE_XZ: usize = 5; // 0,4,8,12,16
+const CAVE_Y: usize = CHUNK_H / CAVE_STEP + 1;
+
+impl WorldGen {
+    pub fn new(seed: u64) -> WorldGen {
+        WorldGen {
+            seed,
+            elevation: Noise::new(seed ^ 0x1111),
+            detail: Noise::new(seed ^ 0x2222),
+            hill: Noise::new(seed ^ 0x3333),
+            temperature: Noise::new(seed ^ 0x4444),
+            humidity: Noise::new(seed ^ 0x5555),
+            river: Noise::new(seed ^ 0x6666),
+            cave: Noise::new(seed ^ 0x7777),
+            cave2: Noise::new(seed ^ 0x8888),
+            trees: Noise::new(seed ^ 0x9999),
+        }
+    }
+
+    /// Continuous terrain elevation before biome carving.
+    fn raw_height(&self, x: i32, z: i32) -> f32 {
+        let fx = x as f32;
+        let fz = z as f32;
+        let elev = self.elevation.fbm2(fx, fz, 5, 0.0035);
+        let detail = self.detail.fbm2(fx, fz, 3, 0.022);
+        let hill = self.hill.fbm2(fx, fz, 2, 0.0016);
+        // Mountains grow with a large-scale field so plains and hills blend.
+        let amp = 5.0 + hill.max(0.0) * 42.0;
+        let mut h = 66.0 + elev * amp + detail * 2.5;
+        // Ocean floor: pull deep where the elevation field is very low.
+        if elev < -0.32 {
+            h -= (-0.32 - elev) * 30.0;
+        }
+        // Rivers: a thin band of near-zero river noise carves down to just below
+        // sea level.
+        let r = self.river.fbm2(fx, fz, 2, 0.0055);
+        let r = if r < 0.0 { -r } else { r };
+        if r < 0.045 {
+            let carve = 1.0 - r / 0.045;
+            h -= carve * 6.0;
+        }
+        h
+    }
+
+    pub fn biome_at(&self, x: i32, z: i32) -> Biome {
+        let fx = x as f32;
+        let fz = z as f32;
+        let h = self.raw_height(x, z);
+        if h < SEA_LEVEL as f32 - 2.0 {
+            // Still water even when the column is a river bed.
+            return Biome::Ocean;
+        }
+        let r = self.river.fbm2(fx, fz, 2, 0.0055);
+        if r.abs() < 0.045 && h < 70.0 {
+            return Biome::River;
+        }
+        let temp = self.temperature.fbm2(fx, fz, 2, 0.0022);
+        let humid = self.humidity.fbm2(fx, fz, 2, 0.0026);
+        if h > 84.0 {
+            return Biome::ExtremeHills;
+        }
+        if temp > 0.28 && humid < 0.05 {
+            return Biome::Desert;
+        }
+        if temp < -0.22 {
+            return Biome::Taiga;
+        }
+        if humid > 0.30 && temp > -0.05 && h < 70.0 {
+            return Biome::Swamp;
+        }
+        if humid < 0.02 {
+            return Biome::Plains;
+        }
+        Biome::Forest
+    }
+
+    pub fn surface_height(&self, x: i32, z: i32) -> i32 {
+        let mut h = self.raw_height(x, z);
+        let biome = self.biome_at(x, z);
+        // Deserts are flatter, swamps are low and wet, extreme hills are rugged.
+        match biome {
+            Biome::Desert => h = h * 0.75 + 66.0 * 0.25,
+            Biome::Swamp => h = h.min(64.0),
+            Biome::ExtremeHills => h += 6.0,
+            Biome::Ocean => h = h.min(SEA_LEVEL as f32 - 3.0),
+            _ => {}
+        }
+        h = h.clamp(3.0, (CHUNK_H - 8) as f32);
+        h as i32
+    }
+
+    /// Generate one chunk. Light is computed separately by `light::relight_chunk`.
+    pub fn generate(&self, cx: i32, cz: i32) -> Chunk {
+        let mut chunk = Chunk::new(cx, cz);
+        let base_x = cx * CHUNK_W as i32;
+        let base_z = cz * CHUNK_W as i32;
+
+        // Cache per-column surface data.
+        let mut surf = [0i32; 256];
+        let mut biome_of = [Biome::Plains; 256];
+        for z in 0..CHUNK_W {
+            for x in 0..CHUNK_W {
+                let wx = base_x + x as i32;
+                let wz = base_z + z as i32;
+                surf[z * CHUNK_W + x] = self.surface_height(wx, wz);
+                biome_of[z * CHUNK_W + x] = self.biome_at(wx, wz);
+            }
+        }
+
+        // Coarse cave lattice, interpolated per block.
+        let mut cave_grid = [0f32; CAVE_XZ * CAVE_Y * CAVE_XZ];
+        let mut gi = 0;
+        for yi in 0..CAVE_Y {
+            for zi in 0..CAVE_XZ {
+                for xi in 0..CAVE_XZ {
+                    let wx = base_x + (xi * CAVE_STEP) as i32;
+                    let wz = base_z + (zi * CAVE_STEP) as i32;
+                    let wy = (yi * CAVE_STEP) as f32;
+                    // Tunnels are the thin shells around a zero crossing of the
+                    // noise field, which is what gives Minecraft's long,
+                    // connected cave systems instead of isolated blobs.
+                    let n = self.cave.fbm3(wx as f32, wy, wz as f32, 3, 0.016);
+                    let warp = self.cave2.noise3(wx as f32 * 0.02, wy * 0.02, wz as f32 * 0.02) * 0.25;
+                    cave_grid[gi] = (n + warp).abs();
+                    gi += 1;
+                }
+            }
+        }
+        let cave_at = |x: usize, y: usize, z: usize| -> f32 {
+            let gx = x / CAVE_STEP;
+            let gy = y / CAVE_STEP;
+            let gz = z / CAVE_STEP;
+            let tx = (x % CAVE_STEP) as f32 / CAVE_STEP as f32;
+            let ty = (y % CAVE_STEP) as f32 / CAVE_STEP as f32;
+            let tz = (z % CAVE_STEP) as f32 / CAVE_STEP as f32;
+            let idx = |xi: usize, yi: usize, zi: usize| {
+                yi * CAVE_XZ * CAVE_XZ + zi * CAVE_XZ + xi
+            };
+            let x1 = (gx + 1).min(CAVE_XZ - 1);
+            let y1 = (gy + 1).min(CAVE_Y - 1);
+            let z1 = (gz + 1).min(CAVE_XZ - 1);
+            let c000 = cave_grid[idx(gx, gy, gz)];
+            let c100 = cave_grid[idx(x1, gy, gz)];
+            let c010 = cave_grid[idx(gx, y1, gz)];
+            let c110 = cave_grid[idx(x1, y1, gz)];
+            let c001 = cave_grid[idx(gx, gy, z1)];
+            let c101 = cave_grid[idx(x1, gy, z1)];
+            let c011 = cave_grid[idx(gx, y1, z1)];
+            let c111 = cave_grid[idx(x1, y1, z1)];
+            let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+            let x00 = lerp(c000, c100, tx);
+            let x10 = lerp(c010, c110, tx);
+            let x01 = lerp(c001, c101, tx);
+            let x11 = lerp(c011, c111, tx);
+            let y0 = lerp(x00, x10, ty);
+            let y1v = lerp(x01, x11, ty);
+            lerp(y0, y1v, tz)
+        };
+
+        // --- terrain ------------------------------------------------------
+        for z in 0..CHUNK_W {
+            for x in 0..CHUNK_W {
+                let h = surf[z * CHUNK_W + x];
+                let biome = biome_of[z * CHUNK_W + x];
+                let (top, filler) = surface_materials(biome);
+                for y in 0..CHUNK_H as i32 {
+                    let blk = if y == 0 {
+                        b::BEDROCK
+                    } else if y < 3 && Rng::from_pos(self.seed, base_x + x as i32, y, base_z + z as i32)
+                        .chance(0.6)
+                    {
+                        b::BEDROCK
+                    } else if y > h {
+                        if y <= SEA_LEVEL { b::WATER } else { b::AIR }
+                    } else if y == h {
+                        if y <= SEA_LEVEL - 1 && biome == Biome::Ocean {
+                            b::SAND
+                        } else {
+                            top
+                        }
+                    } else if y >= h - 3 {
+                        filler
+                    } else {
+                        b::STONE
+                    };
+                    chunk.set(x, y as usize, z, blk);
+                }
+            }
+        }
+
+        // --- caves --------------------------------------------------------
+        for z in 0..CHUNK_W {
+            for x in 0..CHUNK_W {
+                let h = surf[z * CHUNK_W + x];
+                // Keep the surface intact; Beta 1.8 caves do not open everywhere.
+                let mut y = 4;
+                while y < (h - 2).min(CHUNK_H as i32 - 1) {
+                    let v = cave_at(x, y as usize, z);
+                    if v < 0.085 {
+                        let blk = chunk.get(x, y as usize, z);
+                        if blk == b::STONE || blk == b::DIRT {
+                            chunk.set(x, y as usize, z, if y < 10 { b::LAVA } else { b::AIR });
+                        }
+                    }
+                    y += 1;
+                }
+            }
+        }
+
+        // --- ore veins ----------------------------------------------------
+        self.generate_ores(&mut chunk, cx, cz);
+
+        // --- surface decoration ------------------------------------------
+        self.decorate(&mut chunk, &surf, &biome_of);
+
+        chunk.recalc_height();
+        chunk.generated = true;
+        chunk.dirty = true;
+        chunk.modified = false;
+        chunk
+    }
+
+    fn generate_ores(&self, chunk: &mut Chunk, cx: i32, cz: i32) {
+        let base_x = cx * CHUNK_W as i32;
+        let base_z = cz * CHUNK_W as i32;
+        let mut rng = Rng::from_pos(self.seed ^ 0xA5A5, cx, 0, cz);
+        // (block, veins, vein size, min y, max y)
+        const ORES: [(u16, u32, u32, i32, i32); 7] = [
+            (b::COAL_ORE, 20, 12, 5, 100),
+            (b::IRON_ORE, 16, 8, 5, 68),
+            (b::GOLD_ORE, 3, 6, 5, 34),
+            (b::REDSTONE_ORE, 6, 7, 5, 22),
+            (b::DIAMOND_ORE, 2, 5, 5, 18),
+            (b::LAPIS_ORE, 2, 6, 5, 32),
+            (b::GRAVEL, 8, 14, 40, 110),
+        ];
+        for (blk, veins, size, min_y, max_y) in ORES {
+            for _ in 0..veins {
+                let mut ox = rng.below(CHUNK_W as u32) as i32;
+                let mut oz = rng.below(CHUNK_W as u32) as i32;
+                let mut oy = rng.range_i(min_y, max_y);
+                for _ in 0..size {
+                    if ox >= 0
+                        && ox < 16
+                        && oz >= 0
+                        && oz < 16
+                        && oy >= min_y
+                        && oy <= max_y
+                    {
+                        let cur = chunk.get(ox as usize, oy as usize, oz as usize);
+                        if cur == b::STONE {
+                            chunk.set(ox as usize, oy as usize, oz as usize, blk);
+                        }
+                    }
+                    // random walk
+                    match rng.below(6) {
+                        0 => ox += 1,
+                        1 => ox -= 1,
+                        2 => oy += 1,
+                        3 => oy -= 1,
+                        4 => oz += 1,
+                        _ => oz -= 1,
+                    }
+                }
+            }
+        }
+        let _ = (base_x, base_z);
+    }
+
+    fn decorate(&self, chunk: &mut Chunk, surf: &[i32; 256], biome_of: &[Biome; 256]) {
+        let base_x = chunk.cx * CHUNK_W as i32;
+        let base_z = chunk.cz * CHUNK_W as i32;
+
+        // Plants inside this chunk.
+        for z in 0..CHUNK_W {
+            for x in 0..CHUNK_W {
+                let h = surf[z * CHUNK_W + x];
+                if h <= SEA_LEVEL {
+                    continue;
+                }
+                let biome = biome_of[z * CHUNK_W + x];
+                let wx = base_x + x as i32;
+                let wz = base_z + z as i32;
+                let above = chunk.get(x, (h + 1) as usize, z);
+                if above != b::AIR {
+                    continue;
+                }
+                let mut rng = Rng::from_pos(self.seed ^ 0xBEEF, wx, h, wz);
+                match biome {
+                    Biome::Desert => {
+                        if rng.chance(0.006) {
+                            let height = rng.range_i(1, 3);
+                            for i in 1..=height {
+                                if (h + i) < CHUNK_H as i32 {
+                                    chunk.set(x, (h + i) as usize, z, b::CACTUS);
+                                }
+                            }
+                        }
+                        if rng.chance(0.002) {
+                            chunk.set(x, (h + 1) as usize, z, b::DEAD_BUSH);
+                        }
+                    }
+                    Biome::Swamp | Biome::Forest | Biome::Taiga | Biome::Plains => {
+                        let grass_chance = match biome {
+                            Biome::Swamp => 0.30,
+                            Biome::Forest => 0.22,
+                            Biome::Taiga => 0.10,
+                            _ => 0.18,
+                        };
+                        if rng.chance(grass_chance) {
+                            chunk.set(x, (h + 1) as usize, z, b::TALL_GRASS);
+                        } else if rng.chance(0.012) {
+                            chunk.set(x, (h + 1) as usize, z, b::DANDELION);
+                        } else if rng.chance(0.012) {
+                            chunk.set(x, (h + 1) as usize, z, b::ROSE);
+                        } else if biome == Biome::Swamp && rng.chance(0.01) {
+                            chunk.set(x, (h + 1) as usize, z, b::BROWN_MUSHROOM);
+                        } else if biome == Biome::Swamp && rng.chance(0.01) {
+                            chunk.set(x, (h + 1) as usize, z, b::RED_MUSHROOM);
+                        }
+                    }
+                    _ => {}
+                }
+                // Sugar cane next to water.
+                if rng.chance(0.02) {
+                    let near_water = [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)]
+                        .iter()
+                        .any(|(dx, dz)| {
+                            let nx = wx + dx;
+                            let nz = wz + dz;
+                            let ny = self.surface_height(nx, nz);
+                            ny <= SEA_LEVEL
+                        });
+                    if near_water {
+                        for i in 1..=rng.range_i(1, 3) {
+                            if (h + i) < CHUNK_H as i32 {
+                                chunk.set(x, (h + i) as usize, z, b::SUGAR_CANE);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Trees: consider columns slightly outside this chunk so canopies and
+        // trunks that cross the border are generated exactly once, by the chunk
+        // that owns each block.
+        for tz in -2i32..(CHUNK_W as i32 + 2) {
+            for tx in -2i32..(CHUNK_W as i32 + 2) {
+                let wx = base_x + tx;
+                let wz = base_z + tz;
+                let biome = self.biome_at(wx, wz);
+                let density = tree_density(biome);
+                if density <= 0.0 {
+                    continue;
+                }
+                let mut rng = Rng::from_pos(self.seed ^ 0x7E7E, wx, 0, wz);
+                if !rng.chance(density) {
+                    continue;
+                }
+                let kind = match biome {
+                    Biome::Taiga => TreeKind::Spruce,
+                    Biome::Forest => {
+                        if rng.chance(0.25) {
+                            TreeKind::Birch
+                        } else {
+                            TreeKind::Oak
+                        }
+                    }
+                    _ => TreeKind::Oak,
+                };
+                let height = rng.range_i(4, 6) + if kind == TreeKind::Spruce { 2 } else { 0 };
+                self.place_tree(chunk, tx, tz, height, kind, &mut rng);
+            }
+        }
+    }
+
+    fn place_tree(
+        &self,
+        chunk: &mut Chunk,
+        tx: i32,
+        tz: i32,
+        height: i32,
+        kind: TreeKind,
+        rng: &mut Rng,
+    ) {
+        let wx = chunk.cx * CHUNK_W as i32 + tx;
+        let wz = chunk.cz * CHUNK_W as i32 + tz;
+        let ground = self.surface_height(wx, wz);
+        // Check that the trunk is on solid ground and inside this chunk's write range.
+        if ground <= SEA_LEVEL + 1 {
+            return;
+        }
+        let (log, leaves) = match kind {
+            TreeKind::Oak => (b::LOG_OAK, b::LEAVES_OAK),
+            TreeKind::Birch => (b::LOG_BIRCH, b::LEAVES_BIRCH),
+            TreeKind::Spruce => (b::LOG_SPRUCE, b::LEAVES_SPRUCE),
+        };
+        let set = |chunk: &mut Chunk, x: i32, y: i32, z: i32, blk: u16, replace_only_air: bool| {
+            if x < 0 || z < 0 || x >= CHUNK_W as i32 || z >= CHUNK_W as i32 || y < 0 || y >= CHUNK_H as i32
+            {
+                return;
+            }
+            let cur = chunk.get(x as usize, y as usize, z as usize);
+            if replace_only_air && cur != b::AIR && cur != b::LEAVES_OAK && cur != b::LEAVES_BIRCH && cur != b::LEAVES_SPRUCE {
+                return;
+            }
+            chunk.set(x as usize, y as usize, z as usize, blk);
+        };
+
+        // Trunk
+        for i in 0..height {
+            set(chunk, tx, ground + 1 + i, tz, log, false);
+        }
+        // Canopy
+        let top = ground + height;
+        let radius: i32 = if kind == TreeKind::Spruce { 2 } else { 2 };
+        for dy in -2i32..=1 {
+            let r: i32 = if dy >= 1 { radius - 1 } else { radius };
+            let yy = top + dy;
+            for dz in -r..=r {
+                for dx in -r..=r {
+                    // Skip the corners of the widest layers for a rounder crown.
+                    if dx.abs() == r && dz.abs() == r && (dy >= 0 || rng.chance(0.5)) {
+                        continue;
+                    }
+                    if dx == 0 && dz == 0 && dy < 1 {
+                        continue;
+                    }
+                    set(chunk, tx + dx, yy, tz + dz, leaves, true);
+                }
+            }
+        }
+    }
+}
+
+fn surface_materials(biome: Biome) -> (u16, u16) {
+    match biome {
+        Biome::Desert => (b::SAND, b::SAND),
+        Biome::Ocean | Biome::River => (b::SAND, b::GRAVEL),
+        Biome::Swamp => (b::GRASS, b::DIRT),
+        Biome::ExtremeHills => (b::GRASS, b::DIRT),
+        Biome::Taiga => (b::GRASS, b::DIRT),
+        _ => (b::GRASS, b::DIRT),
+    }
+}
+
+fn tree_density(biome: Biome) -> f32 {
+    match biome {
+        Biome::Forest => 0.10,
+        Biome::Taiga => 0.08,
+        Biome::Plains => 0.008,
+        Biome::Swamp => 0.03,
+        Biome::ExtremeHills => 0.02,
+        _ => 0.0,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TreeKind {
+    Oak,
+    Birch,
+    Spruce,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blocks;
+
+    fn gen(seed: u64, cx: i32, cz: i32) -> Chunk {
+        WorldGen::new(seed).generate(cx, cz)
+    }
+
+    #[test]
+    fn deterministic_for_seed() {
+        let a = gen(1234, 0, 0);
+        let c = gen(1234, 0, 0);
+        for y in 0..CHUNK_H {
+            for i in 0..256 {
+                assert_eq!(a.get(i % 16, y, i / 16), c.get(i % 16, y, i / 16));
+            }
+        }
+    }
+
+    #[test]
+    fn different_seeds_differ() {
+        let a = gen(1, 0, 0);
+        let c = gen(2, 0, 0);
+        let mut diff = 0;
+        for y in 0..CHUNK_H {
+            for i in 0..256 {
+                if a.get(i % 16, y, i / 16) != c.get(i % 16, y, i / 16) {
+                    diff += 1;
+                }
+            }
+        }
+        assert!(diff > 100, "seeds produced near-identical terrain: {diff}");
+    }
+
+    #[test]
+    fn bedrock_floor_and_open_sky() {
+        let c = gen(7, 0, 0);
+        assert_eq!(c.get(0, 0, 0), b::BEDROCK);
+        assert_eq!(c.get(0, CHUNK_H - 1, 0), b::AIR);
+        assert!(c.non_air > 1000, "chunk is nearly empty: {}", c.non_air);
+    }
+
+    #[test]
+    fn water_fills_up_to_sea_level() {
+        // Find a column with an ocean-ish surface and check the water column.
+        let g = WorldGen::new(99);
+        let mut checked = false;
+        for x in -320..320 {
+            for z in -320..320 {
+                let h = g.surface_height(x, z);
+                if h < SEA_LEVEL - 4 && g.biome_at(x, z) == Biome::Ocean {
+                    let cx = x >> 4;
+                    let cz = z >> 4;
+                    let c = g.generate(cx, cz);
+                    let lx = (x & 15) as usize;
+                    let lz = (z & 15) as usize;
+                    assert_eq!(c.get(lx, (SEA_LEVEL - 1) as usize, lz), b::WATER);
+                    assert_eq!(c.get(lx, (SEA_LEVEL + 1) as usize, lz), b::AIR);
+                    checked = true;
+                }
+                if checked {
+                    break;
+                }
+            }
+            if checked {
+                break;
+            }
+        }
+        assert!(checked, "no ocean found in the search area");
+    }
+
+    #[test]
+    fn chunks_agree_across_borders() {
+        // Terrain is a pure function of position, so the surface must line up.
+        let g = WorldGen::new(5);
+        let a = g.generate(0, 0);
+        let b = g.generate(1, 0);
+        for z in 0..16 {
+            let ah = a.height_at(15, z);
+            let bh = b.height_at(0, z);
+            assert!(
+                (ah - bh).abs() <= 3,
+                "border mismatch at z={z}: {ah} vs {bh}"
+            );
+        }
+    }
+
+    #[test]
+    fn trees_place_wood_and_leaves() {
+        let g = WorldGen::new(12345);
+        let mut logs = 0;
+        let mut leaves = 0;
+        for cx in 0..3 {
+            for cz in 0..3 {
+                let c = g.generate(cx, cz);
+                for y in 0..CHUNK_H {
+                    for z in 0..16 {
+                        for x in 0..16 {
+                            match c.get(x, y, z) {
+                                b::LOG_OAK | b::LOG_BIRCH | b::LOG_SPRUCE => logs += 1,
+                                b::LEAVES_OAK | b::LEAVES_BIRCH | b::LEAVES_SPRUCE => leaves += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(logs > 0, "no trees generated");
+        assert!(leaves > logs, "leaves {leaves} should outnumber logs {logs}");
+    }
+
+    #[test]
+    fn ores_appear_with_respect_to_depth() {
+        let g = WorldGen::new(2024);
+        let mut diamonds = 0;
+        let mut coal = 0;
+        for cx in 0..4 {
+            for cz in 0..4 {
+                let c = g.generate(cx, cz);
+                for y in 0..CHUNK_H {
+                    for z in 0..16 {
+                        for x in 0..16 {
+                            match c.get(x, y, z) {
+                                b::DIAMOND_ORE => {
+                                    diamonds += 1;
+                                    assert!(y < 20, "diamond at y={y}");
+                                }
+                                b::COAL_ORE => coal += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(coal > 0, "no coal");
+        assert!(diamonds > 0, "no diamonds in 16 chunks");
+    }
+
+    #[test]
+    fn caves_carve_some_air_underground() {
+        let g = WorldGen::new(77);
+        let c = g.generate(0, 0);
+        let mut air_below_50 = 0;
+        for y in 10..50 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    if c.get(x, y, z) == b::AIR {
+                        air_below_50 += 1;
+                    }
+                }
+            }
+        }
+        assert!(air_below_50 > 20, "caves carved only {air_below_50} blocks");
+    }
+
+    #[test]
+    fn surface_is_made_of_known_materials() {
+        let g = WorldGen::new(31337);
+        let c = g.generate(0, 0);
+        for z in 0..16 {
+            for x in 0..16 {
+                let h = c.height_at(x, z);
+                let top = c.get(x, h as usize, z);
+                assert!(
+                    blocks::def(top).name != "air",
+                    "column {x},{z} has air on top"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn biomes_are_mixed_over_a_wide_area() {
+        let g = WorldGen::new(4242);
+        let mut seen = [false; 8];
+        for x in -2000..2000 {
+            for z in -2000..2000 {
+                seen[g.biome_at(x, z).index() as usize] = true;
+                if seen.iter().all(|s| *s) {
+                    break;
+                }
+            }
+            if seen.iter().all(|s| *s) {
+                break;
+            }
+        }
+        let count = seen.iter().filter(|s| **s).count();
+        assert!(count >= 5, "only {count} biomes generated");
+    }
+}

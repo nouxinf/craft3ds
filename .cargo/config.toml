@@ -1,0 +1,12 @@
+[build]
+target = "armv6k-nintendo-3ds"
+
+[target.armv6k-nintendo-3ds]
+# Absolute path: cargo-3ds does not put devkitARM on PATH for us.
+linker = "C:/devkitPro/devkitARM/bin/arm-none-eabi-gcc.exe"
+# libcitro3d references libctru symbols, so it must be scanned first.
+# (citro3d-sys also emits this; cargo-3ds appends -lctru last, so this keeps order sane.)
+rustflags = ["-Clink-arg=-lcitro3d"]
+
+[net]
+git-fetch-with-cli = true

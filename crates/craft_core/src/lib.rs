@@ -1,0 +1,30 @@
+//! Platform-agnostic simulation core for craft3ds.
+//!
+//! Nothing here knows about the Nintendo 3DS: it builds and its tests run on the
+//! host, which is what keeps the world generation, lighting, meshing, physics
+//! and save format verifiable without a device.
+//!
+//! Performance rules for this crate, driven by the target hardware (single
+//! 268 MHz ARM11 core, 16 KB L1 caches, no NEON):
+//!
+//! * `f32` only. `f64` is software-emulated on this CPU.
+//! * No allocation in per-tick or per-frame paths; buffers are owned and reused.
+//! * Data-oriented layout with contiguous vertical slices.
+
+pub mod blocks;
+pub mod game;
+pub mod items;
+pub mod light;
+pub mod math;
+pub mod mesh;
+pub mod noise;
+pub mod rng;
+pub mod sim;
+pub mod world;
+pub mod worldgen;
+
+pub use game::Game;
+pub use world::World;
+
+/// Version string reported in the pause screen and save files.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

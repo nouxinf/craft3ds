@@ -1,0 +1,8 @@
+[package]
+name = "craft_core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Platform-agnostic simulation core for craft3ds"
+
+[dependencies]

@@ -1,0 +1,1146 @@
+//! craft3ds: a Minecraft Beta 1.8-equivalent voxel game for the Nintendo 3DS.
+//!
+//! This file owns the application: service startup, the 20 Hz simulation loop,
+//! chunk streaming inside a frame budget, the interface screens, and saving.
+
+mod gfx;
+mod ui;
+
+use std::collections::HashMap;
+
+use citro3d_sys as c3d;
+use ctru::services::{
+    apt::Apt,
+    gfx::Gfx as CtruGfx,
+    hid::{Hid, KeyPad},
+};
+use ctru_sys as sys;
+
+use craft_core::game::{Game, Input, TICK};
+use craft_core::items;
+use craft_core::mesh;
+use craft_core::sim::{self, GameMode, MobKind};
+use craft_core::world::{ChunkPos, SECTIONS};
+
+use gfx::{FlatVertex, Gfx, SectionBuf};
+use ui::{Color, GREEN, PANEL, PANEL_LIGHT, RED, WHITE, YELLOW};
+
+const SAVE_DIR: &str = "sdmc:/3ds/craft3ds";
+const SAVE_FILE: &str = "sdmc:/3ds/craft3ds/world.bin";
+/// Transparent section meshes are stored with this offset added to `sy`.
+const TRANSPARENT_OFFSET: u8 = 128;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Play,
+    Craft,
+    Pause,
+}
+
+struct App {
+    game: Game,
+    gfx: Gfx,
+    /// GPU buffers, keyed by (chunk x, chunk z, section y). Transparent meshes
+    /// use `sy + TRANSPARENT_OFFSET`.
+    sections: HashMap<(i32, i32, u8), SectionBuf>,
+    screen: Screen,
+    radius: i32,
+    craft_scroll: usize,
+    craft_rows: Vec<ui::RecipeRow>,
+    last_time: u64,
+    tick_accum: f32,
+    fps: f32,
+    show_debug: bool,
+    autosave: f32,
+    /// Set when the touch screen was released, so a tap fires once.
+    touch_latch: bool,
+    keys: KeyPad,
+    diag_timer: u32,
+    gen_ms: u64,
+    mesh_ms: u64,
+    test_mode: bool,
+    /// Draw only the layout probe: corner markers at known coordinates.
+    probe_mode: bool,
+    /// Dump the LCD framebuffers to the SD card at a few fixed frames. Selected
+    /// by creating `capture.txt`; lets a headless emulator run be inspected.
+    capture: bool,
+    frames: u32,
+}
+
+impl App {
+    fn new() -> App {
+        let seed = unsafe { (sys::osGetTime() as u64) ^ 0x5DEECE66D };
+        let game = load_game().unwrap_or_else(|| Game::new(seed));
+        let mode = std::fs::read_to_string("sdmc:/3ds/craft3ds/mode.txt")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let test_mode = mode == "tri";
+        let probe_mode = mode == "probe";
+        let capture = std::fs::metadata(format!("{SAVE_DIR}/capture.txt")).is_ok();
+        let gfx = Gfx::new(test_mode);
+        diag(&format!(
+            "boot seed {} linear_kb {} {}",
+            game.seed,
+            unsafe { sys::linearSpaceFree() } / 1024,
+            gfx.info
+        ));
+        App {
+            gfx,
+            game,
+            sections: HashMap::new(),
+            screen: Screen::Play,
+            radius: 6,
+            craft_scroll: 0,
+            craft_rows: Vec::new(),
+            last_time: gfx::ticks(),
+            tick_accum: 0.0,
+            fps: 0.0,
+            show_debug: false,
+            autosave: 0.0,
+            touch_latch: false,
+            keys: KeyPad::empty(),
+            diag_timer: 0,
+            gen_ms: 0,
+            mesh_ms: 0,
+            test_mode,
+            probe_mode,
+            capture,
+            frames: 0,
+        }
+    }
+
+    fn frame(&mut self, hid: &mut Hid) {
+        self.frames = self.frames.wrapping_add(1);
+        let now = gfx::ticks();
+        let dt_us = gfx::ticks_to_us(now.saturating_sub(self.last_time));
+        self.last_time = now;
+        let dt = (dt_us as f32 / 1_000_000.0).min(0.1);
+        if dt > 0.0 {
+            self.fps = self.fps * 0.9 + (1.0 / dt) * 0.1;
+        }
+
+        let keys = hid.keys_held();
+        let down = hid.keys_down();
+        self.keys = keys;
+
+        if down.contains(KeyPad::START) {
+            self.screen = if self.screen == Screen::Pause {
+                Screen::Play
+            } else {
+                Screen::Pause
+            };
+        }
+        if down.contains(KeyPad::SELECT) {
+            let mode = if self.game.player.mode == GameMode::Creative {
+                GameMode::Survival
+            } else {
+                GameMode::Creative
+            };
+            self.game.player.mode = mode;
+            self.game.player.flying = mode == GameMode::Creative;
+            self.game.message(match mode {
+                GameMode::Creative => "Creative mode",
+                GameMode::Survival => "Survival mode",
+            });
+        }
+        if down.contains(KeyPad::Y) {
+            self.show_debug = !self.show_debug;
+        }
+
+        if keys.contains(KeyPad::TOUCH) {
+            let (tx, ty) = hid.touch_position();
+            if !self.touch_latch {
+                self.touch_latch = true;
+                self.handle_touch(tx as f32, ty as f32);
+            }
+        } else {
+            self.touch_latch = false;
+        }
+
+        if self.screen == Screen::Play {
+            let input = self.read_input(hid, keys);
+            self.tick_accum += dt;
+            let mut steps = 0;
+            while self.tick_accum >= TICK && steps < 4 {
+                self.game.tick(&input);
+                self.tick_accum -= TICK;
+                steps += 1;
+            }
+            if steps == 4 {
+                self.tick_accum = 0.0;
+            }
+        } else {
+            self.game.time_of_day = (self.game.time_of_day + dt * 20.0) % craft_core::game::DAY_TICKS;
+            self.game.update_daylight();
+        }
+
+        if !self.test_mode {
+            self.stream();
+            self.upload_dirty_meshes();
+        }
+        self.render();
+        if self.capture && matches!(self.frames, 60 | 180 | 360) {
+            dump_screen(sys::GFX_TOP, &format!("{SAVE_DIR}/top{}.raw", self.frames));
+            dump_screen(sys::GFX_BOTTOM, &format!("{SAVE_DIR}/bot{}.raw", self.frames));
+        }
+
+        self.diag_timer += 1;
+        if self.diag_timer >= 30 {
+            self.diag_timer = 0;
+            let st = &self.gfx.stats;
+            let p = self.game.player.body.pos;
+            let eye = self.game.player.eye();
+            let d = self.game.player.look_dir();
+            let (bx, by, bz) = (p.x as i32, p.y as i32, p.z as i32);
+            let mut column = String::new();
+            for y in (by - 3)..=(by + 4) {
+                column.push_str(&format!(
+                    "{}:{}, ",
+                    y,
+                    self.game.world.get_block(bx, y, bz)
+                ));
+            }
+            let hit = sim::raycast(&self.game.world, eye, d, 6.0)
+                .map(|h| format!("{:.2}", (h.x as f32 - eye.x) * d.x + (h.y as f32 - eye.y) * d.y + (h.z as f32 - eye.z) * d.z))
+                .unwrap_or_else(|| "none".to_string());
+            diag(&format!(
+                "fps {} sections {} drawn {} tris {} linear_kb {} chunks {} dirty {} gen_ms {} mesh_ms {} | pos {:.1} {:.1} {:.1} eye {:?} dir {:.2} {:.2} {:.2} sky {} light {} ground {} seed {} col {} hit {} | {}",
+                self.fps as i32,
+                self.sections.len(),
+                st.sections,
+                st.triangles,
+                unsafe { sys::linearSpaceFree() } / 1024,
+                self.game.world.loaded_count(),
+                self.game.world.chunks.values().filter(|c| c.dirty).count(),
+                self.gen_ms,
+                self.mesh_ms,
+                p.x,
+                p.y,
+                p.z,
+                self.game
+                    .world
+                    .get_block(eye.x as i32, eye.y as i32, eye.z as i32),
+                d.x,
+                d.y,
+                d.z,
+                self.game.daylight as i32,
+                self.game.world.sky_light(p.x as i32, p.y as i32 + 1, p.z as i32),
+                self.game.player.on_ground,
+                self.game.seed,
+                column,
+                hit,
+                self.gfx.info,
+            ));
+            let (mut fw, mut fh) = (0u16, 0u16);
+            unsafe {
+                sys::gfxGetFramebuffer(sys::GFX_TOP, sys::GFX_LEFT, &mut fw, &mut fh);
+            }
+            // Frame format probe: which pixel format the LCD actually uses, and
+            // the real framebuffer dimensions citro3d must be told about.
+            let probe = format!(
+                "fmt_top {} fmt_bot {} fb {}x{} frame_ok {} target_ok {} draws {}",
+                unsafe { sys::gfxGetScreenFormat(sys::GFX_TOP) },
+                unsafe { sys::gfxGetScreenFormat(sys::GFX_BOTTOM) },
+                fw,
+                fh,
+                self.gfx.stats.frame_ok,
+                self.gfx.stats.target_ok,
+                self.gfx.stats.draws
+            );
+            let _ = std::fs::write(format!("{SAVE_DIR}/fmt.txt"), probe);
+        }
+
+        self.autosave += dt;
+        if self.autosave > 60.0 {
+            self.autosave = 0.0;
+            if self.game.dirty_save {
+                save_game(&self.game);
+                self.game.dirty_save = false;
+            }
+        }
+    }
+
+    fn read_input(&mut self, hid: &Hid, keys: KeyPad) -> Input {
+        let (cx, cy) = hid.circlepad_position();
+        let norm = |v: i16| -> f32 {
+            let f = v as f32 / 156.0;
+            if f.abs() < 0.18 {
+                0.0
+            } else {
+                f.clamp(-1.0, 1.0)
+            }
+        };
+        let mut input = Input {
+            forward: -norm(cy),
+            strafe: norm(cx),
+            jump: keys.contains(KeyPad::A),
+            sneak: keys.contains(KeyPad::R) && keys.contains(KeyPad::DPAD_DOWN),
+            attack: keys.contains(KeyPad::L),
+            use_item: keys.contains(KeyPad::R) && !keys.contains(KeyPad::DPAD_DOWN),
+            look_dx: 0.0,
+            look_dy: 0.0,
+        };
+        // The D-pad turns the camera; on an old 3DS without a second stick this
+        // is the only way to look around while moving.
+        let look = 0.05;
+        if keys.contains(KeyPad::DPAD_LEFT) {
+            input.look_dx -= look;
+        }
+        if keys.contains(KeyPad::DPAD_RIGHT) {
+            input.look_dx += look;
+        }
+        if keys.contains(KeyPad::DPAD_UP) {
+            input.look_dy += look * 0.75;
+        }
+        if keys.contains(KeyPad::DPAD_DOWN) && !keys.contains(KeyPad::R) {
+            input.look_dy -= look * 0.75;
+        }
+        self.game.player.sprinting = keys.contains(KeyPad::B);
+        if self.game.player.mode == GameMode::Creative {
+            // B places blocks in creative rather than sprinting.
+            self.game.player.sprinting = false;
+            input.use_item = keys.contains(KeyPad::B);
+        }
+        input
+    }
+
+    /// Generate missing chunks, nearest first, inside a time budget.
+    fn stream(&mut self) {
+        let center = self.player_chunk();
+        let started = gfx::ticks();
+        for pos in self.game.missing_chunks(center, self.radius) {
+            if gfx::ticks_to_us(gfx::ticks() - started) > 6000 {
+                break;
+            }
+            self.game.generate_chunk(pos);
+        }
+        self.gen_ms = gfx::ticks_to_us(gfx::ticks().saturating_sub(started)) / 1000;
+        self.game.unload_far(center, self.radius);
+        self.game.unstick_player();
+        // Drop GPU buffers for chunks that are gone.
+        let world = &self.game.world;
+        self.sections
+            .retain(|(cx, cz, _), _| world.chunks.contains_key(&ChunkPos(*cx, *cz)));
+    }
+
+    fn player_chunk(&self) -> ChunkPos {
+        let p = self.game.player.body.pos;
+        ChunkPos::from_block(p.x.floor() as i32, p.z.floor() as i32)
+    }
+
+    /// Remesh dirty chunks, nearest first, inside a time budget.
+    fn upload_dirty_meshes(&mut self) {
+        let started = gfx::ticks();
+        let elapsed_us = || gfx::ticks_to_us(gfx::ticks().saturating_sub(started));
+        let center = self.player_chunk();
+        let mut dirty: Vec<(i32, ChunkPos)> = self
+            .game
+            .world
+            .chunks
+            .iter()
+            .filter(|(_, c)| c.dirty)
+            .map(|(p, _)| ((p.0 - center.0).abs() + (p.1 - center.1).abs(), *p))
+            .collect();
+        dirty.sort_unstable_by_key(|(d, _)| *d);
+
+        let daylight = self.game.daylight;
+        // Whole chunks per step: aborting half way through one would leave it
+        // dirty and it would be chosen again next frame, starving every other
+        // chunk for as long as the player stays put.
+        for (_, pos) in dirty {
+            let mut complete = true;
+            for sy in 0..SECTIONS {
+                let (opaque, clear) = mesh::build_section(&self.game.world, pos, sy, daylight);
+                for (offset, data) in [(0u8, &opaque), (TRANSPARENT_OFFSET, &clear)] {
+                    let key = (pos.0, pos.1, sy as u8 + offset);
+                    if data.is_empty() {
+                        if let Some(old) = self.sections.remove(&key) {
+                            self.gfx.free_section(old);
+                        }
+                        continue;
+                    }
+                    match gfx::upload_mesh(&mut self.gfx, &data.verts, &data.indices) {
+                        Some(buf) => {
+                            if let Some(old) = self.sections.insert(key, buf) {
+                                self.gfx.free_section(old);
+                            }
+                        }
+                        None => complete = false,
+                    }
+                }
+            }
+            if complete {
+                if let Some(c) = self.game.world.chunks.get_mut(&pos) {
+                    c.dirty = false;
+                }
+            }
+            if elapsed_us() > 12000 {
+                break;
+            }
+        }
+        self.mesh_ms = elapsed_us() / 1000;
+    }
+
+    fn render(&mut self) {
+        if self.probe_mode {
+            self.gfx.begin_frame(0x000000ff, 0x000000ff);
+            self.gfx.force_viewport(gfx::TOP_H as u32, gfx::TOP_W as u32);
+            self.gfx
+                .layout_probe(gfx::TOP_W as f32, gfx::TOP_H as f32, [255, 255, 255, 255]);
+            self.gfx.draw_on_bottom();
+            self.gfx
+                .force_viewport(gfx::BOTTOM_H as u32, gfx::BOTTOM_W as u32);
+            self.gfx
+                .layout_probe(gfx::BOTTOM_W as f32, gfx::BOTTOM_H as f32, [0, 128, 0, 255]);
+            self.gfx.end_frame();
+            return;
+        }
+        if self.test_mode {
+            // Isolation mode: clear, then draw the minimal triangle.
+            self.gfx.begin_frame(0x202020ff, 0x202020ff);
+            self.gfx.minimal_triangle();
+            self.gfx.end_frame();
+            return;
+        }
+        let eye = self.game.player.eye();
+        let dir = self.game.player.look_dir();
+        let sky = self.sky_color();
+        self.gfx.begin_frame(sky, 0x0a0a10ff);
+
+        let fov = 70.0f32.to_radians();
+        let aspect = gfx::TOP_W as f32 / gfx::TOP_H as f32;
+        let far = self.radius as f32 * 16.0 + 24.0;
+        let mut proj: c3d::C3D_Mtx = unsafe { std::mem::zeroed() };
+        let mut view: c3d::C3D_Mtx = unsafe { std::mem::zeroed() };
+        let mut pv: c3d::C3D_Mtx = unsafe { std::mem::zeroed() };
+        unsafe {
+            c3d::Mtx_PerspTilt(&mut proj, fov, aspect, 0.05, far, false);
+            c3d::Mtx_LookAt(
+                &mut view,
+                gfx::fvec(eye.x, eye.y, eye.z, 1.0),
+                gfx::fvec(eye.x + dir.x, eye.y + dir.y, eye.z + dir.z, 1.0),
+                gfx::fvec(0.0, 1.0, 0.0, 0.0),
+                false,
+            );
+            c3d::Mtx_Multiply(&mut pv, &proj, &view);
+        }
+
+        self.gfx.fog_start = far * 0.60;
+        self.gfx.fog_end = far * 0.92;
+        let [sr, sg, sb] = self.sky_rgb();
+        self.gfx.fog_color = [
+            sr as f32 / 255.0,
+            sg as f32 / 255.0,
+            sb as f32 / 255.0,
+        ];
+        self.gfx.terrain_begin(&view, &proj);
+
+        // Opaque pass: near to far so early depth rejection helps.
+        let mut opaque: Vec<((i32, i32, u8), [f32; 3], f32)> = Vec::with_capacity(256);
+        for (&(cx, cz, sy), _) in self.sections.iter() {
+            if sy >= TRANSPARENT_OFFSET {
+                continue;
+            }
+            let origin = [
+                (cx * 16) as f32,
+                (sy as i32 * 16) as f32,
+                (cz * 16) as f32,
+            ];
+            let (dx, dy, dz) = (
+                origin[0] + 8.0 - eye.x,
+                origin[1] + 8.0 - eye.y,
+                origin[2] + 8.0 - eye.z,
+            );
+            let dist2 = dx * dx + dy * dy + dz * dz;
+            if dist2 > (far + 20.0) * (far + 20.0) {
+                continue;
+            }
+            // Section centre behind the camera and out of range: skip.
+            if dx * dir.x + dy * dir.y + dz * dir.z < -20.0 {
+                continue;
+            }
+            opaque.push(((cx, cz, sy), origin, dist2));
+        }
+        opaque.sort_unstable_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+        for (key, origin, _) in &opaque {
+            if let Some(buf) = self.sections.get(key) {
+                self.gfx.draw_section(buf, *origin, false);
+            }
+        }
+
+        // Transparent pass: far to near, depth writes off.
+        let mut clear: Vec<((i32, i32, u8), [f32; 3], f32)> = Vec::new();
+        for (&(cx, cz, sy), _) in self.sections.iter() {
+            if sy < TRANSPARENT_OFFSET {
+                continue;
+            }
+            let origin = [
+                (cx * 16) as f32,
+                ((sy - TRANSPARENT_OFFSET) as i32 * 16) as f32,
+                (cz * 16) as f32,
+            ];
+            let (dx, dy, dz) = (
+                origin[0] + 8.0 - eye.x,
+                origin[1] + 8.0 - eye.y,
+                origin[2] + 8.0 - eye.z,
+            );
+            clear.push(((cx, cz, sy), origin, dx * dx + dy * dy + dz * dz));
+        }
+        clear.sort_unstable_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        for (key, origin, _) in &clear {
+            if let Some(buf) = self.sections.get(key) {
+                self.gfx.draw_section(buf, *origin, true);
+            }
+        }
+
+        // Entities and the block highlight share one flat batch in world space.
+        let mut world_ui: Vec<FlatVertex> = Vec::with_capacity(512);
+        self.build_entities(&mut world_ui);
+        self.build_highlight(&mut world_ui);
+        if !world_ui.is_empty() {
+            self.gfx.flat_begin(&pv);
+            self.gfx.draw_flat(&world_ui, 0, true);
+        }
+
+        // Top screen interface.
+        let mut top = ui::Painter::new();
+        self.build_top_hud(&mut top);
+        self.draw_painter_top(&top);
+
+
+        // Bottom screen interface.
+        self.gfx.draw_on_bottom();
+        let mut bottom = ui::Painter::new();
+        match self.screen {
+            Screen::Play => self.build_bottom_play(&mut bottom),
+            Screen::Craft => self.build_bottom_craft(&mut bottom),
+            Screen::Pause => self.build_bottom_pause(&mut bottom),
+        }
+        self.draw_painter_bottom(&bottom);
+
+        self.gfx.end_frame();
+    }
+
+    /// citro3d takes clear colours as 0xRRGGBBAA.
+    fn sky_color(&self) -> u32 {
+        let [r, g, b] = self.sky_rgb();
+        ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | 0xFF
+    }
+
+    fn sky_rgb(&self) -> [u8; 3] {
+        let d = self.game.daylight.clamp(0.0, 1.0);
+        let lift = 0.12;
+        let r = (0x38 as f32 * (d + lift)) as u32;
+        let g = (0x6c as f32 * (d + lift)) as u32;
+        let b = (0xc8 as f32 * (d + lift * 1.4)) as u32;
+        [r.min(255) as u8, g.min(255) as u8, b.min(255) as u8]
+    }
+
+    fn build_entities(&self, out: &mut Vec<FlatVertex>) {
+        for e in &self.game.entities {
+            if !e.alive {
+                continue;
+            }
+            let (body, head, legs) = mob_colours(e.kind);
+            let hurt = e.hurt_time > 0.0;
+            let body = if hurt { [255, 130, 130, 255] } else { body };
+            let head = if hurt { [255, 150, 150, 255] } else { head };
+            let p = e.body.pos;
+            let w = e.body.width.max(0.2);
+            let h = e.body.height.max(0.2);
+            push_box(
+                out,
+                [p.x - w * 0.45, p.y, p.z - w * 0.28],
+                [p.x + w * 0.45, p.y + h * 0.42, p.z + w * 0.28],
+                legs,
+            );
+            push_box(
+                out,
+                [p.x - w * 0.5, p.y + h * 0.40, p.z - w * 0.3],
+                [p.x + w * 0.5, p.y + h * 0.78, p.z + w * 0.3],
+                body,
+            );
+            let hw = w * 0.6;
+            push_box(
+                out,
+                [p.x - hw, p.y + h * 0.78, p.z - hw],
+                [p.x + hw, p.y + h, p.z + hw],
+                head,
+            );
+        }
+    }
+
+    fn build_highlight(&self, out: &mut Vec<FlatVertex>) {
+        let eye = self.game.player.eye();
+        let dir = self.game.player.look_dir();
+        if let Some(hit) = sim::raycast(&self.game.world, eye, dir, 5.0) {
+            let (x, y, z) = (hit.x as f32, hit.y as f32, hit.z as f32);
+            let e = 0.004;
+            push_box(
+                out,
+                [x - e, y - e, z - e],
+                [x + 1.0 + e, y + 1.0 + e, z + 1.0 + e],
+                [0, 0, 0, 70],
+            );
+        }
+    }
+
+    fn build_top_hud(&self, p: &mut ui::Painter) {
+        let keys = self.keys;
+        let cx = gfx::TOP_W as f32 * 0.5;
+        let cy = gfx::TOP_H as f32 * 0.5;
+        p.solid(cx - 6.0, cy - 0.5, 12.0, 1.0, [255, 255, 255, 190]);
+        p.solid(cx - 0.5, cy - 6.0, 1.0, 12.0, [255, 255, 255, 190]);
+
+        // Hotbar.
+        let slot = 22.0;
+        let total = slot * 9.0;
+        let x0 = (gfx::TOP_W as f32 - total) * 0.5;
+        let y0 = gfx::TOP_H as f32 - slot - 2.0;
+        for i in 0..9 {
+            let x = x0 + i as f32 * slot;
+            let sel = i == self.game.inventory.selected;
+            p.solid(x, y0, slot - 2.0, slot - 2.0, if sel { PANEL_LIGHT } else { PANEL });
+            p.frame_rect(
+                x,
+                y0,
+                slot - 2.0,
+                slot - 2.0,
+                1.0,
+                if sel { WHITE } else { [95, 95, 115, 200] },
+            );
+            let s = &self.game.inventory.slots[i];
+            if !s.is_empty() {
+                p.icon(s.item, x + 3.0, y0 + 3.0, slot - 9.0, WHITE);
+                if s.count > 1 {
+                    p.text_shadow(
+                        &format!("{}", s.count),
+                        x + slot - 13.0,
+                        y0 + slot - 13.0,
+                        1.0,
+                        WHITE,
+                    );
+                }
+            }
+        }
+
+        // Hearts on the left, hunger on the right.
+        let row_y = y0 - 11.0;
+        for i in 0..10 {
+            let x = x0 + i as f32 * 8.0;
+            let filled = self.game.player.health > (i as f32) * 2.0;
+            p.solid(x, row_y, 7.0, 7.0, if filled { RED } else { [50, 28, 28, 190] });
+        }
+        for i in 0..10 {
+            let x = x0 + total - (i as f32 + 1.0) * 8.0;
+            let filled = self.game.player.hunger > (i as f32) * 2.0;
+            p.solid(x, row_y, 7.0, 7.0, if filled { YELLOW } else { [52, 46, 26, 190] });
+        }
+
+        // Messages, newest last.
+        let mut my = 6.0;
+        for (msg, _) in self.game.messages.iter() {
+            p.text_shadow(msg, 6.0, my, 1.0, WHITE);
+            my += 10.0;
+        }
+
+        if self.game.player.dead {
+            p.solid(0.0, 92.0, gfx::TOP_W as f32, 44.0, [0, 0, 0, 190]);
+            p.text_shadow("YOU DIED", 158.0, 100.0, 2.0, RED);
+            p.text_shadow("TAP THE LOWER SCREEN TO RESPAWN", 62.0, 122.0, 1.0, WHITE);
+        }
+
+        if self.show_debug {
+            let st = &self.gfx.stats;
+            p.text_shadow(
+                &format!(
+                    "{} FPS  DRAWS {}  TRIS {}  MEM {}K",
+                    self.fps as i32,
+                    st.draws,
+                    st.triangles,
+                    unsafe { sys::linearSpaceFree() } / 1024
+                ),
+                4.0,
+                4.0,
+                1.0,
+                GREEN,
+            );
+            let pp = &self.game.player.body.pos;
+            let (bx, by, bz) = (
+                pp.x.floor() as i32,
+                pp.y.floor() as i32,
+                pp.z.floor() as i32,
+            );
+            p.text_shadow(
+                &format!(
+                    "XYZ {} {} {}  SKY {}  CHUNKS {}  D{}  {}",
+                    bx,
+                    by,
+                    bz,
+                    self.game.world.sky_light(bx, by + 1, bz),
+                    self.game.world.loaded_count(),
+                    self.radius,
+                    if keys.contains(KeyPad::R) { "R" } else { " " }
+                ),
+                4.0,
+                14.0,
+                1.0,
+                GREEN,
+            );
+        }
+    }
+
+    fn build_bottom_play(&self, p: &mut ui::Painter) {
+        let w = gfx::BOTTOM_W as f32;
+        p.solid(0.0, 0.0, w, 18.0, PANEL);
+        p.text("CRAFT3DS", 6.0, 5.0, 1.0, WHITE);
+        let hour = (self.game.time_of_day / 1000.0) as i32;
+        p.text(
+            &format!(
+                "{}  {:02}:00",
+                if self.game.is_night() { "NIGHT" } else { "DAY" },
+                hour % 24
+            ),
+            w - 78.0,
+            5.0,
+            1.0,
+            YELLOW,
+        );
+
+        // Nine item buttons, three columns wide so they are finger-sized.
+        let bw = (w - 20.0) / 3.0;
+        let bh = 40.0;
+        for i in 0..9 {
+            let col = (i % 3) as f32;
+            let row = (i / 3) as f32;
+            let x = 5.0 + col * (bw + 5.0);
+            let y = 24.0 + row * (bh + 4.0);
+            let sel = i == self.game.inventory.selected;
+            p.solid(x, y, bw, bh, if sel { PANEL_LIGHT } else { PANEL });
+            p.frame_rect(x, y, bw, bh, 1.0, if sel { WHITE } else { [85, 85, 100, 200] });
+            let s = &self.game.inventory.slots[i];
+            if !s.is_empty() {
+                p.icon(s.item, x + 4.0, y + 7.0, 22.0, WHITE);
+                p.text(&format!("{}", s.count), x + 30.0, y + 7.0, 1.0, WHITE);
+                p.text(ui::label(s.item), x + 4.0, y + 30.0, 1.0, [195, 195, 205, 255]);
+            }
+        }
+
+        let y = 24.0 + 3.0 * (bh + 4.0) + 4.0;
+        let half = (w - 20.0) / 2.0;
+        p.solid(5.0, y, half, 24.0, PANEL_LIGHT);
+        p.text("CRAFTING", 5.0 + half * 0.5 - 20.0, y + 8.0, 1.0, WHITE);
+        p.solid(15.0 + half, y, half, 24.0, PANEL_LIGHT);
+        p.text("SAVE", 15.0 + half + half * 0.5 - 12.0, y + 8.0, 1.0, WHITE);
+
+        let y2 = y + 30.0;
+        p.solid(5.0, y2, half, 24.0, PANEL_LIGHT);
+        p.text(&format!("DISTANCE {}", self.radius), 5.0 + 8.0, y2 + 8.0, 1.0, WHITE);
+        p.solid(15.0 + half, y2, half, 24.0, PANEL_LIGHT);
+        p.text("PAUSE", 15.0 + half + half * 0.5 - 16.0, y2 + 8.0, 1.0, WHITE);
+
+        p.text(
+            &format!(
+                "{} MOBS   SEED {}",
+                self.game.entities.len(),
+                self.game.seed as u32
+            ),
+            6.0,
+            gfx::BOTTOM_H as f32 - 11.0,
+            1.0,
+            [165, 165, 185, 255],
+        );
+    }
+
+    fn build_bottom_craft(&self, p: &mut ui::Painter) {
+        let w = gfx::BOTTOM_W as f32;
+        p.solid(0.0, 0.0, w, 18.0, PANEL);
+        p.text("CRAFTING", 6.0, 5.0, 1.0, WHITE);
+        p.solid(w - 50.0, 2.0, 46.0, 14.0, PANEL_LIGHT);
+        p.text("BACK", w - 42.0, 5.0, 1.0, WHITE);
+
+        let per_page = 6;
+        let max_scroll = self.craft_rows.len().saturating_sub(per_page);
+        let scroll = self.craft_scroll.min(max_scroll);
+        for (i, row) in self.craft_rows.iter().enumerate().skip(scroll).take(per_page) {
+            let ry = 22.0 + (i - scroll) as f32 * 33.0;
+            let dim = if row.craftable { WHITE } else { [110, 110, 125, 255] };
+            p.solid(4.0, ry, w - 12.0, 30.0, if row.craftable { PANEL_LIGHT } else { PANEL });
+            p.icon(row.result, 8.0, ry + 3.0, 24.0, dim);
+            p.text(ui::label(row.result), 38.0, ry + 4.0, 1.0, dim);
+            p.text(&self.requirements(row.index), 38.0, ry + 15.0, 1.0, [175, 175, 190, 255]);
+            p.text(&format!("x{}", row.count), w - 34.0, ry + 10.0, 1.0, dim);
+        }
+        let hint = if max_scroll > 0 && scroll < max_scroll {
+            "TAP HERE FOR MORE"
+        } else {
+            "TAP A RECIPE TO CRAFT IT"
+        };
+        p.text(hint, 8.0, gfx::BOTTOM_H as f32 - 11.0, 1.0, [165, 165, 185, 255]);
+    }
+
+    fn requirements(&self, index: usize) -> String {
+        let mut out = String::new();
+        if index < items::SHAPED.len() {
+            let r = &items::SHAPED[index];
+            let (_, need) = items::can_craft(&self.game.inventory, r);
+            for (item, n) in need.iter().take(3) {
+                out.push_str(&format!("{} {}  ", ui::label(*item), n));
+            }
+        } else {
+            let r = &items::SHAPELESS[index - items::SHAPED.len()];
+            for item in r.ingredients.iter().take(3) {
+                out.push_str(&format!("{}  ", ui::label(*item)));
+            }
+        }
+        out
+    }
+
+    fn build_bottom_pause(&self, p: &mut ui::Painter) {
+        let w = gfx::BOTTOM_W as f32;
+        p.text("PAUSED", w * 0.5 - 21.0, 26.0, 2.0, WHITE);
+        let bw = w - 40.0;
+        for (i, label) in ["RESUME", "SAVE WORLD", "QUIT TO TITLE"].iter().enumerate() {
+            let y = 78.0 + i as f32 * 42.0;
+            p.solid(20.0, y, bw, 34.0, PANEL_LIGHT);
+            p.text(label, 20.0 + bw * 0.5 - label.len() as f32 * 3.0, y + 13.0, 1.0, WHITE);
+        }
+        p.text(
+            &format!("SEED {}   TX {}   RX {}", self.game.seed as u32, 0, 0),
+            20.0,
+            gfx::BOTTOM_H as f32 - 12.0,
+            1.0,
+            [160, 160, 180, 255],
+        );
+    }
+
+    fn draw_painter_top(&mut self, p: &ui::Painter) {
+        let m = ortho(gfx::TOP_W as f32, gfx::TOP_H as f32);
+        self.gfx.flat_begin(&m);
+        self.gfx.draw_flat(&p.verts, 0, false);
+        self.gfx.draw_flat(&p.font_verts, 1, false);
+    }
+
+    fn draw_painter_bottom(&mut self, p: &ui::Painter) {
+        let m = ortho(gfx::BOTTOM_W as f32, gfx::BOTTOM_H as f32);
+        self.gfx.flat_begin(&m);
+        self.gfx.draw_flat(&p.verts, 0, false);
+        self.gfx.draw_flat(&p.font_verts, 1, false);
+    }
+
+    fn handle_touch(&mut self, x: f32, y: f32) {
+        let w = gfx::BOTTOM_W as f32;
+        match self.screen {
+            Screen::Play => {
+                if self.game.player.dead {
+                    self.game.respawn();
+                    return;
+                }
+                let bw = (w - 20.0) / 3.0;
+                let bh = 40.0;
+                for i in 0..9 {
+                    let bx = 5.0 + (i % 3) as f32 * (bw + 5.0);
+                    let by = 24.0 + (i / 3) as f32 * (bh + 4.0);
+                    if x >= bx && x <= bx + bw && y >= by && y <= by + bh {
+                        self.game.inventory.selected = i;
+                        return;
+                    }
+                }
+                let row = 24.0 + 3.0 * (bh + 4.0) + 4.0;
+                let half = (w - 20.0) / 2.0;
+                if y >= row && y <= row + 24.0 {
+                    if x < 10.0 + half {
+                        self.craft_rows = ui::recipe_rows(&self.game.inventory);
+                        self.craft_scroll = 0;
+                        self.screen = Screen::Craft;
+                    } else {
+                        save_game(&self.game);
+                        self.game.dirty_save = false;
+                        self.game.message("World saved");
+                    }
+                    return;
+                }
+                if y >= row + 30.0 && y <= row + 54.0 {
+                    if x < 10.0 + half {
+                        self.radius = match self.radius {
+                            4 => 6,
+                            6 => 8,
+                            _ => 4,
+                        };
+                        self.game.message("Draw distance changed");
+                    } else {
+                        self.screen = Screen::Pause;
+                    }
+                }
+            }
+            Screen::Craft => {
+                if x >= w - 52.0 && y <= 18.0 {
+                    self.screen = Screen::Play;
+                    return;
+                }
+                let per_page = 6;
+                let max_scroll = self.craft_rows.len().saturating_sub(per_page);
+                let scroll = self.craft_scroll.min(max_scroll);
+                for (i, row) in self.craft_rows.iter().enumerate().skip(scroll).take(per_page) {
+                    let ry = 22.0 + (i - scroll) as f32 * 33.0;
+                    if y >= ry && y <= ry + 30.0 && x >= 4.0 {
+                        let index = row.index;
+                        let craftable = row.craftable;
+                        if craftable && items::craft_recipe(&mut self.game.inventory, index) {
+                            self.game.message("Crafted");
+                            self.game.dirty_save = true;
+                        }
+                        self.craft_rows = ui::recipe_rows(&self.game.inventory);
+                        return;
+                    }
+                }
+                if y > gfx::BOTTOM_H as f32 - 22.0 {
+                    self.craft_scroll = if scroll < max_scroll { scroll + per_page } else { 0 };
+                }
+            }
+            Screen::Pause => {
+                let bw = w - 40.0;
+                for i in 0..3 {
+                    let by = 78.0 + i as f32 * 42.0;
+                    if x >= 20.0 && x <= 20.0 + bw && y >= by && y <= by + 34.0 {
+                        match i {
+                            0 => self.screen = Screen::Play,
+                            1 => {
+                                save_game(&self.game);
+                                self.game.dirty_save = false;
+                                self.screen = Screen::Play;
+                                self.game.message("World saved");
+                            }
+                            _ => {
+                                save_game(&self.game);
+                                self.game.dirty_save = false;
+                                self.screen = Screen::Play;
+                                self.game.message("Saved");
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn mob_colours(kind: MobKind) -> (Color, Color, Color) {
+    match kind {
+        MobKind::Pig => ([240, 160, 160, 255], [245, 175, 175, 255], [230, 140, 140, 255]),
+        MobKind::Sheep => ([238, 238, 232, 255], [242, 236, 224, 255], [225, 220, 210, 255]),
+        MobKind::Cow => ([60, 48, 40, 255], [70, 56, 46, 255], [235, 235, 230, 255]),
+        MobKind::Chicken => ([240, 240, 240, 255], [250, 250, 250, 255], [240, 190, 60, 255]),
+        MobKind::Squid => ([60, 70, 110, 255], [70, 80, 125, 255], [90, 100, 140, 255]),
+        MobKind::Wolf => ([200, 200, 200, 255], [215, 215, 215, 255], [180, 180, 180, 255]),
+        MobKind::Zombie => ([60, 120, 80, 255], [90, 150, 100, 255], [50, 90, 140, 255]),
+        MobKind::Skeleton => ([200, 200, 200, 255], [220, 220, 215, 255], [190, 190, 190, 255]),
+        MobKind::Creeper => ([80, 190, 80, 255], [90, 205, 90, 255], [70, 170, 70, 255]),
+        MobKind::Spider | MobKind::CaveSpider => {
+            ([50, 40, 40, 255], [70, 55, 55, 255], [45, 35, 35, 255])
+        }
+        MobKind::Silverfish => ([110, 112, 118, 255], [125, 128, 134, 255], [100, 102, 108, 255]),
+        MobKind::Enderman => ([25, 22, 30, 255], [35, 30, 40, 255], [25, 22, 30, 255]),
+        MobKind::ZombiePigman => ([160, 130, 130, 255], [180, 145, 140, 255], [90, 120, 90, 255]),
+        MobKind::Ghast => ([235, 235, 235, 255], [245, 245, 245, 255], [220, 220, 220, 255]),
+    }
+}
+
+/// Six faces of an axis-aligned box, flat shaded so edges stay readable.
+fn push_box(out: &mut Vec<FlatVertex>, min: [f32; 3], max: [f32; 3], color: Color) {
+    let faces: [([[f32; 3]; 4], f32); 6] = [
+        (
+            [
+                [max[0], min[1], max[2]],
+                [max[0], min[1], min[2]],
+                [max[0], max[1], min[2]],
+                [max[0], max[1], max[2]],
+            ],
+            0.86,
+        ),
+        (
+            [
+                [min[0], min[1], min[2]],
+                [min[0], min[1], max[2]],
+                [min[0], max[1], max[2]],
+                [min[0], max[1], min[2]],
+            ],
+            1.0,
+        ),
+        (
+            [
+                [min[0], max[1], max[2]],
+                [max[0], max[1], max[2]],
+                [max[0], max[1], min[2]],
+                [min[0], max[1], min[2]],
+            ],
+            0.75,
+        ),
+        (
+            [
+                [min[0], min[1], min[2]],
+                [max[0], min[1], min[2]],
+                [max[0], min[1], max[2]],
+                [min[0], min[1], max[2]],
+            ],
+            0.62,
+        ),
+        (
+            [
+                [min[0], min[1], max[2]],
+                [max[0], min[1], max[2]],
+                [max[0], max[1], max[2]],
+                [min[0], max[1], max[2]],
+            ],
+            0.92,
+        ),
+        (
+            [
+                [max[0], min[1], min[2]],
+                [min[0], min[1], min[2]],
+                [min[0], max[1], min[2]],
+                [max[0], max[1], min[2]],
+            ],
+            0.7,
+        ),
+    ];
+    let uv = (0.5f32, 0.5f32);
+    for (quad, f) in faces {
+        let col: Color = [
+            (color[0] as f32 * f) as u8,
+            (color[1] as f32 * f) as u8,
+            (color[2] as f32 * f) as u8,
+            color[3],
+        ];
+        let v = |p: [f32; 3]| FlatVertex::new(p[0], p[1], uv.0, uv.1, col);
+        out.push(v(quad[0]));
+        out.push(v(quad[1]));
+        out.push(v(quad[2]));
+        out.push(v(quad[0]));
+        out.push(v(quad[2]));
+        out.push(v(quad[3]));
+    }
+}
+
+fn save_game(game: &Game) {
+    let data = game.to_bytes();
+    if let Err(e) = std::fs::create_dir_all(SAVE_DIR) {
+        println!("save: cannot create directory: {e}");
+        return;
+    }
+    // Write a temporary file first so a crash mid-write cannot corrupt the
+    // previous save.
+    let tmp = format!("{SAVE_FILE}.tmp");
+    if let Err(e) = std::fs::write(&tmp, &data) {
+        println!("save: write failed: {e}");
+        return;
+    }
+    if std::fs::rename(&tmp, SAVE_FILE).is_err() {
+        let _ = std::fs::copy(&tmp, SAVE_FILE);
+    }
+    println!("save: {} bytes", data.len());
+}
+
+fn load_game() -> Option<Game> {
+    match std::fs::read(SAVE_FILE) {
+        Ok(data) => {
+            println!("load: {} bytes", data.len());
+            Game::from_bytes(&data)
+        }
+        Err(_) => None,
+    }
+}
+
+/// Screen-space projection with the origin at the top left, matching how the
+/// interface code lays itself out.
+fn ortho(w: f32, h: f32) -> c3d::C3D_Mtx {
+    let mut m: c3d::C3D_Mtx = unsafe { std::mem::zeroed() };
+    unsafe {
+        c3d::Mtx_OrthoTilt(&mut m, 0.0, w, 0.0, h, 0.0, 1.0, true);
+    }
+    m
+}
+
+/// Write one LCD framebuffer to the SD card as `u16 width, u16 height, u8
+/// format, pixels`. The dump is in the LCD's native 24-bit BGR order and is
+/// stored rotated, exactly as the display transfer reads it.
+fn dump_screen(screen: u8, path: &str) {
+    unsafe {
+        let mut w = 0u16;
+        let mut h = 0u16;
+        let fb = sys::gfxGetFramebuffer(screen, sys::GFX_LEFT, &mut w, &mut h);
+        let fmt = sys::gfxGetScreenFormat(screen);
+        if fb.is_null() || fmt != sys::GSP_BGR8_OES {
+            return;
+        }
+        let len = w as usize * h as usize * 3;
+        let data = std::slice::from_raw_parts(fb as *const u8, len);
+        let mut out = Vec::with_capacity(len + 5);
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.push(fmt as u8);
+        out.extend_from_slice(data);
+        let _ = std::fs::write(path, out);
+    }
+}
+
+/// Overwrite the diagnostic line on the SD card. Emulator or console, this is
+/// the only channel that survives without a terminal.
+fn diag(line: &str) {
+    let _ = std::fs::create_dir_all(SAVE_DIR);
+    let _ = std::fs::write(format!("{SAVE_DIR}/stats.txt"), line);
+}
+
+/// Record how far startup got. On a console there is no terminal to read, so
+/// the last stage marker left on the SD card is the only clue after a hang.
+fn stage(tag: &str) {
+    let _ = std::fs::create_dir_all(SAVE_DIR);
+    let _ = std::fs::write(format!("{SAVE_DIR}/stage.txt"), tag);
+    println!("stage: {tag}");
+}
+
+/// Write panics to the SD card. Without this, a panic during start-up closes the
+/// application and leaves nothing to look at.
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let mut msg = String::new();
+        if let Some(l) = info.location() {
+            msg.push_str(&format!("{}:{}:{}\n", l.file(), l.line(), l.column()));
+        }
+        if let Some(s) = info.payload().downcast_ref::<&str>() {
+            msg.push_str(s);
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            msg.push_str(s);
+        }
+        let _ = std::fs::create_dir_all(SAVE_DIR);
+        let _ = std::fs::write(format!("{SAVE_DIR}/panic.txt"), &msg);
+        previous(info);
+    }));
+}
+
+fn main() {
+    install_panic_hook();
+    stage("boot");
+    let apt = Apt::new().expect("APT service");
+    let mut hid = Hid::new().expect("HID service");
+    // libctru's gfx service must be up before citro3d touches the GPU.
+    let _ctru_gfx = CtruGfx::new().expect("GFX service");
+    stage("services");
+
+    let mut app = App::new();
+    stage("app");
+    let mut frames = 0u32;
+    while apt.main_loop() {
+        hid.scan_input();
+        app.frame(&mut hid);
+        frames += 1;
+        if frames == 1 {
+            stage("frame1");
+        } else if frames == 120 {
+            stage("frame120");
+        }
+    }
+    stage("loop-end");
+}

@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = ["crates/craft_core", "crates/craft3ds", "crates/assetgen"]
+default-members = ["crates/craft3ds"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+# Vendored, locally patched copies of the rust3ds -sys crates.
+# Upstream builds generate bindgen allowlist regexes from `Path::join`ed paths,
+# which on Windows contain backslashes: the regexes then match nothing and the
+# crates silently produce 3-line stub bindings. The vendored copies match either
+# separator. Nothing else about them is changed.
+[patch."https://github.com/rust3ds/ctru-rs.git"]
+ctru-sys = { path = "vendor/ctru-sys" }
+
+[patch."https://github.com/rust3ds/citro3d-rs.git"]
+citro3d-sys = { path = "vendor/citro3d-sys" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+overflow-checks = false
+debug = false
+# `strip = true` makes ld fail (before 3dsxtool runs) with "invalid operation"
+# because the 3dsx link specs already strip; leave stripping to them.
+strip = false
+
+[profile.dev]
+opt-level = 2
+debug = true

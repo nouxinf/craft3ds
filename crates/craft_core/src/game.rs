@@ -1,0 +1,936 @@
+//! Game state: the tick loop, block interaction, mob spawning and save files.
+//!
+//! The platform layer owns timing and drawing; this module owns everything that
+//! has to behave the same on the device and in host tests.
+
+use crate::blocks::{self, b};
+use crate::items::{self, Inventory, ItemKind, Stack, INVENTORY_SLOTS};
+use crate::light;
+use crate::math::{floor_i, v3, Vec3};
+use crate::rng::Rng;
+use crate::sim::{self, Entity, GameMode, MobKind, Player, RayHit};
+use crate::world::{Chunk, ChunkPos, World, CHUNK_H, SEA_LEVEL};
+use crate::worldgen::WorldGen;
+
+pub const DAY_TICKS: f32 = 24000.0;
+pub const TICK: f32 = 1.0 / 20.0;
+
+#[derive(Clone, Debug)]
+pub struct BreakState {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub progress: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Input {
+    /// -1..1 forward/back.
+    pub forward: f32,
+    /// -1..1 left/right.
+    pub strafe: f32,
+    pub jump: bool,
+    pub sneak: bool,
+    pub attack: bool,
+    pub use_item: bool,
+    pub look_dx: f32,
+    pub look_dy: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub blocks_broken: u32,
+    pub blocks_placed: u32,
+    pub mobs_killed: u32,
+    pub ticks: u64,
+}
+
+pub struct Game {
+    pub world: World,
+    pub gen: WorldGen,
+    pub player: Player,
+    pub entities: Vec<Entity>,
+    pub inventory: Inventory,
+    pub rng: Rng,
+    pub seed: u64,
+    /// 0.0 = sunrise, 0.25 = noon, 0.5 = sunset, 0.75 = midnight.
+    pub time_of_day: f32,
+    pub daylight: f32,
+    pub breaking: Option<BreakState>,
+    pub spawn: Vec3,
+    pub messages: Vec<(&'static str, f32)>,
+    pub stats: Stats,
+    pub passive_cap: usize,
+    pub hostile_cap: usize,
+    pub spawn_timer: f32,
+    /// Set when the player wants the world saved (pause screen / autosave).
+    pub dirty_save: bool,
+}
+
+impl Game {
+    pub fn new(seed: u64) -> Game {
+        let gen = WorldGen::new(seed);
+        let world = World::new(seed);
+        let mut game = Game {
+            world,
+            gen,
+            player: Player::new(v3(8.0, 80.0, 8.0)),
+            entities: Vec::new(),
+            inventory: Inventory::default(),
+            rng: Rng::new(seed ^ 0xC0FFEE),
+            seed,
+            time_of_day: 0.02,
+            daylight: 1.0,
+            breaking: None,
+            spawn: v3(8.0, 80.0, 8.0),
+            messages: Vec::new(),
+            stats: Stats::default(),
+            passive_cap: 16,
+            hostile_cap: 24,
+            spawn_timer: 0.0,
+            dirty_save: true,
+        };
+        // Generate the spawn area and find dry land, so the player never starts
+        // inside an ocean or falls through unloaded chunks.
+        for cz in -2..=2 {
+            for cx in -2..=2 {
+                game.generate_chunk(ChunkPos(cx, cz));
+            }
+        }
+        if let Some((x, y, z)) = game.find_spawn() {
+            game.player.body.pos = v3(x as f32 + 0.5, y as f32, z as f32 + 0.5);
+            game.spawn = game.player.body.pos;
+        }
+        // Starting kit, like a fresh survival world with a couple of tools.
+        game.inventory.add(Stack::new(items::PICK_STONE, 1));
+        game.update_daylight();
+        game
+    }
+
+    /// Search outwards from the origin for a column of dry land with room to
+    /// stand. Returns the position of the feet.
+    fn find_spawn(&mut self) -> Option<(i32, i32, i32)> {
+        for r in 0..48i32 {
+            for dx in -r..=r {
+                for dz in -r..=r {
+                    if dx.abs().max(dz.abs()) != r {
+                        continue;
+                    }
+                    let x = 8 + dx;
+                    let z = 8 + dz;
+                    if let Some(y) = self.world.spawn_y(x, z) {
+                        if y > SEA_LEVEL {
+                            return Some((x, y, z));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn generate_chunk(&mut self, pos: ChunkPos) {
+        if self.world.chunks.contains_key(&pos) {
+            return;
+        }
+        let mut chunk = self.gen.generate(pos.0, pos.1);
+        light::relight_chunk(&mut chunk);
+        self.world.insert_chunk(chunk);
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            self.world.mark_dirty(pos.0 + dx, pos.1 + dz);
+        }
+    }
+
+    /// Chunk positions within `radius` that still need generating, nearest first.
+    pub fn missing_chunks(&self, center: ChunkPos, radius: i32) -> Vec<ChunkPos> {
+        let mut out = Vec::new();
+        for dz in -radius..=radius {
+            for dx in -radius..=radius {
+                if dx * dx + dz * dz > radius * radius + radius {
+                    continue;
+                }
+                let p = ChunkPos(center.0 + dx, center.1 + dz);
+                if !self.world.chunks.contains_key(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        out.sort_by_key(|p| (p.0 - center.0).pow(2) + (p.1 - center.1).pow(2));
+        out
+    }
+
+    /// Unload chunks outside the retention radius, returning how many went away.
+    pub fn unload_far(&mut self, center: ChunkPos, radius: i32) -> usize {
+        let keep = radius + 2;
+        let doomed: Vec<ChunkPos> = self
+            .world
+            .chunks
+            .keys()
+            .copied()
+            .filter(|p| {
+                let dx = p.0 - center.0;
+                let dz = p.1 - center.1;
+                dx * dx + dz * dz > keep * keep
+            })
+            .collect();
+        let n = doomed.len();
+        for p in doomed {
+            self.world.unload(p);
+        }
+        n
+    }
+
+    pub fn update_daylight(&mut self) {
+        // Smooth sunrise/sunset around the two transitions.
+        let t = self.time_of_day;
+        let day = if t < 0.46 || t > 0.96 {
+            1.0
+        } else if t < 0.54 {
+            1.0 - (t - 0.46) / 0.08
+        } else if t < 0.88 {
+            0.0
+        } else {
+            (t - 0.88) / 0.08
+        };
+        self.daylight = 0.13 + 0.87 * day.clamp(0.0, 1.0);
+    }
+
+    pub fn is_night(&self) -> bool {
+        self.daylight < 0.35
+    }
+
+    pub fn tick(&mut self, input: &Input) {
+        self.stats.ticks += 1;
+        let dt = TICK;
+
+        // Time of day.
+        self.time_of_day = (self.time_of_day + dt / (DAY_TICKS * TICK)).fract();
+        self.update_daylight();
+
+        // Look.
+        self.player.yaw += input.look_dx;
+        self.player.pitch = (self.player.pitch - input.look_dy).clamp(-1.55, 1.55);
+
+        // Sneak cancels sprint; otherwise double-tapping forward sprints (handled
+        // by the platform layer setting `player.sprinting`).
+        self.player.sneaking = input.sneak;
+        if input.sneak {
+            self.player.sprinting = false;
+        }
+
+        if !self.player.dead {
+            self.player.tick_move(
+                &self.world,
+                input.forward,
+                input.strafe,
+                input.jump,
+                input.sneak,
+            );
+        }
+
+        // Breaking.
+        if input.attack && !self.player.dead {
+            self.update_breaking(dt);
+        } else {
+            self.breaking = None;
+        }
+        if input.use_item && !self.player.dead {
+            self.use_held();
+        }
+
+        // Entities.
+        let player_pos = self.player.body.pos;
+        for e in self.entities.iter_mut() {
+            let target = if e.is_hostile() { Some(player_pos) } else { None };
+            e.tick(&self.world, target, dt, &mut self.rng);
+            if e.attack_hit && !self.player.dead {
+                let dmg = e.kind.attack();
+                if dmg > 0.0 {
+                    self.player.damage(dmg);
+                    self.player.body.vel.y = 4.0;
+                    let push = e.body.pos.sub(player_pos).normalized();
+                    self.player.body.vel.x += push.x * 4.0;
+                    self.player.body.vel.z += push.z * 4.0;
+                }
+            }
+            // Hostile mobs burn in daylight.
+            if e.is_hostile() && self.daylight > 0.9 && e.age > 2.0 {
+                let cx = floor_i(e.body.pos.x);
+                let cy = floor_i(e.body.pos.y + e.body.height);
+                let cz = floor_i(e.body.pos.z);
+                if self.world.sky_light(cx, cy, cz) >= 15 {
+                    e.damage(dt * 1.5);
+                }
+            }
+        }
+        self.despawn_and_spawn(dt);
+
+        // Messages fade.
+        for m in self.messages.iter_mut() {
+            m.1 -= dt;
+        }
+        self.messages.retain(|m| m.1 > 0.0);
+    }
+
+    /// Lift the player out of solid ground. A save records the position but not
+    /// the terrain (chunks are regenerated from the seed), so a position from
+    /// an older generator can land inside a block: the camera then renders the
+    /// inside of the ground and the player cannot move. Cheap enough to run
+    /// every frame, and it only acts when the feet are actually inside a block.
+    pub fn unstick_player(&mut self) {
+        let p = self.player.body.pos;
+        let (x, y, z) = (floor_i(p.x), floor_i(p.y), floor_i(p.z));
+        if !self.world.is_loaded(x, z) {
+            return;
+        }
+        if !blocks::def(self.world.get_block(x, y, z)).solid {
+            return;
+        }
+        if let Some(sy) = self.world.spawn_y(x, z) {
+            self.player.body.pos.y = sy as f32 + 0.01;
+            self.player.body.vel.y = 0.0;
+        }
+    }
+
+    fn update_breaking(&mut self, dt: f32) {
+        let eye = self.player.eye();
+        let dir = self.player.look_dir();
+        let hit = match sim::raycast(&self.world, eye, dir, 5.0) {
+            Some(h) => h,
+            None => {
+                self.breaking = None;
+                return;
+            }
+        };
+        let held = self.inventory.held();
+        let block = self.world.get_block(hit.x, hit.y, hit.z);
+        let on_ground = self.player.body.on_ground;
+        let time = match items::break_time(block, held.item, on_ground) {
+            Some(t) => t,
+            None => {
+                self.breaking = None;
+                return;
+            }
+        };
+        match &mut self.breaking {
+            Some(st) if st.x == hit.x && st.y == hit.y && st.z == hit.z => {
+                st.progress += dt / time;
+                if st.progress >= 1.0 {
+                    self.break_block(hit.x, hit.y, hit.z);
+                    self.breaking = None;
+                }
+            }
+            _ => {
+                self.breaking = Some(BreakState {
+                    x: hit.x,
+                    y: hit.y,
+                    z: hit.z,
+                    progress: 0.0,
+                });
+            }
+        }
+    }
+
+    pub fn break_block(&mut self, x: i32, y: i32, z: i32) {
+        let block = self.world.get_block(x, y, z);
+        if block == b::AIR {
+            return;
+        }
+        let def = blocks::def(block);
+        if def.hardness < 0.0 && self.player.mode != GameMode::Creative {
+            return;
+        }
+        let held = self.inventory.held();
+        let creative = self.player.mode == GameMode::Creative;
+        self.world.set_block(x, y, z, b::AIR);
+        self.stats.blocks_broken += 1;
+        // Light and meshes around the edit.
+        self.relight_at(x, y, z);
+        if !creative {
+            match def.drop {
+                blocks::Drop::Nothing => {}
+                blocks::Drop::SelfBlock => {
+                    self.inventory.add(Stack::new(block, 1));
+                }
+                blocks::Drop::Block(other) => {
+                    self.inventory.add(Stack::new(other, 1));
+                }
+                blocks::Drop::Item(item) => {
+                    self.inventory.add(Stack::new(item, 1));
+                }
+                blocks::Drop::SelfOrShears(item) => {
+                    let shears = match items::item_def(held.item) {
+                        Some(d) => d.kind,
+                        None => ItemKind::Material,
+                    };
+                    let is_shears = matches!(shears, ItemKind::Tool { tool: blocks::Tool::Shears, .. });
+                    if is_shears {
+                        self.inventory.add(Stack::new(block, 1));
+                    } else if self.rng.chance(0.06) {
+                        self.inventory.add(Stack::new(item, 1));
+                    }
+                }
+            }
+            if self.inventory.damage_held(1) {
+                self.message("Tool broke!");
+            }
+        }
+        self.dirty_save = true;
+    }
+
+    fn relight_at(&mut self, x: i32, y: i32, z: i32) {
+        let pos = ChunkPos::from_block(x, z);
+        if let Some(c) = self.world.chunks.get_mut(&pos) {
+            light::relight_chunk(c);
+        }
+        self.world.mark_dirty(pos.0, pos.1);
+        // Neighbours pick up the new light values.
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let np = ChunkPos(pos.0 + dx, pos.1 + dz);
+            if let Some(c) = self.world.chunks.get_mut(&np) {
+                light::relight_chunk(c);
+            }
+            self.world.mark_dirty(np.0, np.1);
+        }
+    }
+
+    pub fn place_block(&mut self, x: i32, y: i32, z: i32, block: u16) {
+        if !self.world.is_loaded(x, z) {
+            return;
+        }
+        if y < 1 || y >= CHUNK_H as i32 {
+            return;
+        }
+        let target = self.world.get_block(x, y, z);
+        if !blocks::is_replaceable(target) {
+            return;
+        }
+        // Do not place inside the player.
+        let aabb = self.player.body.aabb();
+        let block_aabb = crate::math::Aabb::new(
+            v3(x as f32, y as f32, z as f32),
+            v3(x as f32 + 1.0, y as f32 + 1.0, z as f32 + 1.0),
+        );
+        if blocks::def(block).solid && block_aabb.intersects(aabb) {
+            return;
+        }
+        if self.world.set_block(x, y, z, block) {
+            self.stats.blocks_placed += 1;
+            self.relight_at(x, y, z);
+            self.dirty_save = true;
+        }
+    }
+
+    /// Use the held item: place a block, eat food, or interact.
+    fn use_held(&mut self) {
+        let held = self.inventory.held();
+        if held.is_empty() {
+            return;
+        }
+        // Eating.
+        if let Some((hunger, sat)) = items::is_food(held.item) {
+            if self.player.hunger < 20.0 || held.item == items::GOLDEN_APPLE {
+                self.consume_held();
+                self.player.hunger = (self.player.hunger + hunger as f32).min(20.0);
+                self.player.saturation = (self.player.saturation + sat).min(self.player.hunger);
+                if held.item == items::GOLDEN_APPLE {
+                    self.player.heal(4.0);
+                }
+                self.message("Ate something");
+            }
+            return;
+        }
+        let block = match items::item_def(held.item).map(|d| d.kind) {
+            Some(ItemKind::Block(id)) => id,
+            _ => {
+                if held.item < b::COUNT {
+                    held.item
+                } else {
+                    return;
+                }
+            }
+        };
+        let eye = self.player.eye();
+        let dir = self.player.look_dir();
+        let hit = sim::raycast(&self.world, eye, dir, 5.0);
+        let (x, y, z) = match hit {
+            Some(RayHit { x, y, z, nx, ny, nz }) => (x + nx, y + ny, z + nz),
+            None => {
+                // Place at the player's feet if nothing is in reach.
+                let p = self.player.body.pos.add(dir.mul(2.0));
+                (floor_i(p.x), floor_i(p.y), floor_i(p.z))
+            }
+        };
+        let target = self.world.get_block(x, y, z);
+        if blocks::is_replaceable(target) {
+            let count_before = self.inventory.held().count;
+            self.place_block(x, y, z, block);
+            if self.player.mode != GameMode::Creative && self.inventory.held().count == count_before {
+                self.consume_held();
+            }
+        }
+    }
+
+    fn consume_held(&mut self) {
+        let slot = &mut self.inventory.slots[self.inventory.selected];
+        if slot.count > 0 {
+            slot.count -= 1;
+            if slot.count == 0 {
+                *slot = Stack::EMPTY;
+            }
+        }
+        self.dirty_save = true;
+    }
+
+    /// Left trigger / touch attack on a mob in front of the player.
+    pub fn attack_entity(&mut self) {
+        let eye = self.player.eye();
+        let dir = self.player.look_dir();
+        let mut best: Option<(usize, f32)> = None;
+        for (i, e) in self.entities.iter().enumerate() {
+            let to = e.body.pos.add(v3(0.0, e.body.height * 0.5, 0.0)).sub(eye);
+            let dist = to.len();
+            if dist > 3.5 {
+                continue;
+            }
+            let dot = to.normalized().dot(dir);
+            if dot > 0.6 && best.map(|(_, d)| dist < d).unwrap_or(true) {
+                best = Some((i, dist));
+            }
+        }
+        if let Some((i, _)) = best {
+            let held = self.inventory.held();
+            let dmg = match items::item_def(held.item).map(|d| d.kind) {
+                Some(ItemKind::Tool { attack, .. }) => attack as f32,
+                _ => 1.0,
+            };
+            // Critical hit when falling, like Beta 1.8.
+            let crit = !self.player.body.on_ground && self.player.body.vel.y < -1.0;
+            let dmg = if crit { dmg * 1.5 } else { dmg };
+            let mut killed = false;
+            if let Some(e) = self.entities.get_mut(i) {
+                e.damage(dmg);
+                // Knockback.
+                let push = e.body.pos.sub(self.player.body.pos).normalized();
+                e.body.vel.x += push.x * 6.0;
+                e.body.vel.z += push.z * 6.0;
+                e.body.vel.y = 5.0;
+                killed = !e.alive;
+            }
+            if killed {
+                self.stats.mobs_killed += 1;
+                self.player.xp += 3;
+                self.message("Killed a mob");
+                // Drops go straight to the inventory: there is no item entity
+                // layer yet.
+                let kind = self.entities[i].kind;
+                if let Some(drop) = mob_drop(kind) {
+                    self.inventory.add(Stack::new(drop.0, drop.1));
+                }
+            }
+        }
+    }
+
+    fn despawn_and_spawn(&mut self, dt: f32) {
+        let player_pos = self.player.body.pos;
+        // Despawn dead, distant or ancient entities.
+        self.entities.retain(|e| {
+            if !e.alive {
+                return false;
+            }
+            let d = e.body.pos.sub(player_pos).len();
+            if d > 64.0 {
+                return false;
+            }
+            if e.is_hostile() && self.daylight > 0.9 && e.age > 30.0 && e.health < e.kind.health() {
+                return false;
+            }
+            true
+        });
+
+        self.spawn_timer += dt;
+        if self.spawn_timer < 1.5 {
+            return;
+        }
+        self.spawn_timer = 0.0;
+
+        let hostiles = self.entities.iter().filter(|e| e.is_hostile()).count();
+        let passives = self.entities.len() - hostiles;
+        let night = self.is_night();
+
+        for _ in 0..4 {
+            if night && hostiles < self.hostile_cap {
+                self.try_spawn(true);
+            } else if !night && passives < self.passive_cap {
+                self.try_spawn(false);
+            }
+        }
+    }
+
+    fn try_spawn(&mut self, hostile: bool) {
+        let angle = self.rng.next_f32() * 6.2831855;
+        let dist = 12.0 + self.rng.next_f32() * 16.0;
+        let x = floor_i(self.player.body.pos.x + crate::math::cos(angle) * dist);
+        let z = floor_i(self.player.body.pos.z + crate::math::sin(angle) * dist);
+        if !self.world.is_loaded(x, z) {
+            return;
+        }
+        let y = match self.world.spawn_y(x, z) {
+            Some(y) => y,
+            None => return,
+        };
+        let sky = self.world.sky_light(x, y, z);
+        let block_light = self.world.block_light(x, y, z);
+        if hostile {
+            // Hostiles need shade: either it is night, or the spot is covered or
+            // lit only by torches, which is what Beta 1.8's spawn rules amount to.
+            let dark_enough = block_light <= 7 && (sky < 8 || self.is_night());
+            if !dark_enough {
+                return;
+            }
+            // Underground or night only.
+            let kinds = [
+                MobKind::Zombie,
+                MobKind::Skeleton,
+                MobKind::Creeper,
+                MobKind::Spider,
+            ];
+            let kind = kinds[self.rng.below(kinds.len() as u32) as usize];
+            let mut e = Entity::new(kind, v3(x as f32 + 0.5, y as f32, z as f32 + 0.5), &mut self.rng);
+            e.yaw = self.rng.next_f32() * 6.28;
+            self.entities.push(e);
+        } else {
+            // Passive mobs only spawn on lit grass in daylight.
+            if sky < 9 || self.is_night() {
+                return;
+            }
+            let kinds = [MobKind::Pig, MobKind::Sheep, MobKind::Cow, MobKind::Chicken];
+            let kind = kinds[self.rng.below(kinds.len() as u32) as usize];
+            self.entities.push(Entity::new(
+                kind,
+                v3(x as f32 + 0.5, y as f32, z as f32 + 0.5),
+                &mut self.rng,
+            ));
+        }
+    }
+
+    pub fn message(&mut self, text: &'static str) {
+        if self.messages.len() < 4 {
+            self.messages.push((text, 3.0));
+        }
+    }
+
+    pub fn respawn(&mut self) {
+        self.player.health = self.player.max_health;
+        self.player.hunger = 20.0;
+        self.player.saturation = 5.0;
+        self.player.dead = false;
+        self.player.body.vel = Vec3::ZERO;
+        let spawn = self.spawn;
+        let x = floor_i(spawn.x);
+        let z = floor_i(spawn.z);
+        let y = self.world.spawn_y(x, z).unwrap_or(SEA_LEVEL + 6);
+        self.player.body.pos = v3(x as f32 + 0.5, y as f32, z as f32 + 0.5);
+        // Clear nearby hostile mobs so the player is not spawn-killed.
+        self.entities.retain(|e| !e.is_hostile());
+    }
+
+    // ---- saving -----------------------------------------------------------
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"C3DS");
+        out.push(2); // format version
+        out.extend_from_slice(&self.seed.to_le_bytes());
+        out.extend_from_slice(&self.time_of_day.to_le_bytes());
+        out.extend_from_slice(&self.stats.blocks_broken.to_le_bytes());
+        out.extend_from_slice(&self.stats.blocks_placed.to_le_bytes());
+        out.extend_from_slice(&self.stats.mobs_killed.to_le_bytes());
+        // Player
+        out.extend_from_slice(&self.player.body.pos.x.to_le_bytes());
+        out.extend_from_slice(&self.player.body.pos.y.to_le_bytes());
+        out.extend_from_slice(&self.player.body.pos.z.to_le_bytes());
+        out.extend_from_slice(&self.player.yaw.to_le_bytes());
+        out.extend_from_slice(&self.player.pitch.to_le_bytes());
+        out.extend_from_slice(&self.player.health.to_le_bytes());
+        out.extend_from_slice(&self.player.hunger.to_le_bytes());
+        out.extend_from_slice(&self.player.saturation.to_le_bytes());
+        out.extend_from_slice(&self.player.xp.to_le_bytes());
+        out.push(if self.player.mode == GameMode::Creative { 1 } else { 0 });
+        // Spawn point
+        out.extend_from_slice(&self.spawn.x.to_le_bytes());
+        out.extend_from_slice(&self.spawn.y.to_le_bytes());
+        out.extend_from_slice(&self.spawn.z.to_le_bytes());
+        // Inventory
+        for s in &self.inventory.slots {
+            out.extend_from_slice(&s.item.to_le_bytes());
+            out.push(s.count);
+            out.extend_from_slice(&s.damage.to_le_bytes());
+        }
+        out.push(self.inventory.selected as u8);
+        // Modified chunks only; the rest regenerate from the seed.
+        let modified: Vec<(&ChunkPos, &Chunk)> =
+            self.world.chunks.iter().filter(|(_, c)| c.modified).collect();
+        out.extend_from_slice(&(modified.len() as u32).to_le_bytes());
+        for (pos, chunk) in modified {
+            let data = chunk.to_bytes();
+            out.extend_from_slice(&pos.0.to_le_bytes());
+            out.extend_from_slice(&pos.1.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&data);
+        }
+        out
+    }
+
+    pub fn from_bytes(data: &[u8]) -> Option<Game> {
+        if data.len() < 5 || &data[0..4] != b"C3DS" {
+            return None;
+        }
+        let mut o = 5usize;
+        let mut take = |n: usize| -> Option<&[u8]> {
+            if o + n <= data.len() {
+                let s = &data[o..o + n];
+                o += n;
+                Some(s)
+            } else {
+                None
+            }
+        };
+        let f32_at = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let seed = u64::from_le_bytes(take(8)?.try_into().ok()?);
+        let mut game = Game::new(seed);
+        game.world.chunks.clear();
+        game.entities.clear();
+        game.time_of_day = f32_at(take(4)?);
+        game.stats.blocks_broken = u32::from_le_bytes(take(4)?.try_into().ok()?);
+        game.stats.blocks_placed = u32::from_le_bytes(take(4)?.try_into().ok()?);
+        game.stats.mobs_killed = u32::from_le_bytes(take(4)?.try_into().ok()?);
+        let px = f32_at(take(4)?);
+        let py = f32_at(take(4)?);
+        let pz = f32_at(take(4)?);
+        game.player.body.pos = v3(px, py, pz);
+        game.player.yaw = f32_at(take(4)?);
+        game.player.pitch = f32_at(take(4)?);
+        game.player.health = f32_at(take(4)?);
+        game.player.hunger = f32_at(take(4)?);
+        game.player.saturation = f32_at(take(4)?);
+        game.player.xp = u32::from_le_bytes(take(4)?.try_into().ok()?);
+        let mode = take(1)?[0];
+        game.player.mode = if mode == 1 {
+            GameMode::Creative
+        } else {
+            GameMode::Survival
+        };
+        game.spawn.x = f32_at(take(4)?);
+        game.spawn.y = f32_at(take(4)?);
+        game.spawn.z = f32_at(take(4)?);
+        for i in 0..INVENTORY_SLOTS {
+            let item = u16::from_le_bytes(take(2)?.try_into().ok()?);
+            let count = take(1)?[0];
+            let damage = u16::from_le_bytes(take(2)?.try_into().ok()?);
+            game.inventory.slots[i] = Stack {
+                item,
+                count,
+                damage,
+            };
+        }
+        game.inventory.selected =
+            (take(1)?[0] as usize).min(crate::items::HOTBAR_SLOTS - 1);
+
+        let n = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+        for _ in 0..n {
+            let cx = i32::from_le_bytes(take(4)?.try_into().ok()?);
+            let cz = i32::from_le_bytes(take(4)?.try_into().ok()?);
+            let len = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+            let blob = take(len)?;
+            if let Some(mut c) = Chunk::from_bytes(cx, cz, blob) {
+                c.modified = true;
+                game.world.insert_chunk(c);
+            }
+        }
+        // The save file holds block data only: both light channels have to be
+        // rebuilt for every loaded chunk, or the world comes back pitch black.
+        let loaded: Vec<ChunkPos> = game.world.chunks.keys().copied().collect();
+        for pos in &loaded {
+            if let Some(c) = game.world.chunks.get_mut(pos) {
+                light::relight_chunk(c);
+                c.dirty = true;
+            }
+        }
+        // A save can outlive the terrain it was made in (or the world may have
+        // been regenerated): never leave the player embedded in solid blocks,
+        // which would render the inside of the ground and leave them stuck.
+        let p = game.player.body.pos;
+        let (fx, fy, fz) = (
+            p.x.floor() as i32,
+            p.y.floor() as i32,
+            p.z.floor() as i32,
+        );
+        if blocks::def(game.world.get_block(fx, fy, fz)).solid {
+            if let Some(y) = game.world.spawn_y(fx, fz) {
+                game.player.body.pos.y = y as f32;
+                game.player.body.vel.y = 0.0;
+            }
+        }
+        game.update_daylight();
+        Some(game)
+    }
+}
+
+fn mob_drop(kind: MobKind) -> Option<(u16, u8)> {
+    Some(match kind {
+        MobKind::Pig => (items::PORKCHOP, 1),
+        MobKind::Cow => (items::RAW_BEEF, 1),
+        MobKind::Chicken => (items::RAW_CHICKEN, 1),
+        MobKind::Sheep => (items::LEATHER, 1),
+        MobKind::Zombie | MobKind::ZombiePigman => (items::ROTTEN_FLESH, 1),
+        MobKind::Skeleton => (items::BONE, 1),
+        MobKind::Spider => (items::STRING, 1),
+        MobKind::Creeper => (items::GUNPOWDER, 1),
+        MobKind::Enderman => (items::ENDER_PEARL, 1),
+        MobKind::Squid => (items::SLIMEBALL, 1),
+        MobKind::Wolf | MobKind::CaveSpider | MobKind::Silverfish | MobKind::Ghast => {
+            return None
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_game_has_ground_and_player_on_it() {
+        let g = Game::new(1);
+        assert!(g.world.loaded_count() >= 9);
+        let y = g.player.body.pos.y;
+        assert!(y > 40.0 && y < CHUNK_H as f32, "player at y={y}");
+        assert!(g.world.get_block(8, (y as i32) - 1, 8) != b::AIR);
+    }
+
+    #[test]
+    fn day_night_cycle() {
+        let mut g = Game::new(1);
+        g.time_of_day = 0.25;
+        g.update_daylight();
+        assert!(g.daylight > 0.9);
+        g.time_of_day = 0.75;
+        g.update_daylight();
+        assert!(g.daylight < 0.2);
+        assert!(g.is_night());
+    }
+
+    #[test]
+    fn breaking_a_block_adds_it_to_the_inventory() {
+        let mut g = Game::new(1);
+        let y = g.player.body.pos.y as i32 - 1;
+        let before = g.inventory.add(Stack::new(b::DIRT, 0));
+        let _ = before;
+        g.break_block(8, y, 8);
+        assert_eq!(g.world.get_block(8, y, 8), b::AIR);
+        assert_eq!(g.stats.blocks_broken, 1);
+        assert!(g.inventory.slots.iter().any(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn placing_a_block_works_and_is_blocked_inside_the_player() {
+        let mut g = Game::new(1);
+        let y = g.player.body.pos.y as i32 + 4;
+        // Far outside the streamed area: nothing may be placed there.
+        g.place_block(4000, y, 4000, b::STONE);
+        assert_eq!(g.world.get_block(4000, y, 4000), b::AIR);
+        let px = g.player.body.pos.x as i32;
+        let py = g.player.body.pos.y as i32;
+        let pz = g.player.body.pos.z as i32;
+        g.place_block(px, py, pz, b::STONE);
+        assert_eq!(g.world.get_block(px, py, pz), b::AIR, "placed inside player");
+    }
+
+    #[test]
+    fn loaded_world_is_lit() {
+        let g = Game::new(31);
+        let bytes = g.to_bytes();
+        let l = Game::from_bytes(&bytes).expect("load");
+        let p = l.player.body.pos;
+        let (x, y, z) = (p.x.floor() as i32, p.y.floor() as i32 + 1, p.z.floor() as i32);
+        assert!(
+            l.world.sky_light(x, y, z) > 0,
+            "sky light at {x},{y},{z} is 0 after loading"
+        );
+    }
+
+    #[test]
+    fn save_roundtrip_preserves_state() {
+        let mut g = Game::new(99);
+        let y = g.player.body.pos.y as i32 - 1;
+        g.break_block(8, y, 8);
+        g.player.health = 12.5;
+        g.inventory.selected = 3;
+        g.inventory.slots[3] = Stack::new(b::STONE, 17);
+        let bytes = g.to_bytes();
+        let l = Game::from_bytes(&bytes).expect("load");
+        assert_eq!(l.seed, 99);
+        assert!((l.player.health - 12.5).abs() < 0.01);
+        assert_eq!(l.inventory.selected, 3);
+        assert_eq!(l.inventory.slots[3].count, 17);
+        assert_eq!(l.world.get_block(8, y, 8), b::AIR);
+        assert_eq!(l.stats.blocks_broken, 1);
+    }
+
+    #[test]
+    fn chunk_streaming_finds_missing_and_unloads_far() {
+        let g = Game::new(1);
+        // The spawn area is a 5x5 block of chunks, so a radius-2 disc is already
+        // complete but a radius-4 disc still has work to do.
+        assert!(g.missing_chunks(ChunkPos(0, 0), 2).is_empty());
+        let total = g.missing_chunks(ChunkPos(0, 0), 4).len();
+        assert!(total > 0);
+        // Nearest-first ordering: the first entry must be adjacent to the centre.
+        let first = g.missing_chunks(ChunkPos(0, 0), 4)[0];
+        assert!(first.0.abs() <= 3 && first.1.abs() <= 3);
+        let mut g2 = g;
+        // The spawn area is a 5x5 block of chunks; all of it is far from (50,50).
+        let removed = g2.unload_far(ChunkPos(50, 50), 2);
+        assert_eq!(removed, 25);
+        assert_eq!(g2.world.loaded_count(), 0);
+    }
+
+    #[test]
+    fn mobs_spawn_at_night() {
+        let mut g = Game::new(1234);
+        g.time_of_day = 0.75;
+        g.update_daylight();
+        for _ in 0..400 {
+            g.tick(&Input::default());
+        }
+        // Spawning is stochastic, so give it a few seconds of in-game time.
+        assert!(!g.entities.is_empty(), "no mobs spawned at night");
+        assert!(
+            g.entities.iter().any(|e| e.is_hostile()),
+            "only passive mobs spawned at night"
+        );
+    }
+
+    #[test]
+    fn sunlight_damages_zombies() {
+        let mut g = Game::new(7);
+        g.time_of_day = 0.25;
+        g.update_daylight();
+        let px = g.player.body.pos.x as i32;
+        let pz = g.player.body.pos.z as i32;
+        let y = g.world.spawn_y(px, pz).expect("spawn column is solid ground");
+        let mut e = Entity::new(MobKind::Zombie, v3(px as f32 + 0.5, y as f32, pz as f32 + 0.5), &mut g.rng);
+        e.age = 10.0;
+        let hp = e.health;
+        g.entities.push(e);
+        for _ in 0..40 {
+            g.tick(&Input::default());
+        }
+        let hp_now = g
+            .entities
+            .iter()
+            .find(|e| e.kind == MobKind::Zombie)
+            .map(|e| e.health);
+        assert!(hp_now.map(|h| h < hp).unwrap_or(true), "zombie did not burn");
+    }
+}

@@ -1,0 +1,68 @@
+; craft3ds terrain vertex shader
+;
+; Inputs (one 12-byte vertex, three attributes). The PICA200 converts integer
+; vertex attributes to floats in 0..1 by dividing by 255, so positions need
+; scaling back up and texcoords and colours are already normalised:
+;   v0 = position within the 16^3 section, 4 x u8 (x, y, z, face)
+;   v1 = atlas texcoord, 4 x u8 (u, v, -, -) covering 0..1 of the atlas
+;   v2 = baked light + ambient occlusion colour, 4 x u8 (r, g, b, a)
+;
+; Outputs: clip-space position, texture coordinate, vertex colour (fogged).
+;
+; PICA200 operand rules used here: a vertex attribute may only be the first
+; source of an instruction, and a uniform may only be the first source, so
+; every uniform read is written before a register.
+
+.fvec mvp[4]
+.fvec view[4]
+.fvec posscale         ; (255, 255, 255, 1) - undoes attribute normalisation
+.fvec fog              ; (fogStart, 1/(fogEnd-fogStart), 0, 0)
+.fvec fogcol           ; fog colour, alpha ignored
+
+.constf kconst(0.0, 1.0, 0.0, 0.0)
+.alias zeros kconst.xxxx
+.alias ones  kconst.yyyy
+
+.out outpos position
+.out outtex0 texcoord0
+.out outclr color
+
+.alias inpos v0
+.alias inuv v1
+.alias inclr v2
+
+.proc main
+	; r0 = object position in blocks, w = 1
+	mov r0, inpos
+	mul r0.xyz, posscale, r0
+	mov r0.w, ones
+
+	; r1 = view * object
+	dp4 r1.x, view[0], r0
+	dp4 r1.y, view[1], r0
+	dp4 r1.z, view[2], r0
+	dp4 r1.w, view[3], r0
+
+	; outpos = projection * view * object
+	dp4 outpos.x, mvp[0], r0
+	dp4 outpos.y, mvp[1], r0
+	dp4 outpos.z, mvp[2], r0
+	dp4 outpos.w, mvp[3], r0
+
+	; texcoord is already 0..1 across the atlas
+	mov outtex0, inuv
+
+	; fog factor = saturate((-viewZ - start) / range)
+	mov r2.x, -r1.z
+	add r2.x, -fog[0], r2.x
+	mul r2.x, fog[1], r2.x
+	max r2.x, zeros, r2.x
+	min r2.x, ones, r2.x
+
+	; colour = mix(vertexColour, fogColour, fogFactor)
+	mov r5, inclr
+	add r3, fogcol, -r5
+	mad outclr, r3, r2.x, r5
+
+	end
+.end
