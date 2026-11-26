@@ -141,6 +141,9 @@ fn tile_uv(tile: u8, u: u8, v: u8) -> [u8; 2] {
     let ty = (tile / ATLAS_TILES) as u16 * 16;
     let px = tx + (u.min(1) as u16) * 15;
     let py = ty + (v.min(1) as u16) * 15;
+    // The asset baker stores texture rows bottom-up (tex3ds convention), so the
+    // atlas is sampled with a flipped V axis.
+    let py = 255 - py;
     [px as u8, py as u8]
 }
 

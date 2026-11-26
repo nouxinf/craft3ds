@@ -469,6 +469,12 @@ impl App {
             if dist2 > (far + 20.0) * (far + 20.0) {
                 continue;
             }
+            // Sections entirely below the ground the camera stands on are cave
+            // interiors that the surface hides anyway: skipping them keeps the
+            // per-frame vertex budget for what can actually be seen.
+            if origin[1] + 16.0 < eye.y - 8.0 {
+                continue;
+            }
             // Section centre behind the camera and out of range: skip.
             if dx * dir.x + dy * dir.y + dz * dir.z < -20.0 {
                 continue;
@@ -500,6 +506,15 @@ impl App {
                 origin[1] + 8.0 - eye.y,
                 origin[2] + 8.0 - eye.z,
             );
+            if origin[1] + 16.0 < eye.y - 8.0 {
+                continue;
+            }
+            // Cutout plants are only worth drawing near the camera: a distant
+            // section's cross quads cost hundreds of vertices to cover a few
+            // pixels.
+            if dx * dx + dy * dy + dz * dz > 24.0 * 24.0 {
+                continue;
+            }
             clear.push(((cx, cz, sy), origin, dx * dx + dy * dy + dz * dz));
         }
         clear.sort_unstable_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));

@@ -693,8 +693,17 @@ impl Gfx {
             c3d::C3D_TexEnvInit(&mut env);
             c3d::C3D_TexEnvSrc(&mut env, c3d::C3D_RGB, ctru::GPU_TEXTURE0, ctru::GPU_PRIMARY_COLOR, 0);
             c3d::C3D_TexEnvFunc(&mut env, c3d::C3D_RGB, ctru::GPU_MODULATE);
-            c3d::C3D_TexEnvSrc(&mut env, c3d::C3D_Alpha, ctru::GPU_PRIMARY_COLOR, 0, 0);
-            c3d::C3D_TexEnvFunc(&mut env, c3d::C3D_Alpha, ctru::GPU_REPLACE);
+            // Alpha must come from the texture as well: taking it from the
+            // primary colour made every transparent glyph cell an opaque black
+            // box, which is what the HUD text looked like.
+            c3d::C3D_TexEnvSrc(
+                &mut env,
+                c3d::C3D_Alpha,
+                ctru::GPU_TEXTURE0,
+                ctru::GPU_PRIMARY_COLOR,
+                0,
+            );
+            c3d::C3D_TexEnvFunc(&mut env, c3d::C3D_Alpha, ctru::GPU_MODULATE);
             env
         }
     }
@@ -735,20 +744,14 @@ impl Gfx {
             let src = buf.pos as *const u8;
             c3d::C3D_CullFace(ctru::GPU_CULL_NONE);
 
-            if transparent {
-                c3d::C3D_DepthTest(true, ctru::GPU_LEQUAL, 0);
-                c3d::C3D_AlphaBlend(
-                    ctru::GPU_BLEND_ADD,
-                    ctru::GPU_BLEND_ADD,
-                    ctru::GPU_SRC_ALPHA,
-                    ctru::GPU_ONE_MINUS_SRC_ALPHA,
-                    ctru::GPU_ONE,
-                    ctru::GPU_ONE_MINUS_SRC_ALPHA,
-                );
-            } else {
-                c3d::C3D_DepthTest(true, ctru::GPU_LEQUAL, ctru::GPU_WRITE_ALL);
-                c3d::C3D_AlphaTest(true, ctru::GPU_GEQUAL, 8);
-            }
+            // Cutout geometry (plants, flowers) is rendered exactly like the
+            // opaque pass: alpha test, no blending, depth writes on. Blending it
+            // with depth writes off let every cross quad paint over terrain that
+            // was already drawn, which is what smeared red flowers across the
+            // landscape.
+            c3d::C3D_DepthTest(true, ctru::GPU_LEQUAL, ctru::GPU_WRITE_ALL);
+            c3d::C3D_AlphaTest(true, ctru::GPU_GEQUAL, 8);
+            let _ = transparent;
 
             let cap_verts = (self.proj_cap / 24 / 3) * 3;
             let total = icount as usize;
@@ -780,15 +783,7 @@ impl Gfx {
             self.stats.sections += 1;
 
             if transparent {
-                c3d::C3D_AlphaBlend(
-                    ctru::GPU_BLEND_ADD,
-                    ctru::GPU_BLEND_ADD,
-                    ctru::GPU_ONE,
-                    ctru::GPU_ZERO,
-                    ctru::GPU_ONE,
-                    ctru::GPU_ZERO,
-                );
-                c3d::C3D_DepthTest(true, ctru::GPU_LEQUAL, ctru::GPU_WRITE_ALL);
+                c3d::C3D_AlphaTest(false, ctru::GPU_GEQUAL, 0);
             }
         }
     }

@@ -25,10 +25,12 @@ pub const YELLOW: Color = [240, 220, 100, 255];
 /// texel from the snow tile, which is white, and modulate it with the vertex
 /// colour.
 fn solid_uv() -> [f32; 2] {
-    let t = tile::SNOW as f32;
+    // A mid-grey block tile, so filled panels stay readable behind white text.
+    let t = tile::STONE as f32;
     let tx = (t % 16.0) * 16.0 + 8.0;
     let ty = (t / 16.0).floor() * 16.0 + 8.0;
-    [tx / 256.0, ty / 256.0]
+    // Same bottom-up storing as the terrain atlas: flip V to hit this tile.
+    [tx / 256.0, (256.0 - ty) / 256.0]
 }
 
 #[derive(Default)]
@@ -91,8 +93,9 @@ impl Painter {
         let tx = (t % 16.0) * 16.0;
         let ty = (t / 16.0).floor() * 16.0;
         // Inset by half a texel so neighbouring tiles cannot bleed in.
-        let (u0, v0) = (tx / 256.0, ty / 256.0);
-        let (u1, v1) = ((tx + 16.0) / 256.0, (ty + 16.0) / 256.0);
+        let fy = 256.0 - ty - 16.0;
+        let (u0, v0) = (tx / 256.0, (fy + 16.0) / 256.0);
+        let (u1, v1) = ((tx + 16.0) / 256.0, fy / 256.0);
         self.quad(x, y, size, size, [u0, v0, u1, v1], color);
     }
 
@@ -110,9 +113,11 @@ impl Painter {
         let col = (slot % 16) as f32;
         let row = (slot / 16) as f32;
         let u0 = (col * 8.0 + 1.0) / 128.0;
-        let v0 = (row * 8.0) / 64.0;
+        // The font sheet is stored bottom-up like the atlas, so the V range runs
+        // from the cell's top down to its bottom.
+        let v0 = (64.0 - row * 8.0) / 64.0;
         let u1 = (col * 8.0 + 6.0) / 128.0;
-        let v1 = (row * 8.0 + 7.0) / 64.0;
+        let v1 = (64.0 - row * 8.0 - 7.0) / 64.0;
         self.target_font = true;
         self.quad(x, y, 5.0 * scale, 7.0 * scale, [u0, v0, u1, v1], color);
         self.target_font = false;
