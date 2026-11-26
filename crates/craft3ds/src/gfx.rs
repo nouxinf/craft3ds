@@ -340,8 +340,8 @@ impl Gfx {
 
             let mut attr_terrain: c3d::C3D_AttrInfo = std::mem::zeroed();
             c3d::AttrInfo_Init(&mut attr_terrain);
-            c3d::AttrInfo_AddLoader(&mut attr_terrain, 0, ctru::GPU_UNSIGNED_BYTE as u8, 4);
-            c3d::AttrInfo_AddLoader(&mut attr_terrain, 1, ctru::GPU_UNSIGNED_BYTE as u8, 4);
+            c3d::AttrInfo_AddLoader(&mut attr_terrain, 0, ctru::GPU_FLOAT as u8, 3);
+            c3d::AttrInfo_AddLoader(&mut attr_terrain, 1, ctru::GPU_FLOAT as u8, 2);
             c3d::AttrInfo_AddLoader(&mut attr_terrain, 2, ctru::GPU_UNSIGNED_BYTE as u8, 4);
 
             let mut attr_flat: c3d::C3D_AttrInfo = std::mem::zeroed();
@@ -546,19 +546,15 @@ impl Gfx {
             c3d::C3D_DepthTest(true, ctru::GPU_LEQUAL, ctru::GPU_WRITE_ALL);
             c3d::C3D_AlphaTest(false, ctru::GPU_ALWAYS, 0);
 
-            let base = self.locs.view;
-            for i in 0..4usize {
-                let r = row(view, i);
-                c3d::C3D_FVUnifSet(ctru::GPU_VERTEX_SHADER, base + i as i32, r[0], r[1], r[2], r[3]);
-            }
             // Integer vertex attributes arrive normalised to 0..1, so positions
-            // (0..16 blocks stored as u8) are scaled back up here.
+            // Terrain positions are already in blocks, so the attribute
+            // normalisation is undone with a scale of one.
             c3d::C3D_FVUnifSet(
                 ctru::GPU_VERTEX_SHADER,
                 self.locs.posscale,
-                255.0,
-                255.0,
-                255.0,
+                1.0,
+                1.0,
+                1.0,
                 1.0,
             );
             let inv_range = 1.0 / (self.fog_end - self.fog_start).max(1.0);
@@ -578,7 +574,18 @@ impl Gfx {
                 self.fog_color[2],
                 1.0,
             );
+            // The shader does the standard two dp4 passes (model*view, then
+            // projection), exactly like the devkitPro examples: `mvp` holds the
+            // projection for the whole world pass and `view` is rewritten per
+            // section with model*view.
             c3d::Mtx_Multiply(&mut self.pv, projection, view);
+            // The shader needs the plain view matrix as well: it derives the fog
+            // factor from view-space depth.
+            let base = self.locs.view;
+            for i in 0..4usize {
+                let r = row(view, i);
+                c3d::C3D_FVUnifSet(ctru::GPU_VERTEX_SHADER, base + i as i32, r[0], r[1], r[2], r[3]);
+            }
         }
     }
 
@@ -706,20 +713,24 @@ impl Gfx {
 
     /// Draw one section mesh. `origin` is the section's world-space corner.
     pub fn draw_section(&mut self, buf: &SectionBuf, origin: [f32; 3], transparent: bool) {
-        let (iptr, icount) = (buf.indices as *const u8, buf.icount);
+        let icount = buf.icount;
         if icount == 0 {
             return;
         }
         unsafe {
-            let mut mvp = c3d::C3D_Mtx { m: [0.0; 16] };
             let mut model = c3d::C3D_Mtx { m: [0.0; 16] };
+            let mut mvp = c3d::C3D_Mtx { m: [0.0; 16] };
             c3d::Mtx_Identity(&mut model);
             c3d::Mtx_Translate(&mut model, origin[0], origin[1], origin[2], false);
+            // Section transform * view * projection in row-vector order, which
+            // is what the shader's dot(row, position) evaluates.
             c3d::Mtx_Multiply(&mut mvp, &self.pv, &model);
+            c3d::Mtx_Transpose(&mut mvp);
             c3d::C3D_FVUnifMtx4x4(ctru::GPU_VERTEX_SHADER, self.locs.mvp, &mvp);
 
-            // Three interleaved attributes in one 12-byte vertex.
-            self.set_buffer(buf.pos as *const c_void, 12, 3, 0x210);
+            // Three interleaved attributes in one 24-byte vertex: float3
+            // position, float2 texcoord, baked light in four bytes.
+            self.set_buffer(buf.pos as *const c_void, 24, 3, 0x210);
 
             if transparent {
                 c3d::C3D_DepthTest(true, ctru::GPU_LEQUAL, 0);
@@ -736,12 +747,7 @@ impl Gfx {
                 c3d::C3D_AlphaTest(true, ctru::GPU_GEQUAL, 8);
             }
 
-            c3d::C3D_DrawElements(
-                ctru::GPU_TRIANGLES,
-                icount as i32,
-                c3d::C3D_UNSIGNED_SHORT as i32,
-                iptr as *const c_void,
-            );
+            c3d::C3D_DrawArrays(ctru::GPU_TRIANGLES, 0, icount as i32);
             self.stats.draws += 1;
             self.stats.triangles += (icount / 3) as u32;
             self.stats.sections += 1;
@@ -893,37 +899,43 @@ fn class_bytes(class: usize) -> usize {
     CLASS_MIN << class
 }
 
-/// Copy a mesh into linear memory: indices plus one planar buffer per vertex
-/// attribute. Positions go to their own buffer, texcoords to another and baked
-/// light to a third, which is the layout citro3d's buffer permutation expects.
+/// Copy a mesh into linear memory as a plain triangle list.
+///
+/// The indices are expanded here rather than handed to `C3D_DrawElements`: on
+/// this target an indexed draw produced no fragments at all while the same
+/// vertices drawn unindexed render correctly, so the sections are stored in
+/// draw order and issued with `C3D_DrawArrays`.
 pub fn upload_mesh(gfx: &mut Gfx, verts: &[Vertex], indices: &[u16]) -> Option<SectionBuf> {
-    let n = verts.len();
-    let pos_bytes = n * 12;
-    let uv_bytes = 0;
-    let col_bytes = 0;
-    let ibytes = indices.len() * 2;
-    let iend = (ibytes + 7) & !7;
-    let pos_start = iend.max(8);
-    let uv_start = pos_start + ((pos_bytes + 7) & !7);
-    let col_start = uv_start + ((uv_bytes + 7) & !7);
-    let total = col_start + ((col_bytes + 7) & !7);
+    let n = indices.len().max(verts.len());
+    let vbytes = n * std::mem::size_of::<Vertex>();
+    // Eight bytes of lead-in: a buffer whose physical address equals the PICA
+    // window base (offset 0) is not the same memory, so never place vertices
+    // first in the allocation.
+    let total = (vbytes + 8 + 7) & !7;
     let base = gfx.alloc_section_buffer(total);
     if base.is_null() {
         return None;
     }
     unsafe {
         let p = base;
-        std::ptr::copy_nonoverlapping(indices.as_ptr() as *const u8, p, ibytes);
-        let pos = p.add(pos_start);
-        std::ptr::copy_nonoverlapping(verts.as_ptr() as *const u8, pos, pos_bytes);
-        ctru::GSPGPU_FlushDataCache(p as *const c_void, total as u32);
+        let dst = p.add(8) as *mut Vertex;
+        if indices.len() == verts.len() {
+            // Already a plain triangle list: copy straight through.
+            std::ptr::copy_nonoverlapping(verts.as_ptr(), dst, verts.len());
+        } else {
+            for (i, idx) in indices.iter().enumerate() {
+                *dst.add(i) = verts[*idx as usize];
+            }
+        }
+        let used = 8 + indices.len().max(verts.len()) * std::mem::size_of::<Vertex>();
+        ctru::GSPGPU_FlushDataCache(p as *const c_void, used as u32);
         Some(SectionBuf {
             base: p,
             indices: p,
-            pos: p.add(pos_start),
-            uv: p.add(pos_start + 4),
-            col: p.add(pos_start + 8),
-            icount: indices.len(),
+            pos: p.add(8),
+            uv: p.add(8 + 12),
+            col: p.add(8 + 20),
+            icount: indices.len().max(verts.len()),
             class: size_class(total),
         })
     }

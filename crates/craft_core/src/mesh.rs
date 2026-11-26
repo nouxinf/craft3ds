@@ -24,9 +24,9 @@ use crate::world::{ChunkPos, World};
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vertex {
-    pub pos: [u8; 4],
+    pub pos: [f32; 3],
+    pub uv: [f32; 2],
     pub col: [u8; 4],
-    pub uv: [u8; 4],
 }
 
 pub const ATLAS_TILES: u8 = 16;
@@ -200,13 +200,12 @@ fn emit_cube(
             let ao = ao_factor(s1, s2, co);
             let mut v = Vertex::default();
             v.pos = [
-                (lx as u8) + corner[0],
-                (ly as u8) + corner[1],
-                (lz as u8) + corner[2],
-                face as u8,
-            ];
+                (((lx as u8) + corner[0]) as f32) as f32,
+                (((ly as u8) + corner[1]) as f32) as f32,
+                (((lz as u8) + corner[2]) as f32) as f32,
+                ];
             let t = tile_uv(tile, uv[0], uv[1]);
-            v.uv = [t[0], t[1], 0, 0];
+            v.uv = [t[0] as f32 / 255.0, t[1] as f32 / 255.0];
             let s = shade(light, ao);
             v.col = [s, s, s, 255];
             out.verts.push(v);
@@ -278,13 +277,12 @@ fn emit_box(
             let uv = FACE_UV[face][c];
             let mut v = Vertex::default();
             v.pos = [
-                (lx as u8) + if corner[0] == 1 { max[0] } else { min[0] },
-                (ly as u8) + if corner[1] == 1 { max[1] } else { min[1] },
-                (lz as u8) + if corner[2] == 1 { max[2] } else { min[2] },
-                face as u8,
-            ];
+                (((lx as u8) + if corner[0] == 1 { max[0] } else { min[0] }) as f32) as f32,
+                (((ly as u8) + if corner[1] == 1 { max[1] } else { min[1] }) as f32) as f32,
+                (((lz as u8) + if corner[2] == 1 { max[2] } else { min[2] }) as f32) as f32,
+                ];
             let t = tile_uv(tile, uv[0], uv[1]);
-            v.uv = [t[0], t[1], 0, 0];
+            v.uv = [t[0] as f32 / 255.0, t[1] as f32 / 255.0];
             let s = shade(light, 3);
             v.col = [s, s, s, 255];
             out.verts.push(v);
@@ -323,13 +321,12 @@ fn emit_cross(
                 let uv = FACE_UV[4][if flip == 0 { i } else { 3 - i }];
                 let mut v = Vertex::default();
                 v.pos = [
-                    (lx as u8) + p[0],
-                    (ly as u8) + if uv[1] == 0 { 16 } else { 0 },
-                    (lz as u8) + p[1],
-                    4,
-                ];
+                    ((lx as u8) + p[0]) as f32,
+                    ((ly as u8) + if uv[1] == 0 { 16 } else { 0 }) as f32,
+                    ((lz as u8) + p[1]) as f32,
+                        ];
                 let t = tile_uv(tile, uv[0], uv[1]);
-                v.uv = [t[0], t[1], 0, 0];
+                v.uv = [t[0] as f32 / 255.0, t[1] as f32 / 255.0];
                 v.col = [s, s, s, 255];
                 out.verts.push(v);
             }
@@ -406,13 +403,12 @@ fn emit_face_quad(
         let uv = FACE_UV[face][c];
         let mut v = Vertex::default();
         v.pos = [
-            (lx as u8) + if corner[0] == 1 { max[0] } else { min[0] },
-            (ly as u8) + if corner[1] == 1 { max[1] } else { min[1] },
-            (lz as u8) + if corner[2] == 1 { max[2] } else { min[2] },
-            face as u8,
+            ((lx as u8) + if corner[0] == 1 { max[0] } else { min[0] }) as f32,
+            ((ly as u8) + if corner[1] == 1 { max[1] } else { min[1] }) as f32,
+            ((lz as u8) + if corner[2] == 1 { max[2] } else { min[2] }) as f32,
         ];
         let t = tile_uv(tile, uv[0], uv[1]);
-        v.uv = [t[0], t[1], 0, 0];
+        v.uv = [t[0] as f32 / 255.0, t[1] as f32 / 255.0];
         let s = shade(light, 3);
         v.col = [s, s, s, 255];
         out.verts.push(v);
@@ -486,12 +482,12 @@ mod tests {
         let w = flat_world(b::DIRT);
         let (m, _) = build_section(&w, ChunkPos(0, 0), 0, 1.0);
         for v in &m.verts {
-            assert!(v.pos[0] <= 16 && v.pos[1] <= 16 && v.pos[2] <= 16);
-            // u8 texture coordinates address a 256-texel atlas exactly.
-            assert!(v.uv[0] <= 255 && v.uv[1] <= 255);
+            assert!(v.pos[0] <= 16.0 && v.pos[1] <= 16.0 && v.pos[2] <= 16.0);
+            // Texel coordinates address a 256-texel atlas exactly.
+            assert!(v.uv[0] <= 255.0 && v.uv[1] <= 255.0);
             assert_eq!(v.col[3], 255);
         }
-        assert_eq!(std::mem::size_of::<Vertex>(), 12);
+        assert_eq!(std::mem::size_of::<Vertex>(), 24);
     }
 
     #[test]

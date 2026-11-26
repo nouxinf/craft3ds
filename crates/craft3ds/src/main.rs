@@ -89,7 +89,7 @@ impl App {
             game,
             sections: HashMap::new(),
             screen: Screen::Play,
-            radius: 6,
+            radius: 3,
             craft_scroll: 0,
             craft_rows: Vec::new(),
             last_time: gfx::ticks(),
@@ -422,7 +422,7 @@ impl App {
                 gfx::fvec(0.0, 1.0, 0.0, 0.0),
                 false,
             );
-            c3d::Mtx_Multiply(&mut pv, &proj, &view);
+            c3d::Mtx_Multiply(&mut pv, &view, &proj);
         }
 
         self.gfx.fog_start = far * 0.60;
