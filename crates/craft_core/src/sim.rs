@@ -285,6 +285,13 @@ impl Player {
         sneak: bool,
     ) {
         let dt = 1.0 / 20.0;
+        // Creative has no hunger, drowning or regeneration loop to feed.
+        if self.mode == GameMode::Creative {
+            self.hunger = 20.0;
+            self.saturation = 5.0;
+            self.exhaustion = 0.0;
+            self.breath = 10.0;
+        }
         self.body.in_water = liquid_at(world, &self.body).is_some();
         let in_water = self.body.in_water;
         let speed = if self.flying {

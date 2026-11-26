@@ -16,6 +16,7 @@ use ctru::services::{
 };
 use ctru_sys as sys;
 
+use craft_core::blocks;
 use craft_core::game::{Game, Input, TICK};
 use craft_core::items;
 use craft_core::mesh;
@@ -30,10 +31,29 @@ const SAVE_FILE: &str = "sdmc:/3ds/craft3ds/world.bin";
 /// Transparent section meshes are stored with this offset added to `sy`.
 const TRANSPARENT_OFFSET: u8 = 128;
 
+/// Creative block palette: nine columns of finger-sized cells, five rows a page.
+const PALETTE_COLS: usize = 9;
+const PALETTE_PER_PAGE: usize = PALETTE_COLS * 5;
+const PALETTE_CELL: f32 = 34.0;
+
+fn palette_cell(i: usize) -> (f32, f32) {
+    (
+        4.0 + (i % PALETTE_COLS) as f32 * PALETTE_CELL,
+        24.0 + (i / PALETTE_COLS) as f32 * PALETTE_CELL,
+    )
+}
+
+/// First block index of the last page, so a page always starts on a cell edge.
+fn max_palette_scroll(total: usize) -> usize {
+    total.saturating_sub(PALETTE_PER_PAGE) / PALETTE_COLS * PALETTE_COLS
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Play,
     Craft,
+    /// Block palette shown in place of crafting in creative mode.
+    Creative,
     Pause,
 }
 
@@ -47,6 +67,7 @@ struct App {
     radius: i32,
     craft_scroll: usize,
     craft_rows: Vec<ui::RecipeRow>,
+    creative_scroll: usize,
     last_time: u64,
     tick_accum: f32,
     fps: f32,
@@ -68,12 +89,22 @@ struct App {
     /// headless capture can prove that input actually moves the player.
     walk: bool,
     frames: u32,
+    /// Seconds since boot, for the double-tap detector (creative flight).
+    clock: f32,
+    jump_tap: f32,
 }
 
 impl App {
     fn new() -> App {
         let seed = unsafe { (sys::osGetTime() as u64) ^ 0x5DEECE66D };
-        let game = load_game().unwrap_or_else(|| Game::new(seed));
+        let mut game = load_game().unwrap_or_else(|| Game::new(seed));
+        // `creative.txt` starts a session in creative mode with the block palette
+        // open, mirroring the capture/walk markers used for headless checks.
+        let creative_start = std::fs::metadata(format!("{SAVE_DIR}/creative.txt")).is_ok();
+        if creative_start {
+            game.player.mode = GameMode::Creative;
+            game.player.flying = true;
+        }
         let mode = std::fs::read_to_string("sdmc:/3ds/craft3ds/mode.txt")
             .map(|s| s.trim().to_ascii_lowercase())
             .unwrap_or_default();
@@ -92,10 +123,15 @@ impl App {
             gfx,
             game,
             sections: HashMap::new(),
-            screen: Screen::Play,
+            screen: if creative_start {
+                Screen::Creative
+            } else {
+                Screen::Play
+            },
             radius: 3,
             craft_scroll: 0,
             craft_rows: Vec::new(),
+            creative_scroll: 0,
             last_time: gfx::ticks(),
             tick_accum: 0.0,
             fps: 0.0,
@@ -111,6 +147,8 @@ impl App {
             capture,
             walk,
             frames: 0,
+            clock: 0.0,
+            jump_tap: -10.0,
         }
     }
 
@@ -120,6 +158,7 @@ impl App {
         let dt_us = gfx::ticks_to_us(now.saturating_sub(self.last_time));
         self.last_time = now;
         let dt = (dt_us as f32 / 1_000_000.0).min(0.1);
+        self.clock += dt;
         if dt > 0.0 {
             self.fps = self.fps * 0.9 + (1.0 / dt) * 0.1;
         }
@@ -127,6 +166,19 @@ impl App {
         let keys = hid.keys_held();
         let down = hid.keys_down();
         self.keys = keys;
+
+        // Beta creative: double-tapping jump toggles flight, so the same mode can
+        // walk on the ground or fly.
+        if down.contains(KeyPad::A) && self.game.player.mode == GameMode::Creative {
+            if self.clock - self.jump_tap < 0.32 {
+                self.game.player.flying = !self.game.player.flying;
+                self.game
+                    .message(if self.game.player.flying { "Flying" } else { "Walking" });
+                self.jump_tap = -10.0;
+            } else {
+                self.jump_tap = self.clock;
+            }
+        }
 
         if down.contains(KeyPad::START) {
             self.screen = if self.screen == Screen::Pause {
@@ -545,6 +597,7 @@ impl App {
         match self.screen {
             Screen::Play => self.build_bottom_play(&mut bottom),
             Screen::Craft => self.build_bottom_craft(&mut bottom),
+            Screen::Creative => self.build_bottom_creative(&mut bottom),
             Screen::Pause => self.build_bottom_pause(&mut bottom),
         }
         self.draw_painter_bottom(&bottom);
@@ -655,14 +708,21 @@ impl App {
             }
         }
 
-        // Hearts on the left, hunger on the right.
+        // Hearts on the left, hunger on the right. Creative has neither.
         let row_y = y0 - 11.0;
+        let survival = self.game.player.mode != GameMode::Creative;
         for i in 0..10 {
+            if !survival {
+                break;
+            }
             let x = x0 + i as f32 * 8.0;
             let filled = self.game.player.health > (i as f32) * 2.0;
             p.solid(x, row_y, 7.0, 7.0, if filled { RED } else { [50, 28, 28, 190] });
         }
         for i in 0..10 {
+            if !survival {
+                break;
+            }
             let x = x0 + total - (i as f32 + 1.0) * 8.0;
             let filled = self.game.player.hunger > (i as f32) * 2.0;
             p.solid(x, row_y, 7.0, 7.0, if filled { YELLOW } else { [52, 46, 26, 190] });
@@ -760,7 +820,18 @@ impl App {
         let y = 24.0 + 3.0 * (bh + 4.0) + 4.0;
         let half = (w - 20.0) / 2.0;
         p.solid(5.0, y, half, 24.0, PANEL_LIGHT);
-        p.text("CRAFTING", 5.0 + half * 0.5 - 20.0, y + 8.0, 1.0, WHITE);
+        let tools_label = if self.game.player.mode == GameMode::Creative {
+            "BLOCKS"
+        } else {
+            "CRAFTING"
+        };
+        p.text(
+            tools_label,
+            5.0 + half * 0.5 - 3.0 * tools_label.len() as f32,
+            y + 8.0,
+            1.0,
+            WHITE,
+        );
         p.solid(15.0 + half, y, half, 24.0, PANEL_LIGHT);
         p.text("SAVE", 15.0 + half + half * 0.5 - 12.0, y + 8.0, 1.0, WHITE);
 
@@ -808,6 +879,49 @@ impl App {
             "TAP A RECIPE TO CRAFT IT"
         };
         p.text(hint, 8.0, gfx::BOTTOM_H as f32 - 11.0, 1.0, [165, 165, 185, 255]);
+    }
+
+    fn build_bottom_creative(&self, p: &mut ui::Painter) {
+        let w = gfx::BOTTOM_W as f32;
+        p.solid(0.0, 0.0, w, 18.0, PANEL);
+        p.text("CREATIVE BLOCKS", 5.0, 5.0, 1.0, WHITE);
+        p.solid(w - 50.0, 2.0, 46.0, 14.0, PANEL_LIGHT);
+        p.text("BACK", w - 42.0, 5.0, 1.0, WHITE);
+
+        let total = blocks::b::COUNT as usize - 1;
+        let scroll = self.creative_scroll.min(max_palette_scroll(total));
+        let held = self.game.inventory.held();
+        for i in 0..PALETTE_PER_PAGE {
+            let idx = scroll + i;
+            if idx >= total {
+                break;
+            }
+            let id = (idx + 1) as u16;
+            let (x, y) = palette_cell(i);
+            let sel = id == held.item;
+            p.solid(x, y, 32.0, 32.0, if sel { PANEL_LIGHT } else { PANEL });
+            p.frame_rect(
+                x,
+                y,
+                32.0,
+                32.0,
+                1.0,
+                if sel { WHITE } else { [85, 85, 100, 200] },
+            );
+            p.icon(id, x + 4.0, y + 4.0, 24.0, WHITE);
+        }
+        let hint = if scroll + PALETTE_PER_PAGE < total {
+            "TAP HERE FOR MORE"
+        } else {
+            "TAP A BLOCK TO PUT 64 IN THE SELECTED SLOT"
+        };
+        p.text(
+            hint,
+            6.0,
+            gfx::BOTTOM_H as f32 - 11.0,
+            1.0,
+            [165, 165, 185, 255],
+        );
     }
 
     fn requirements(&self, index: usize) -> String {
@@ -881,9 +995,14 @@ impl App {
                 let half = (w - 20.0) / 2.0;
                 if y >= row && y <= row + 24.0 {
                     if x < 10.0 + half {
-                        self.craft_rows = ui::recipe_rows(&self.game.inventory);
-                        self.craft_scroll = 0;
-                        self.screen = Screen::Craft;
+                        if self.game.player.mode == GameMode::Creative {
+                            self.creative_scroll = 0;
+                            self.screen = Screen::Creative;
+                        } else {
+                            self.craft_rows = ui::recipe_rows(&self.game.inventory);
+                            self.craft_scroll = 0;
+                            self.screen = Screen::Craft;
+                        }
                     } else {
                         save_game(&self.game);
                         self.game.dirty_save = false;
@@ -927,6 +1046,33 @@ impl App {
                 }
                 if y > gfx::BOTTOM_H as f32 - 22.0 {
                     self.craft_scroll = if scroll < max_scroll { scroll + per_page } else { 0 };
+                }
+            }
+            Screen::Creative => {
+                if x >= w - 52.0 && y <= 18.0 {
+                    self.screen = Screen::Play;
+                    return;
+                }
+                let total = blocks::b::COUNT as usize - 1;
+                let scroll = self.creative_scroll.min(max_palette_scroll(total));
+                for i in 0..PALETTE_PER_PAGE {
+                    let idx = scroll + i;
+                    if idx >= total {
+                        break;
+                    }
+                    let (bx, by) = palette_cell(i);
+                    if x >= bx && x <= bx + 32.0 && y >= by && y <= by + 32.0 {
+                        self.game.creative_give((idx + 1) as u16, 64);
+                        return;
+                    }
+                }
+                if y > gfx::BOTTOM_H as f32 - 22.0 {
+                    let max_scroll = max_palette_scroll(total);
+                    self.creative_scroll = if scroll < max_scroll {
+                        scroll + PALETTE_PER_PAGE
+                    } else {
+                        0
+                    };
                 }
             }
             Screen::Pause => {

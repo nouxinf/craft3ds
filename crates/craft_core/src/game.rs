@@ -302,6 +302,12 @@ impl Game {
                 return;
             }
         };
+        // Creative breaks on contact: no hold time and no tool rules.
+        if self.player.mode == GameMode::Creative {
+            self.break_block(hit.x, hit.y, hit.z);
+            self.breaking = None;
+            return;
+        }
         let held = self.inventory.held();
         let block = self.world.get_block(hit.x, hit.y, hit.z);
         let on_ground = self.player.body.on_ground;
@@ -419,6 +425,15 @@ impl Game {
             self.relight_at(x, y, z);
             self.dirty_save = true;
         }
+    }
+
+    /// Creative palette: put a full stack of `item` in the selected hotbar slot.
+    pub fn creative_give(&mut self, item: u16, count: u8) {
+        if item == b::AIR {
+            return;
+        }
+        self.inventory.slots[self.inventory.selected] = Stack::new(item, count);
+        self.dirty_save = true;
     }
 
     /// Use the held item: place a block, eat food, or interact.
@@ -857,6 +872,30 @@ mod tests {
             l.world.sky_light(x, y, z) > 0,
             "sky light at {x},{y},{z} is 0 after loading"
         );
+    }
+
+    #[test]
+    fn creative_breaks_on_contact_and_keeps_hunger() {
+        let mut g = Game::new(4242);
+        g.player.mode = GameMode::Creative;
+        let p = g.player.body.pos;
+        let (x, y, z) = (p.x as i32 + 2, p.y as i32 + 1, p.z as i32);
+        g.world.set_block(x, y, z, b::STONE);
+        let mut input = Input::default();
+        input.attack = true;
+        g.tick(&input);
+        assert_eq!(
+            g.world.get_block(x, y, z),
+            b::AIR,
+            "creative should break a block on the first tick"
+        );
+        for _ in 0..200 {
+            g.tick(&Input::default());
+        }
+        assert_eq!(g.player.hunger, 20.0, "creative should not starve");
+        g.creative_give(b::STONE, 64);
+        assert_eq!(g.inventory.held().item, b::STONE);
+        assert_eq!(g.inventory.held().count, 64);
     }
 
     #[test]

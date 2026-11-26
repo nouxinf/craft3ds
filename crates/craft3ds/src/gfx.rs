@@ -688,22 +688,21 @@ impl Gfx {
     /// per vertex (panels are translucent); taking alpha from the atlas instead
     /// makes every fill that samples a transparent texel disappear.
     fn ui_tev(&mut self) -> c3d::C3D_TexEnv {
+        // One call covering both RGB and alpha, the same shape the terrain stage
+        // uses: texture * vertex colour. Configuring the RGB and alpha stages
+        // separately left the textured pass ignoring the vertex colour, so every
+        // panel, heart and hunger pip came out in the atlas tile's own grey.
         unsafe {
             let mut env: c3d::C3D_TexEnv = std::mem::zeroed();
             c3d::C3D_TexEnvInit(&mut env);
-            c3d::C3D_TexEnvSrc(&mut env, c3d::C3D_RGB, ctru::GPU_TEXTURE0, ctru::GPU_PRIMARY_COLOR, 0);
-            c3d::C3D_TexEnvFunc(&mut env, c3d::C3D_RGB, ctru::GPU_MODULATE);
-            // Alpha must come from the texture as well: taking it from the
-            // primary colour made every transparent glyph cell an opaque black
-            // box, which is what the HUD text looked like.
             c3d::C3D_TexEnvSrc(
                 &mut env,
-                c3d::C3D_Alpha,
+                3, // C3D_Both
                 ctru::GPU_TEXTURE0,
                 ctru::GPU_PRIMARY_COLOR,
-                0,
+                ctru::GPU_PRIMARY_COLOR,
             );
-            c3d::C3D_TexEnvFunc(&mut env, c3d::C3D_Alpha, ctru::GPU_MODULATE);
+            c3d::C3D_TexEnvFunc(&mut env, 3, ctru::GPU_MODULATE);
             env
         }
     }
