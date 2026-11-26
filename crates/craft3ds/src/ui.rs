@@ -119,7 +119,9 @@ impl Painter {
         let u1 = (col * 8.0 + 6.0) / 128.0;
         let v1 = (64.0 - row * 8.0 - 7.0) / 64.0;
         self.target_font = true;
-        self.quad(x, y, 5.0 * scale, 7.0 * scale, [u0, v0, u1, v1], color);
+        // The sheet is stored bottom-up, so the V range has to run upwards or
+        // every glyph comes out upside down.
+        self.quad(x, y, 5.0 * scale, 7.0 * scale, [u0, v1, u1, v0], color);
         self.target_font = false;
         6.0 * scale
     }

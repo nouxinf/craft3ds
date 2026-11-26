@@ -381,6 +381,12 @@ impl App {
                 hit,
                 self.gfx.info,
             ));
+            diag(&format!(
+                "proj verts {} drawn {} w3 {:.3} {:.3} {:.3} {:.3}",
+                st.proj_verts, st.proj_drawn,
+                self.gfx.pv_dbg()[3], self.gfx.pv_dbg()[7], self.gfx.pv_dbg()[11], self.gfx.pv_dbg()[15]
+            ));
+
             let (mut fw, mut fh) = (0u16, 0u16);
             unsafe {
                 sys::gfxGetFramebuffer(sys::GFX_TOP, sys::GFX_LEFT, &mut fw, &mut fh);
@@ -639,7 +645,7 @@ impl App {
         let wview = look_at([eye.x, eye.y, eye.z], [dir.x, dir.y, dir.z], [0.0, 1.0, 0.0]);
         let wproj = perspective(fov, aspect, 0.05, far);
         let wpv = mat4_mul(&wproj, &wview);
-        self.gfx.terrain_begin(&wview, &wpv);
+        self.gfx.world_begin(&wpv, [eye.x, eye.y, eye.z]);
 
         // Opaque pass: near to far so early depth rejection helps.
         let mut opaque: Vec<((i32, i32, u8), [f32; 3], f32)> = Vec::with_capacity(256);
@@ -1101,6 +1107,8 @@ impl App {
 
     fn draw_painter_top(&mut self, p: &ui::Painter) {
         let m = ortho(gfx::TOP_W as f32, gfx::TOP_H as f32);
+        // Fills go through the untextured pass: it renders the vertex colour
+        // exactly, while a textured fill sampled the bound atlas instead.
         self.gfx.flat_begin(&m);
         self.gfx.draw_flat(&p.verts, 0, false);
         self.gfx.draw_flat(&p.font_verts, 1, false);
@@ -1372,11 +1380,7 @@ fn load_game() -> Option<Game> {
 /// Screen-space projection with the origin at the top left, matching how the
 /// interface code lays itself out.
 fn ortho(w: f32, h: f32) -> c3d::C3D_Mtx {
-    let mut m: c3d::C3D_Mtx = unsafe { std::mem::zeroed() };
-    unsafe {
-        c3d::Mtx_OrthoTilt(&mut m, 0.0, w, 0.0, h, 0.0, 1.0, true);
-    }
-    m
+    gfx::ui_ortho(w, h)
 }
 
 /// Write one LCD framebuffer to the SD card as `u16 width, u16 height, u8

@@ -193,6 +193,9 @@ impl Drop for Tex {
 
 #[derive(Default)]
 pub struct FrameStats {
+    /// Counters for the terrain projection path.
+    pub proj_verts: u32,
+    pub proj_drawn: u32,
     pub draws: u32,
     pub triangles: u32,
     pub sections: u32,
@@ -218,6 +221,17 @@ static TRI_VERTS: [TriVert; 3] = [
     TriVert { x: 100.0, y: 40.0, z: 0.5, r: 0.0, g: 1.0, b: 0.0 },
     TriVert { x: 300.0, y: 40.0, z: 0.5, r: 0.0, g: 0.0, b: 1.0 },
 ];
+
+/// Plain interface projection, laid out for the framebuffer as the raw dumps
+/// show it (converted at 90 degrees). The earlier 180-degree correction was a
+/// misreading of a dump rotated the wrong way, and it mirrored the interface.
+pub fn ui_ortho(w: f32, h: f32) -> c3d::C3D_Mtx {
+    let mut m: c3d::C3D_Mtx = unsafe { std::mem::zeroed() };
+    unsafe {
+        c3d::Mtx_OrthoTilt(&mut m, 0.0, w, 0.0, h, 0.0, 1.0, true);
+    }
+    m
+}
 
 pub struct Gfx {
     top: *mut c3d::C3D_RenderTarget,
@@ -248,10 +262,16 @@ pub struct Gfx {
     pub fog_color: [f32; 3],
     /// Column-major projection * view, used to project sections on the CPU.
     world_pv: [f32; 16],
+    /// Camera position for the frame, used to depth-sort sections.
+    world_eye: [f32; 3],
+    /// Whether the current flat batch samples a texture.
+    textured: bool,
     /// Clip-space vertex buffer in linear memory, the only kind citro3d can
     /// hand to the GPU.
     proj_buf: *mut u8,
     proj_cap: usize,
+    /// Reused scratch for one section's projected triangles.
+    scratch: Vec<FlatVertex>,
     /// projection * view, recomputed once per world pass.
     pv: c3d::C3D_Mtx,
     locs: Locs,
@@ -285,6 +305,39 @@ fn row(m: &c3d::C3D_Mtx, i: usize) -> [f32; 4] {
 /// 268111856 Hz system tick, the only clock the device needs.
 pub fn ticks() -> u64 {
     unsafe { ctru::svcGetSystemTick() as u64 }
+}
+
+const NEAR_PLANE: f32 = 0.01;
+
+/// One terrain vertex in clip space, kept through near-plane clipping.
+#[derive(Clone, Copy)]
+struct ClipVert {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+    u: f32,
+    v: f32,
+    c: [u8; 4],
+}
+
+impl ClipVert {
+    fn lerp(&self, o: &ClipVert, t: f32) -> ClipVert {
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        let mut c = [0u8; 4];
+        for k in 0..4 {
+            c[k] = (self.c[k] as f32 + (o.c[k] as f32 - self.c[k] as f32) * t) as u8;
+        }
+        ClipVert {
+            x: mix(self.x, o.x),
+            y: mix(self.y, o.y),
+            z: mix(self.z, o.z),
+            w: mix(self.w, o.w),
+            u: mix(self.u, o.u),
+            v: mix(self.v, o.v),
+            c,
+        }
+    }
 }
 
 pub fn ticks_to_us(t: u64) -> u64 {
@@ -365,7 +418,10 @@ impl Gfx {
                 c3d::C3D_DepthTest(true, ctru::GPU_LEQUAL, ctru::GPU_WRITE_ALL);
             }
 
-            let dyn_cap = 256 * 1024;
+            // Terrain and interface share this arena. A frame of projected
+            // terrain is over a megabyte (127k vertices at 20 bytes), so a
+            // quarter-megabyte buffer silently dropped every section.
+            let dyn_cap = 4 * 1024 * 1024;
             let dyn_buf = ctru::linearAlloc(dyn_cap) as *mut u8;
             assert!(!dyn_buf.is_null(), "failed to allocate the UI vertex buffer");
             // CPU-projected terrain vertices land here; one megabyte holds about
@@ -482,8 +538,11 @@ impl Gfx {
                 fog_end: 84.0,
                 fog_color: [0.62, 0.76, 1.0],
                 world_pv: [0.0; 16],
+                world_eye: [0.0; 3],
+                textured: true,
                 proj_buf,
                 proj_cap,
+                scratch: Vec::with_capacity(4096),
                 pv: c3d::C3D_Mtx { m: [0.0; 16] },
                 clear_top: 0,
                 clear_bottom: 0,
@@ -521,6 +580,10 @@ impl Gfx {
         }
     }
 
+    pub fn pv_dbg(&self) -> [f32; 16] {
+        self.world_pv
+    }
+
     pub fn draw_on_bottom(&mut self) {
         if self.bottom.is_null() {
             return;
@@ -545,52 +608,6 @@ impl Gfx {
         unsafe {
             c3d::C3D_RenderTargetClear(self.top, c3d::C3D_CLEAR_ALL, self.clear_top, DEPTH_FAR);
             c3d::C3D_FrameDrawOn(self.top);
-        }
-    }
-
-    /// Begin the world pass. `view` and `projection` are citro3d matrices.
-    pub fn terrain_begin(&mut self, _view: &[f32; 16], pv: &[f32; 16]) {
-        unsafe {
-            c3d::C3D_BindProgram(&mut self.terrain.sp);
-            self.apply_terrain_attrs();
-            c3d::C3D_SetTexEnv(0, &mut self.default_tev());
-            c3d::C3D_TexBind(0, &mut self.atlas.tex);
-            c3d::C3D_DepthTest(true, ctru::GPU_LEQUAL, ctru::GPU_WRITE_ALL);
-            c3d::C3D_AlphaTest(false, ctru::GPU_ALWAYS, 0);
-
-            // CPU-PROJECTION PATH. The custom vertex-shader MVP path rasterised
-            // nothing once a real perspective matrix was uploaded, so sections
-            // are projected here and the shader is handed identity: draw_section
-            // writes clip-space positions straight into the vertex buffer.
-            self.world_pv = *pv;
-            let ident = [
-                1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
-                1.0,
-            ];
-            for i in 0..4usize {
-                c3d::C3D_FVUnifSet(
-                    ctru::GPU_VERTEX_SHADER,
-                    self.locs.mvp + i as i32,
-                    ident[i],
-                    ident[4 + i],
-                    ident[8 + i],
-                    ident[12 + i],
-                );
-            }
-            // Fog needs a view matrix; there is none any more, so switch it off
-            // by giving the shader a zero depth and a zero range.
-            for i in 0..4usize {
-                c3d::C3D_FVUnifSet(ctru::GPU_VERTEX_SHADER, self.locs.view + i as i32, 0.0, 0.0, 0.0, 0.0);
-            }
-            c3d::C3D_FVUnifSet(ctru::GPU_VERTEX_SHADER, self.locs.fog, 0.0, 0.0, 0.0, 0.0);
-            c3d::C3D_FVUnifSet(
-                ctru::GPU_VERTEX_SHADER,
-                self.locs.fogcol,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-            );
         }
     }
 
@@ -656,10 +673,9 @@ impl Gfx {
     /// plus its centre with known colours. What lands on the LCD then maps
     /// layout coordinates to pixels with no guesswork. See `mode.txt`.
     pub fn layout_probe(&mut self, w: f32, h: f32, bg: [u8; 4]) {
-        let mut m: c3d::C3D_Mtx = unsafe { std::mem::zeroed() };
-        unsafe {
-            c3d::Mtx_OrthoTilt(&mut m, 0.0, w, 0.0, h, 0.0, 1.0, true);
-        }
+        // Same projection as the interface, so the probe measures the path the
+        // game actually draws through.
+        let m = ui_ortho(w, h);
         // Textured path on purpose: this probe must exercise the same pipeline
         // as the interface, otherwise a passing probe proves nothing.
         self.flat_plain_begin(&m);
@@ -687,104 +703,206 @@ impl Gfx {
     /// Texture colour, interface alpha. The interface supplies its own alpha
     /// per vertex (panels are translucent); taking alpha from the atlas instead
     /// makes every fill that samples a transparent texel disappear.
-    fn ui_tev(&mut self) -> c3d::C3D_TexEnv {
-        // One call covering both RGB and alpha, the same shape the terrain stage
-        // uses: texture * vertex colour. Configuring the RGB and alpha stages
-        // separately left the textured pass ignoring the vertex colour, so every
-        // panel, heart and hunger pip came out in the atlas tile's own grey.
+    /// Texture * vertex colour, configured in place on the stage inside the
+    /// command buffer. A local C3D_TexEnv passed to C3D_SetTexEnv never reached
+    /// the stage, which is why the textured pass ignored the vertex colour and
+    /// every fill took the atlas tile's own colour.
+    fn ui_tev(&mut self) {
         unsafe {
-            let mut env: c3d::C3D_TexEnv = std::mem::zeroed();
-            c3d::C3D_TexEnvInit(&mut env);
+            let env = c3d::C3D_GetTexEnv(0);
+            c3d::C3D_TexEnvInit(env);
             c3d::C3D_TexEnvSrc(
-                &mut env,
+                env,
                 3, // C3D_Both
                 ctru::GPU_TEXTURE0,
                 ctru::GPU_PRIMARY_COLOR,
                 ctru::GPU_PRIMARY_COLOR,
             );
-            c3d::C3D_TexEnvFunc(&mut env, 3, ctru::GPU_MODULATE);
-            env
+            c3d::C3D_TexEnvFunc(env, 3, ctru::GPU_MODULATE);
         }
     }
 
-    fn default_tev(&mut self) -> c3d::C3D_TexEnv {
-        // tex0 * vertex colour, alpha from texture * vertex colour.
+    /// Vertex colour only, for batches that must not sample a texture.
+    fn plain_tev(&mut self) {
         unsafe {
-            let mut env: c3d::C3D_TexEnv = std::mem::zeroed();
-            c3d::C3D_TexEnvInit(&mut env);
-            c3d::C3D_TexEnvSrc(
-                &mut env,
-                3, // C3D_Both
-                ctru::GPU_TEXTURE0,
-                ctru::GPU_PRIMARY_COLOR,
-                ctru::GPU_PRIMARY_COLOR,
-            );
-            c3d::C3D_TexEnvFunc(&mut env, 3, ctru::GPU_MODULATE);
-            env
+            let env = c3d::C3D_GetTexEnv(0);
+            c3d::C3D_TexEnvInit(env);
+            c3d::C3D_TexEnvSrc(env, 3, ctru::GPU_PRIMARY_COLOR, 0, 0);
+            c3d::C3D_TexEnvFunc(env, 3, ctru::GPU_REPLACE);
         }
     }
 
-    /// Draw one section mesh. `origin` is the section's world-space corner.
+    /// Begin the world pass. Terrain goes through the flat program — the one
+    /// that provably produces pixels here — with vertices already projected on
+    /// the CPU, so the shader is handed an identity matrix.
+    pub fn world_begin(&mut self, pv: &[f32; 16], eye: [f32; 3]) {
+        self.world_eye = eye;
+        unsafe {
+            self.world_pv = *pv;
+            c3d::C3D_BindProgram(&mut self.flat.sp);
+            self.apply_flat_attrs();
+            self.ui_tev();
+            c3d::C3D_TexBind(0, &mut self.atlas.tex);
+            let ident = [
+                1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                1.0,
+            ];
+            let base = self.locs.proj;
+            for i in 0..4usize {
+                c3d::C3D_FVUnifSet(
+                    ctru::GPU_VERTEX_SHADER,
+                    base + i as i32,
+                    ident[i * 4],
+                    ident[i * 4 + 1],
+                    ident[i * 4 + 2],
+                    ident[i * 4 + 3],
+                );
+            }
+            c3d::C3D_FVUnifSet(ctru::GPU_VERTEX_SHADER, self.locs.texscale, 1.0, 1.0, 1.0, 1.0);
+            c3d::C3D_AlphaBlend(
+                ctru::GPU_BLEND_ADD,
+                ctru::GPU_BLEND_ADD,
+                ctru::GPU_SRC_ALPHA,
+                ctru::GPU_ONE_MINUS_SRC_ALPHA,
+                ctru::GPU_ONE,
+                ctru::GPU_ONE_MINUS_SRC_ALPHA,
+            );
+            c3d::C3D_DepthTest(true, ctru::GPU_LEQUAL, ctru::GPU_WRITE_ALL);
+            c3d::C3D_AlphaTest(true, ctru::GPU_GEQUAL, 8);
+            c3d::C3D_CullFace(ctru::GPU_CULL_NONE);
+        }
+    }
+
+    /// Draw one batch of already-projected terrain triangles. Each section gets
+    /// its own slice of the dynamic buffer, which is what stops one section
+    /// from overwriting another's vertices before C3D_FrameEnd submits them.
+    pub fn draw_world(&mut self, verts: &[FlatVertex], depth: f32) {
+        if verts.is_empty() {
+            return;
+        }
+        let bytes = verts.len() * std::mem::size_of::<FlatVertex>();
+        if self.dyn_used + bytes > self.dyn_cap {
+            return;
+        }
+        unsafe {
+            let dst = self.dyn_buf.add(self.dyn_used);
+            std::ptr::copy_nonoverlapping(verts.as_ptr() as *const u8, dst, bytes);
+            let _ = ctru::GSPGPU_FlushDataCache(dst as *const c_void, bytes as u32);
+            self.set_buffer(
+                dst as *const c_void,
+                std::mem::size_of::<FlatVertex>() as isize,
+                3,
+                0x210,
+            );
+            c3d::C3D_TexBind(0, &mut self.atlas.tex);
+            self.ui_tev();
+            // The flat shader derives z from the projection's third row with
+            // w forced to 1, i.e. a constant per draw: give each section its
+            // own depth so the depth buffer orders them.
+            c3d::C3D_FVUnifSet(
+                ctru::GPU_VERTEX_SHADER,
+                self.locs.proj + 2,
+                0.0,
+                0.0,
+                0.0,
+                depth * 2.0 - 1.0,
+            );
+            c3d::C3D_DepthTest(true, ctru::GPU_LEQUAL, ctru::GPU_WRITE_ALL);
+            c3d::C3D_AlphaTest(true, ctru::GPU_GEQUAL, 8);
+            c3d::C3D_DrawArrays(ctru::GPU_TRIANGLES, 0, verts.len() as i32);
+            self.stats.draws += 1;
+            self.stats.triangles += (verts.len() / 3) as u32;
+            self.stats.sections += 1;
+            self.stats.proj_drawn += verts.len() as u32;
+            self.dyn_used += bytes;
+        }
+    }
+
+    /// Project one section on the CPU, clip at the near plane, then draw.
     pub fn draw_section(&mut self, buf: &SectionBuf, origin: [f32; 3], transparent: bool) {
         let icount = buf.icount;
         if icount == 0 {
             return;
         }
+        let mut mv = self.world_pv;
+        for r in 0..4usize {
+            let t = mv[r] * origin[0] + mv[4 + r] * origin[1] + mv[8 + r] * origin[2];
+            mv[12 + r] += t;
+        }
+        let mut out = std::mem::take(&mut self.scratch);
+        out.clear();
         unsafe {
-            // model * pv for a pure translation: the translation column gains
-            // pv * origin. This matrix is numerically verified on device.
-            let mut mv = self.world_pv;
-            for r in 0..4usize {
-                let t = mv[r] * origin[0] + mv[4 + r] * origin[1] + mv[8 + r] * origin[2];
-                mv[12 + r] += t;
-            }
-            // CPU-PROJECTION PATH: vertices are projected to NDC below and the
-            // vertex shader is given identity, so the GPU only rasterises.
             let src = buf.pos as *const u8;
-            c3d::C3D_CullFace(ctru::GPU_CULL_NONE);
-
-            // Cutout geometry (plants, flowers) is rendered exactly like the
-            // opaque pass: alpha test, no blending, depth writes on. Blending it
-            // with depth writes off let every cross quad paint over terrain that
-            // was already drawn, which is what smeared red flowers across the
-            // landscape.
-            c3d::C3D_DepthTest(true, ctru::GPU_LEQUAL, ctru::GPU_WRITE_ALL);
-            c3d::C3D_AlphaTest(true, ctru::GPU_GEQUAL, 8);
-            let _ = transparent;
-
-            let cap_verts = (self.proj_cap / 24 / 3) * 3;
-            let total = icount as usize;
-            let mut start = 0usize;
-            while start < total {
-                let n = (total - start).min(cap_verts);
-                let dst = self.proj_buf;
-                for k in 0..n {
-                    let v = src.add((start + k) * 24);
-                    let px = *(v as *const f32);
-                    let py = *(v.add(4) as *const f32);
-                    let pz = *(v.add(8) as *const f32);
-                    let cx = mv[0] * px + mv[4] * py + mv[8] * pz + mv[12];
-                    let cy = mv[1] * px + mv[5] * py + mv[9] * pz + mv[13];
-                    let cw = mv[3] * px + mv[7] * py + mv[11] * pz + mv[15];
-                    let (x, y) = if cw > 0.01 { (cx / cw, cy / cw) } else { (0.0, 0.0) };
-                    let o = dst.add(k * 24);
-                    std::ptr::write_unaligned(o as *mut f32, x);
-                    std::ptr::write_unaligned(o.add(4) as *mut f32, y);
-                    std::ptr::write_unaligned(o.add(8) as *mut f32, 0.0f32);
-                    std::ptr::copy_nonoverlapping(v.add(12), o.add(12), 12);
+            let read = |i: usize| -> ClipVert {
+                let v = src.add(i * 24) as *const u8;
+                let px = *(v as *const f32);
+                let py = *(v.add(4) as *const f32);
+                let pz = *(v.add(8) as *const f32);
+                let u = *(v.add(12) as *const f32);
+                let vv = *(v.add(16) as *const f32);
+                let mut c = [0u8; 4];
+                std::ptr::copy_nonoverlapping(v.add(20), c.as_mut_ptr(), 4);
+                ClipVert {
+                    x: mv[0] * px + mv[4] * py + mv[8] * pz + mv[12],
+                    y: mv[1] * px + mv[5] * py + mv[9] * pz + mv[13],
+                    z: mv[2] * px + mv[6] * py + mv[10] * pz + mv[14],
+                    w: mv[3] * px + mv[7] * py + mv[11] * pz + mv[15],
+                    u,
+                    v: vv,
+                    c,
                 }
-                self.set_buffer(dst as *const c_void, 24, 3, 0x210);
-                c3d::C3D_DrawArrays(ctru::GPU_TRIANGLES, 0, n as i32);
-                start += n;
-            }
-            self.stats.draws += 1;
-            self.stats.triangles += (icount / 3) as u32;
-            self.stats.sections += 1;
-
-            if transparent {
-                c3d::C3D_AlphaTest(false, ctru::GPU_GEQUAL, 0);
+            };
+            let total = icount as usize;
+            let mut t = 0usize;
+            while t + 3 <= total {
+                let tri = [read(t), read(t + 1), read(t + 2)];
+                t += 3;
+                let mut poly = [tri[0]; 4];
+                let mut pn = 0usize;
+                for k in 0..3usize {
+                    let cur = tri[k];
+                    let nxt = tri[(k + 1) % 3];
+                    let cin = cur.w >= NEAR_PLANE;
+                    let nin = nxt.w >= NEAR_PLANE;
+                    if cin {
+                        poly[pn] = cur;
+                        pn += 1;
+                    }
+                    if cin != nin {
+                        let f = (NEAR_PLANE - cur.w) / (nxt.w - cur.w);
+                        poly[pn] = cur.lerp(&nxt, f);
+                        pn += 1;
+                    }
+                }
+                let mut j = 1usize;
+                while j + 1 < pn {
+                    for k in [0usize, j, j + 1] {
+                        let v = &poly[k];
+                        let iw = 1.0 / v.w;
+                        // The LCD framebuffer the transfer writes is 180 degrees
+                        // away from what the display shows, so both axes flip.
+                        let x = v.x * iw;
+                        let y = v.y * iw;
+                        out.push(FlatVertex {
+                            pos: [x, y],
+                            uv: [v.u, v.v],
+                            color: v.c,
+                        });
+                    }
+                    j += 1;
+                }
             }
         }
+        self.stats.proj_verts += out.len() as u32;
+        let _ = transparent;
+        let (ex, ey, ez) = (
+            self.world_eye[0] - (origin[0] + 8.0),
+            self.world_eye[1] - (origin[1] + 8.0),
+            self.world_eye[2] - (origin[2] + 8.0),
+        );
+        let dist = (ex * ex + ey * ey + ez * ez).sqrt();
+        self.draw_world(&out, (dist / 96.0).clamp(0.0, 1.0));
+        self.scratch = out;
     }
 
     /// Begin the flat (float vertex) pass with a projection matrix.
@@ -802,16 +920,12 @@ impl Gfx {
         unsafe {
             c3d::C3D_BindProgram(&mut self.flat.sp);
             self.apply_flat_attrs();
-            let mut env = if textured {
-                self.ui_tev()
+            self.textured = textured;
+            if textured {
+                self.ui_tev();
             } else {
-                let mut e: c3d::C3D_TexEnv = std::mem::zeroed();
-                c3d::C3D_TexEnvInit(&mut e);
-                c3d::C3D_TexEnvSrc(&mut e, 3, ctru::GPU_PRIMARY_COLOR, 0, 0);
-                c3d::C3D_TexEnvFunc(&mut e, 3, ctru::GPU_REPLACE);
-                e
-            };
-            c3d::C3D_SetTexEnv(0, &mut env);
+                self.plain_tev();
+            }
             let base = self.locs.proj;
             for i in 0..4usize {
                 let r = row(projection, i);
@@ -826,11 +940,12 @@ impl Gfx {
                 ctru::GPU_ONE,
                 ctru::GPU_ONE_MINUS_SRC_ALPHA,
             );
+            c3d::C3D_DepthTest(false, ctru::GPU_ALWAYS, ctru::GPU_WRITE_ALL);
             c3d::C3D_AlphaTest(false, ctru::GPU_ALWAYS, 0);
+            c3d::C3D_CullFace(ctru::GPU_CULL_NONE);
         }
     }
 
-    /// Upload and draw a triangle list. `tex` 0 = atlas, 1 = font.
     pub fn draw_flat(&mut self, verts: &[FlatVertex], tex: u8, depth_test: bool) {
         if verts.is_empty() {
             return;
@@ -856,6 +971,11 @@ impl Gfx {
             );
             let t = if tex == 1 { &mut self.font.tex } else { &mut self.atlas.tex };
             c3d::C3D_TexBind(0, t);
+            if self.textured {
+                self.ui_tev();
+            } else {
+                self.plain_tev();
+            }
             if depth_test {
                 c3d::C3D_DepthTest(true, ctru::GPU_LEQUAL, ctru::GPU_WRITE_ALL);
             } else {
