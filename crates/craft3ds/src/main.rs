@@ -433,7 +433,12 @@ impl App {
             sg as f32 / 255.0,
             sb as f32 / 255.0,
         ];
-        self.gfx.terrain_begin(&view, &proj);
+        // Column-major matrices for the world pass; draw_section projects with
+        // these on the CPU.
+        let wview = look_at([eye.x, eye.y, eye.z], [dir.x, dir.y, dir.z], [0.0, 1.0, 0.0]);
+        let wproj = perspective(fov, aspect, 0.05, far);
+        let wpv = mat4_mul(&wproj, &wview);
+        self.gfx.terrain_begin(&wview, &wpv);
 
         // Opaque pass: near to far so early depth rejection helps.
         let mut opaque: Vec<((i32, i32, u8), [f32; 3], f32)> = Vec::with_capacity(256);
@@ -461,7 +466,9 @@ impl App {
             }
             opaque.push(((cx, cz, sy), origin, dist2));
         }
-        opaque.sort_unstable_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+        // Far to near: with CPU projection every fragment sits at the same
+        // depth, so the near section has to be drawn last to win.
+        opaque.sort_unstable_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
         for (key, origin, _) in &opaque {
             if let Some(buf) = self.sections.get(key) {
                 self.gfx.draw_section(buf, *origin, false);
@@ -1143,4 +1150,66 @@ fn main() {
         }
     }
     stage("loop-end");
+}
+
+/// Column-major perspective projection (right-handed, camera looks down -z).
+fn perspective(fov_y: f32, aspect: f32, near: f32, far: f32) -> [f32; 16] {
+    let f = 1.0 / (fov_y * 0.5).tan();
+    let mut m = [0.0f32; 16];
+    m[0] = f / aspect;
+    m[5] = f;
+    m[10] = (far + near) / (near - far);
+    m[14] = (2.0 * far * near) / (near - far);
+    m[11] = -1.0;
+    m
+}
+
+/// Column-major view matrix looking from `eye` along `dir`.
+fn look_at(eye: [f32; 3], dir: [f32; 3], up: [f32; 3]) -> [f32; 16] {
+    let norm = |v: [f32; 3]| {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
+        [v[0] / l, v[1] / l, v[2] / l]
+    };
+    let f = norm(dir);
+    let sv = norm([
+        f[1] * up[2] - f[2] * up[1],
+        f[2] * up[0] - f[0] * up[2],
+        f[0] * up[1] - f[1] * up[0],
+    ]);
+    let u = [
+        sv[1] * f[2] - sv[2] * f[1],
+        sv[2] * f[0] - sv[0] * f[2],
+        sv[0] * f[1] - sv[1] * f[0],
+    ];
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mut m = [0.0f32; 16];
+    m[0] = sv[0];
+    m[1] = u[0];
+    m[2] = -f[0];
+    m[4] = sv[1];
+    m[5] = u[1];
+    m[6] = -f[1];
+    m[8] = sv[2];
+    m[9] = u[2];
+    m[10] = -f[2];
+    m[12] = -dot(sv, eye);
+    m[13] = -dot(u, eye);
+    m[14] = dot(f, eye);
+    m[15] = 1.0;
+    m
+}
+
+/// Column-major matrix product a * b.
+fn mat4_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    let mut out = [0.0f32; 16];
+    for c in 0..4usize {
+        for r in 0..4usize {
+            let mut acc = 0.0;
+            for k in 0..4usize {
+                acc += a[k * 4 + r] * b[c * 4 + k];
+            }
+            out[c * 4 + r] = acc;
+        }
+    }
+    out
 }

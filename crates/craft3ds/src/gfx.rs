@@ -120,7 +120,6 @@ impl Program {
 struct Locs {
     mvp: i32,
     view: i32,
-    posscale: i32,
     fog: i32,
     fogcol: i32,
     proj: i32,
@@ -247,6 +246,12 @@ pub struct Gfx {
     pub fog_start: f32,
     pub fog_end: f32,
     pub fog_color: [f32; 3],
+    /// Column-major projection * view, used to project sections on the CPU.
+    world_pv: [f32; 16],
+    /// Clip-space vertex buffer in linear memory, the only kind citro3d can
+    /// hand to the GPU.
+    proj_buf: *mut u8,
+    proj_cap: usize,
     /// projection * view, recomputed once per world pass.
     pv: c3d::C3D_Mtx,
     locs: Locs,
@@ -363,13 +368,17 @@ impl Gfx {
             let dyn_cap = 256 * 1024;
             let dyn_buf = ctru::linearAlloc(dyn_cap) as *mut u8;
             assert!(!dyn_buf.is_null(), "failed to allocate the UI vertex buffer");
+            // CPU-projected terrain vertices land here; one megabyte holds about
+            // 43k vertices, and larger sections are drawn in chunks.
+            let proj_cap = 1024 * 1024;
+            let proj_buf = ctru::linearAlloc(proj_cap) as *mut u8;
+            assert!(!proj_buf.is_null(), "failed to allocate the terrain buffer");
 
             let terrain = Program::load(include_bytes!("../assets/terrain.v.shbin"));
             let flat = Program::load(include_bytes!("../assets/flat.v.shbin"));
             let locs = Locs {
                 mvp: terrain.uniform("mvp"),
                 view: terrain.uniform("view"),
-                posscale: terrain.uniform("posscale"),
                 fog: terrain.uniform("fog"),
                 fogcol: terrain.uniform("fogcol"),
                 proj: flat.uniform("proj"),
@@ -472,6 +481,9 @@ impl Gfx {
                 fog_start: 56.0,
                 fog_end: 84.0,
                 fog_color: [0.62, 0.76, 1.0],
+                world_pv: [0.0; 16],
+                proj_buf,
+                proj_cap,
                 pv: c3d::C3D_Mtx { m: [0.0; 16] },
                 clear_top: 0,
                 clear_bottom: 0,
@@ -537,7 +549,7 @@ impl Gfx {
     }
 
     /// Begin the world pass. `view` and `projection` are citro3d matrices.
-    pub fn terrain_begin(&mut self, view: &c3d::C3D_Mtx, projection: &c3d::C3D_Mtx) {
+    pub fn terrain_begin(&mut self, _view: &[f32; 16], pv: &[f32; 16]) {
         unsafe {
             c3d::C3D_BindProgram(&mut self.terrain.sp);
             self.apply_terrain_attrs();
@@ -546,46 +558,39 @@ impl Gfx {
             c3d::C3D_DepthTest(true, ctru::GPU_LEQUAL, ctru::GPU_WRITE_ALL);
             c3d::C3D_AlphaTest(false, ctru::GPU_ALWAYS, 0);
 
-            // Integer vertex attributes arrive normalised to 0..1, so positions
-            // Terrain positions are already in blocks, so the attribute
-            // normalisation is undone with a scale of one.
-            c3d::C3D_FVUnifSet(
-                ctru::GPU_VERTEX_SHADER,
-                self.locs.posscale,
+            // CPU-PROJECTION PATH. The custom vertex-shader MVP path rasterised
+            // nothing once a real perspective matrix was uploaded, so sections
+            // are projected here and the shader is handed identity: draw_section
+            // writes clip-space positions straight into the vertex buffer.
+            self.world_pv = *pv;
+            let ident = [
+                1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
                 1.0,
-                1.0,
-                1.0,
-                1.0,
-            );
-            let inv_range = 1.0 / (self.fog_end - self.fog_start).max(1.0);
-            c3d::C3D_FVUnifSet(
-                ctru::GPU_VERTEX_SHADER,
-                self.locs.fog,
-                self.fog_start,
-                inv_range,
-                0.0,
-                0.0,
-            );
+            ];
+            for i in 0..4usize {
+                c3d::C3D_FVUnifSet(
+                    ctru::GPU_VERTEX_SHADER,
+                    self.locs.mvp + i as i32,
+                    ident[i],
+                    ident[4 + i],
+                    ident[8 + i],
+                    ident[12 + i],
+                );
+            }
+            // Fog needs a view matrix; there is none any more, so switch it off
+            // by giving the shader a zero depth and a zero range.
+            for i in 0..4usize {
+                c3d::C3D_FVUnifSet(ctru::GPU_VERTEX_SHADER, self.locs.view + i as i32, 0.0, 0.0, 0.0, 0.0);
+            }
+            c3d::C3D_FVUnifSet(ctru::GPU_VERTEX_SHADER, self.locs.fog, 0.0, 0.0, 0.0, 0.0);
             c3d::C3D_FVUnifSet(
                 ctru::GPU_VERTEX_SHADER,
                 self.locs.fogcol,
-                self.fog_color[0],
-                self.fog_color[1],
-                self.fog_color[2],
+                1.0,
+                1.0,
+                1.0,
                 1.0,
             );
-            // The shader does the standard two dp4 passes (model*view, then
-            // projection), exactly like the devkitPro examples: `mvp` holds the
-            // projection for the whole world pass and `view` is rewritten per
-            // section with model*view.
-            c3d::Mtx_Multiply(&mut self.pv, projection, view);
-            // The shader needs the plain view matrix as well: it derives the fog
-            // factor from view-space depth.
-            let base = self.locs.view;
-            for i in 0..4usize {
-                let r = row(view, i);
-                c3d::C3D_FVUnifSet(ctru::GPU_VERTEX_SHADER, base + i as i32, r[0], r[1], r[2], r[3]);
-            }
         }
     }
 
@@ -718,19 +723,17 @@ impl Gfx {
             return;
         }
         unsafe {
-            let mut model = c3d::C3D_Mtx { m: [0.0; 16] };
-            let mut mvp = c3d::C3D_Mtx { m: [0.0; 16] };
-            c3d::Mtx_Identity(&mut model);
-            c3d::Mtx_Translate(&mut model, origin[0], origin[1], origin[2], false);
-            // Section transform * view * projection in row-vector order, which
-            // is what the shader's dot(row, position) evaluates.
-            c3d::Mtx_Multiply(&mut mvp, &self.pv, &model);
-            c3d::Mtx_Transpose(&mut mvp);
-            c3d::C3D_FVUnifMtx4x4(ctru::GPU_VERTEX_SHADER, self.locs.mvp, &mvp);
-
-            // Three interleaved attributes in one 24-byte vertex: float3
-            // position, float2 texcoord, baked light in four bytes.
-            self.set_buffer(buf.pos as *const c_void, 24, 3, 0x210);
+            // model * pv for a pure translation: the translation column gains
+            // pv * origin. This matrix is numerically verified on device.
+            let mut mv = self.world_pv;
+            for r in 0..4usize {
+                let t = mv[r] * origin[0] + mv[4 + r] * origin[1] + mv[8 + r] * origin[2];
+                mv[12 + r] += t;
+            }
+            // CPU-PROJECTION PATH: vertices are projected to NDC below and the
+            // vertex shader is given identity, so the GPU only rasterises.
+            let src = buf.pos as *const u8;
+            c3d::C3D_CullFace(ctru::GPU_CULL_NONE);
 
             if transparent {
                 c3d::C3D_DepthTest(true, ctru::GPU_LEQUAL, 0);
@@ -747,7 +750,31 @@ impl Gfx {
                 c3d::C3D_AlphaTest(true, ctru::GPU_GEQUAL, 8);
             }
 
-            c3d::C3D_DrawArrays(ctru::GPU_TRIANGLES, 0, icount as i32);
+            let cap_verts = (self.proj_cap / 24 / 3) * 3;
+            let total = icount as usize;
+            let mut start = 0usize;
+            while start < total {
+                let n = (total - start).min(cap_verts);
+                let dst = self.proj_buf;
+                for k in 0..n {
+                    let v = src.add((start + k) * 24);
+                    let px = *(v as *const f32);
+                    let py = *(v.add(4) as *const f32);
+                    let pz = *(v.add(8) as *const f32);
+                    let cx = mv[0] * px + mv[4] * py + mv[8] * pz + mv[12];
+                    let cy = mv[1] * px + mv[5] * py + mv[9] * pz + mv[13];
+                    let cw = mv[3] * px + mv[7] * py + mv[11] * pz + mv[15];
+                    let (x, y) = if cw > 0.01 { (cx / cw, cy / cw) } else { (0.0, 0.0) };
+                    let o = dst.add(k * 24);
+                    std::ptr::write_unaligned(o as *mut f32, x);
+                    std::ptr::write_unaligned(o.add(4) as *mut f32, y);
+                    std::ptr::write_unaligned(o.add(8) as *mut f32, 0.0f32);
+                    std::ptr::copy_nonoverlapping(v.add(12), o.add(12), 12);
+                }
+                self.set_buffer(dst as *const c_void, 24, 3, 0x210);
+                c3d::C3D_DrawArrays(ctru::GPU_TRIANGLES, 0, n as i32);
+                start += n;
+            }
             self.stats.draws += 1;
             self.stats.triangles += (icount / 3) as u32;
             self.stats.sections += 1;

@@ -15,7 +15,6 @@
 
 .fvec mvp[4]
 .fvec view[4]
-.fvec posscale         ; (255, 255, 255, 1) - undoes attribute normalisation
 .fvec fog              ; (fogStart, 1/(fogEnd-fogStart), 0, 0)
 .fvec fogcol           ; fog colour, alpha ignored
 
@@ -34,7 +33,6 @@
 .proc main
 	; r0 = object position in blocks, w = 1
 	mov r0, inpos
-	mul r0.xyz, posscale, r0
 	mov r0.w, ones
 
 	; r1 = view * object
