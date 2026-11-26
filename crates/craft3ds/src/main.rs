@@ -16,6 +16,7 @@ use ctru::services::{
 };
 use ctru_sys as sys;
 
+use craft_core::math::v3;
 use craft_core::blocks;
 use craft_core::game::{Game, Input, TICK};
 use craft_core::items;
@@ -30,6 +31,59 @@ const SAVE_DIR: &str = "sdmc:/3ds/craft3ds";
 const SAVE_FILE: &str = "sdmc:/3ds/craft3ds/world.bin";
 /// Transparent section meshes are stored with this offset added to `sy`.
 const TRANSPARENT_OFFSET: u8 = 128;
+
+/// One line of `script.txt`: frame-driven input injection so a hidden emulator
+/// run can drive the touch palette and the use action.
+#[derive(Clone, Copy)]
+enum ScriptCmd {
+    Tap { frame: u32, x: f32, y: f32 },
+    Aim { frame: u32, yaw: f32, pitch: f32 },
+    At { frame: u32, x: f32, y: f32, z: f32 },
+    Use { from: u32, to: u32 },
+    Proof { frame: u32 },
+}
+
+fn load_script() -> Vec<ScriptCmd> {
+    let mut out = Vec::new();
+    let Ok(text) = std::fs::read_to_string(format!("{SAVE_DIR}/script.txt")) else {
+        return out;
+    };
+    let num = |v: Option<&str>| v.and_then(|v| v.parse::<f32>().ok());
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut it = line.split_whitespace();
+        let Some(cmd) = it.next() else { continue };
+        let (a, b, c) = (num(it.next()), num(it.next()), num(it.next()));
+        match (cmd, a, b, c) {
+            ("tap", Some(f), Some(x), Some(y)) => out.push(ScriptCmd::Tap {
+                frame: f as u32,
+                x,
+                y,
+            }),
+            ("aim", Some(f), Some(yaw), Some(pitch)) => out.push(ScriptCmd::Aim {
+                frame: f as u32,
+                yaw,
+                pitch,
+            }),
+            ("use", Some(from), Some(to), _) => out.push(ScriptCmd::Use {
+                from: from as u32,
+                to: to as u32,
+            }),
+            ("at", Some(f), Some(x), Some(y)) => out.push(ScriptCmd::At {
+                frame: f as u32,
+                x,
+                y,
+                z: it.next().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+            }),
+            ("proof", Some(f), _, _) => out.push(ScriptCmd::Proof { frame: f as u32 }),
+            _ => {}
+        }
+    }
+    out
+}
 
 /// Creative block palette: nine columns of finger-sized cells, five rows a page.
 const PALETTE_COLS: usize = 9;
@@ -92,6 +146,9 @@ struct App {
     /// Seconds since boot, for the double-tap detector (creative flight).
     clock: f32,
     jump_tap: f32,
+    script: Vec<ScriptCmd>,
+    script_use: bool,
+    script_use_frames: u32,
 }
 
 impl App {
@@ -149,6 +206,9 @@ impl App {
             frames: 0,
             clock: 0.0,
             jump_tap: -10.0,
+            script: load_script(),
+            script_use: false,
+            script_use_frames: 0,
         }
     }
 
@@ -204,6 +264,31 @@ impl App {
             self.show_debug = !self.show_debug;
         }
 
+        // Scripted input: taps and aims fire on their frame; `use` holds the use
+        // action across a frame range.
+        self.script_use = false;
+        for i in 0..self.script.len() {
+            match self.script[i] {
+                ScriptCmd::Tap { frame, x, y } if frame == self.frames => {
+                    self.handle_touch(x, y);
+                }
+                ScriptCmd::Aim { frame, yaw, pitch } if frame == self.frames => {
+                    self.game.player.yaw = yaw;
+                    self.game.player.pitch = pitch;
+                }
+                ScriptCmd::At { frame, x, y, z } if frame == self.frames => {
+                    let body = &mut self.game.player.body;
+                    body.pos = v3(x, y, z);
+                    body.vel = v3(0.0, 0.0, 0.0);
+                }
+                ScriptCmd::Use { from, to } if self.frames >= from && self.frames <= to => {
+                    self.script_use = true;
+                    self.script_use_frames += 1;
+                }
+                _ => {}
+            }
+        }
+
         if keys.contains(KeyPad::TOUCH) {
             let (tx, ty) = hid.touch_position();
             if !self.touch_latch {
@@ -229,6 +314,14 @@ impl App {
         } else {
             self.game.time_of_day = (self.game.time_of_day + dt * 20.0) % craft_core::game::DAY_TICKS;
             self.game.update_daylight();
+        }
+
+        for i in 0..self.script.len() {
+            if let ScriptCmd::Proof { frame } = self.script[i] {
+                if frame == self.frames {
+                    self.write_proof();
+                }
+            }
         }
 
         if !self.test_mode {
@@ -317,6 +410,52 @@ impl App {
         }
     }
 
+    /// Record what a headless run must prove, appending to `proof.txt`.
+    fn write_proof(&self) {
+        let held = self.game.inventory.held();
+        let screen = match self.screen {
+            Screen::Play => "play",
+            Screen::Craft => "craft",
+            Screen::Creative => "palette",
+            Screen::Pause => "pause",
+        };
+        let mut line = format!(
+            "frame {} screen {} slot {} item {} count {} scroll {} broken {} placed {}",
+            self.frames,
+            screen,
+            self.game.inventory.selected,
+            held.item,
+            held.count,
+            self.creative_scroll,
+            self.game.stats.blocks_broken,
+            self.game.stats.blocks_placed,
+        );
+        line.push_str(&format!(
+            " use_frames {} aim {:.2} {:.2}",
+            self.script_use_frames,
+            self.game.player.yaw,
+            self.game.player.pitch
+        ));
+        if let Some((x, y, z, id)) = self.game.last_placed {
+            line.push_str(&format!(" placed_at {x} {y} {z} {id}"));
+        }
+        if let Some((x, y, z)) = self.game.last_target {
+            line.push_str(&format!(" target {x} {y} {z}"));
+        }
+        if let Some((x, y, z, id)) = self.game.last_broken {
+            line.push_str(&format!(" broken_at {x} {y} {z} {id}"));
+        }
+        line.push('\n');
+        use std::io::Write;
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(format!("{SAVE_DIR}/proof.txt"))
+            .map(|mut f| {
+                let _ = f.write_all(line.as_bytes());
+            });
+    }
+
     fn read_input(&mut self, hid: &Hid, keys: KeyPad) -> Input {
         let (mut cx, mut cy) = hid.circlepad_position();
         if self.walk {
@@ -362,6 +501,7 @@ impl App {
             self.game.player.sprinting = false;
             input.use_item = keys.contains(KeyPad::B);
         }
+        input.use_item |= self.script_use;
         input
     }
 

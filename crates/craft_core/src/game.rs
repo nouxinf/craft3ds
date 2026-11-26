@@ -65,6 +65,11 @@ pub struct Game {
     pub spawn_timer: f32,
     /// Set when the player wants the world saved (pause screen / autosave).
     pub dirty_save: bool,
+    /// Most recent world edit, so a headless run can prove what it did.
+    pub last_placed: Option<(i32, i32, i32, u16)>,
+    pub last_broken: Option<(i32, i32, i32, u16)>,
+    /// Where the last use action tried to put a block, even if it was refused.
+    pub last_target: Option<(i32, i32, i32)>,
 }
 
 impl Game {
@@ -89,6 +94,9 @@ impl Game {
             hostile_cap: 24,
             spawn_timer: 0.0,
             dirty_save: true,
+            last_placed: None,
+            last_broken: None,
+            last_target: None,
         };
         // Generate the spawn area and find dry land, so the player never starts
         // inside an ocean or falls through unloaded chunks.
@@ -349,6 +357,7 @@ impl Game {
         let held = self.inventory.held();
         let creative = self.player.mode == GameMode::Creative;
         self.world.set_block(x, y, z, b::AIR);
+        self.last_broken = Some((x, y, z, block));
         self.stats.blocks_broken += 1;
         // Light and meshes around the edit.
         self.relight_at(x, y, z);
@@ -421,6 +430,7 @@ impl Game {
             return;
         }
         if self.world.set_block(x, y, z, block) {
+            self.last_placed = Some((x, y, z, block));
             self.stats.blocks_placed += 1;
             self.relight_at(x, y, z);
             self.dirty_save = true;
@@ -476,6 +486,7 @@ impl Game {
                 (floor_i(p.x), floor_i(p.y), floor_i(p.z))
             }
         };
+        self.last_target = Some((x, y, z));
         let target = self.world.get_block(x, y, z);
         if blocks::is_replaceable(target) {
             let count_before = self.inventory.held().count;
@@ -872,6 +883,32 @@ mod tests {
             l.world.sky_light(x, y, z) > 0,
             "sky light at {x},{y},{z} is 0 after loading"
         );
+    }
+
+    #[test]
+    fn creative_places_the_held_block() {
+        let mut g = Game::new(4242);
+        g.player.mode = GameMode::Creative;
+        let p = g.player.body.pos;
+        let (px, pz) = (p.x as i32, p.z as i32);
+        // A floor slab out in front, so the ray hits something placeable.
+        let fy = p.y as i32 - 1;
+        for dx in 1..5 {
+            g.world.set_block(px + dx, fy, pz, b::STONE);
+        }
+        g.player.yaw = 0.0;
+        g.player.pitch = -0.9;
+        g.creative_give(b::STONE, 64);
+        let mut input = Input::default();
+        input.use_item = true;
+        g.tick(&input);
+        assert_eq!(
+            g.stats.blocks_placed, 1,
+            "creative use should place the held block, target {:?}",
+            g.last_target
+        );
+        assert_eq!(g.last_placed.map(|v| v.3), Some(b::STONE));
+        assert_eq!(g.inventory.held().count, 64, "creative must not consume");
     }
 
     #[test]
