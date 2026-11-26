@@ -64,6 +64,9 @@ struct App {
     /// Dump the LCD framebuffers to the SD card at a few fixed frames. Selected
     /// by creating `capture.txt`; lets a headless emulator run be inspected.
     capture: bool,
+    /// Hold forward on the circle pad. Selected by creating `walk.txt`, so a
+    /// headless capture can prove that input actually moves the player.
+    walk: bool,
     frames: u32,
 }
 
@@ -77,6 +80,7 @@ impl App {
         let test_mode = mode == "tri";
         let probe_mode = mode == "probe";
         let capture = std::fs::metadata(format!("{SAVE_DIR}/capture.txt")).is_ok();
+        let walk = std::fs::metadata(format!("{SAVE_DIR}/walk.txt")).is_ok();
         let gfx = Gfx::new(test_mode);
         diag(&format!(
             "boot seed {} linear_kb {} {}",
@@ -105,6 +109,7 @@ impl App {
             test_mode,
             probe_mode,
             capture,
+            walk,
             frames: 0,
         }
     }
@@ -261,7 +266,11 @@ impl App {
     }
 
     fn read_input(&mut self, hid: &Hid, keys: KeyPad) -> Input {
-        let (cx, cy) = hid.circlepad_position();
+        let (mut cx, mut cy) = hid.circlepad_position();
+        if self.walk {
+            cx = 0;
+            cy = -156;
+        }
         let norm = |v: i16| -> f32 {
             let f = v as f32 / 156.0;
             if f.abs() < 0.18 {
@@ -273,7 +282,7 @@ impl App {
         let mut input = Input {
             forward: -norm(cy),
             strafe: norm(cx),
-            jump: keys.contains(KeyPad::A),
+            jump: keys.contains(KeyPad::A) || self.walk,
             sneak: keys.contains(KeyPad::R) && keys.contains(KeyPad::DPAD_DOWN),
             attack: keys.contains(KeyPad::L),
             use_item: keys.contains(KeyPad::R) && !keys.contains(KeyPad::DPAD_DOWN),
