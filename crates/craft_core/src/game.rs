@@ -70,6 +70,13 @@ pub struct Game {
     pub last_broken: Option<(i32, i32, i32, u16)>,
     /// Where the last use action tried to put a block, even if it was refused.
     pub last_target: Option<(i32, i32, i32)>,
+    /// Seconds until the next swing or placement may fire. Without these,
+    /// holding the button acts on every 1/20 s tick.
+    attack_cooldown: f32,
+    use_cooldown: f32,
+    /// Source of `Entity::id`. Entities are not saved, so this only has to be
+    /// unique within a session.
+    next_entity_id: u64,
 }
 
 impl Game {
@@ -97,6 +104,9 @@ impl Game {
             last_placed: None,
             last_broken: None,
             last_target: None,
+            attack_cooldown: 0.0,
+            use_cooldown: 0.0,
+            next_entity_id: 1,
         };
         // Generate the spawn area and find dry land, so the player never starts
         // inside an ocean or falls through unloaded chunks.
@@ -236,14 +246,23 @@ impl Game {
             );
         }
 
-        // Breaking.
+        self.attack_cooldown = (self.attack_cooldown - dt).max(0.0);
+        self.use_cooldown = (self.use_cooldown - dt).max(0.0);
+        // A mob in the crosshair takes the swing; the block behind it is only
+        // broken when the swing did not connect with a mob.
         if input.attack && !self.player.dead {
-            self.update_breaking(dt);
+            if self.attack_cooldown <= 0.0 && self.attack_entity() {
+                self.attack_cooldown = 0.35;
+                self.breaking = None;
+            } else {
+                self.update_breaking(dt);
+            }
         } else {
             self.breaking = None;
         }
-        if input.use_item && !self.player.dead {
+        if input.use_item && !self.player.dead && self.use_cooldown <= 0.0 {
             self.use_held();
+            self.use_cooldown = 0.25;
         }
 
         // Entities.
@@ -287,17 +306,39 @@ impl Game {
     /// every frame, and it only acts when the feet are actually inside a block.
     pub fn unstick_player(&mut self) {
         let p = self.player.body.pos;
-        let (x, y, z) = (floor_i(p.x), floor_i(p.y), floor_i(p.z));
-        if !self.world.is_loaded(x, z) {
+        if self.body_fits_at(p.x, p.y, p.z) {
             return;
         }
-        if !blocks::def(self.world.get_block(x, y, z)).solid {
-            return;
+        // Lift to the first height where the whole body fits, not just the
+        // feet: a save made in an older world can leave the camera inside a
+        // hillside, where looking around hits the block it is embedded in and
+        // walking is blocked.
+        let y0 = floor_i(p.y);
+        let top = (y0 + 48).min(CHUNK_H as i32);
+        for y in y0..top {
+            if self.body_fits_at(p.x, y as f32 + 0.01, p.z) {
+                self.player.body.pos.y = y as f32 + 0.01;
+                self.player.body.vel.y = 0.0;
+                return;
+            }
         }
-        if let Some(sy) = self.world.spawn_y(x, z) {
-            self.player.body.pos.y = sy as f32 + 0.01;
-            self.player.body.vel.y = 0.0;
+    }
+
+    /// Whether the player's feet-to-head box at `p` is free of solid blocks.
+    fn body_fits_at(&self, px: f32, py: f32, pz: f32) -> bool {
+        let hw = self.player.body.width * 0.5;
+        for (ox, oz) in [(-hw, -hw), (hw, -hw), (-hw, hw), (hw, hw)] {
+            let (bx, bz) = (floor_i(px + ox), floor_i(pz + oz));
+            if !self.world.is_loaded(bx, bz) {
+                return false;
+            }
+            for dy in 0..2 {
+                if blocks::def(self.world.get_block(bx, floor_i(py) + dy, bz)).solid {
+                    return false;
+                }
+            }
         }
+        true
     }
 
     fn update_breaking(&mut self, dt: f32) {
@@ -409,16 +450,19 @@ impl Game {
         }
     }
 
-    pub fn place_block(&mut self, x: i32, y: i32, z: i32, block: u16) {
+    /// Returns whether the block was actually placed, so the caller only
+    /// consumes the held stack on success. A refused placement used to eat the
+    /// block, which made the hotbar count lie.
+    pub fn place_block(&mut self, x: i32, y: i32, z: i32, block: u16) -> bool {
         if !self.world.is_loaded(x, z) {
-            return;
+            return false;
         }
         if y < 1 || y >= CHUNK_H as i32 {
-            return;
+            return false;
         }
         let target = self.world.get_block(x, y, z);
         if !blocks::is_replaceable(target) {
-            return;
+            return false;
         }
         // Do not place inside the player.
         let aabb = self.player.body.aabb();
@@ -427,13 +471,16 @@ impl Game {
             v3(x as f32 + 1.0, y as f32 + 1.0, z as f32 + 1.0),
         );
         if blocks::def(block).solid && block_aabb.intersects(aabb) {
-            return;
+            return false;
         }
         if self.world.set_block(x, y, z, block) {
             self.last_placed = Some((x, y, z, block));
             self.stats.blocks_placed += 1;
             self.relight_at(x, y, z);
             self.dirty_save = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -488,12 +535,11 @@ impl Game {
         };
         self.last_target = Some((x, y, z));
         let target = self.world.get_block(x, y, z);
-        if blocks::is_replaceable(target) {
-            let count_before = self.inventory.held().count;
-            self.place_block(x, y, z, block);
-            if self.player.mode != GameMode::Creative && self.inventory.held().count == count_before {
-                self.consume_held();
-            }
+        if blocks::is_replaceable(target)
+            && self.place_block(x, y, z, block)
+            && self.player.mode != GameMode::Creative
+        {
+            self.consume_held();
         }
     }
 
@@ -508,8 +554,9 @@ impl Game {
         self.dirty_save = true;
     }
 
-    /// Left trigger / touch attack on a mob in front of the player.
-    pub fn attack_entity(&mut self) {
+    /// Left trigger / touch attack on a mob in front of the player. Returns
+    /// whether the swing connected, so the caller can skip block breaking.
+    pub fn attack_entity(&mut self) -> bool {
         let eye = self.player.eye();
         let dir = self.player.look_dir();
         let mut best: Option<(usize, f32)> = None;
@@ -554,6 +601,9 @@ impl Game {
                     self.inventory.add(Stack::new(drop.0, drop.1));
                 }
             }
+            true
+        } else {
+            false
         }
     }
 
@@ -624,6 +674,8 @@ impl Game {
             let kind = kinds[self.rng.below(kinds.len() as u32) as usize];
             let mut e = Entity::new(kind, v3(x as f32 + 0.5, y as f32, z as f32 + 0.5), &mut self.rng);
             e.yaw = self.rng.next_f32() * 6.28;
+            e.id = self.next_entity_id;
+            self.next_entity_id += 1;
             self.entities.push(e);
         } else {
             // Passive mobs only spawn on lit grass in daylight.
@@ -632,11 +684,15 @@ impl Game {
             }
             let kinds = [MobKind::Pig, MobKind::Sheep, MobKind::Cow, MobKind::Chicken];
             let kind = kinds[self.rng.below(kinds.len() as u32) as usize];
-            self.entities.push(Entity::new(
+            let id = self.next_entity_id;
+            self.next_entity_id += 1;
+            let mut e = Entity::new(
                 kind,
                 v3(x as f32 + 0.5, y as f32, z as f32 + 0.5),
                 &mut self.rng,
-            ));
+            );
+            e.id = id;
+            self.entities.push(e);
         }
     }
 
@@ -847,6 +903,56 @@ mod tests {
     }
 
     #[test]
+    fn the_player_can_damage_and_kill_a_mob() {
+        let mut g = Game::new(1);
+        g.player.mode = GameMode::Survival;
+        let y = g.world.spawn_y(8, 8).unwrap_or(70) as f32 + 0.1;
+        g.player.body.pos = v3(8.0, y, 8.0);
+        g.player.body.vel = Vec3::ZERO;
+        g.player.yaw = 0.0;
+        g.player.pitch = 0.0;
+        let mut rng = Rng::new(3);
+        let pig = Entity::new(MobKind::Pig, v3(10.0, y, 8.0), &mut rng);
+        let hp = pig.health;
+        g.entities.push(pig);
+
+        let hit = Input {
+            attack: true,
+            ..Input::default()
+        };
+        g.tick(&hit);
+        assert!(!g.entities.is_empty(), "pig vanished");
+        assert!(
+            g.entities[0].health < hp,
+            "swing did not damage the pig: {} -> {}",
+            hp,
+            g.entities[0].health
+        );
+        // The swing cooldown stops one held button from hitting every tick.
+        let after_first = g.entities[0].health;
+        g.tick(&hit);
+        assert_eq!(g.entities[0].health, after_first, "cooldown not applied");
+
+        // Keep swinging until it dies. Pin the pig in place so this tests the
+        // melee path rather than the wander AI.
+        for _ in 0..120 {
+            if let Some(e) = g.entities.first_mut() {
+                e.body.pos = v3(10.0, y, 8.0);
+            }
+            g.tick(&hit);
+            if g.stats.mobs_killed > 0 {
+                break;
+            }
+        }
+        assert_eq!(g.stats.mobs_killed, 1, "pig was not killed");
+        assert!(g.entities.is_empty(), "dead pig not removed");
+        assert!(
+            g.inventory.slots.iter().any(|s| s.item == items::PORKCHOP),
+            "pig dropped nothing into the inventory"
+        );
+    }
+
+    #[test]
     fn breaking_a_block_adds_it_to_the_inventory() {
         let mut g = Game::new(1);
         let y = g.player.body.pos.y as i32 - 1;
@@ -856,6 +962,42 @@ mod tests {
         assert_eq!(g.world.get_block(8, y, 8), b::AIR);
         assert_eq!(g.stats.blocks_broken, 1);
         assert!(g.inventory.slots.iter().any(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn a_refused_placement_does_not_consume_the_block() {
+        let mut g = Game::new(1);
+        g.player.mode = GameMode::Survival;
+        let y = g.world.spawn_y(8, 8).expect("spawn column");
+        g.player.body.pos = v3(8.5, y as f32 + 0.01, 8.5);
+        g.player.body.vel = Vec3::ZERO;
+        g.inventory.selected = 1;
+        g.inventory.slots[1] = Stack::new(b::STONE, 5);
+        g.player.yaw = 0.0;
+        g.player.pitch = -1.5;
+        g.use_held();
+        assert_eq!(g.world.get_block(8, y, 8), b::AIR, "placed inside player");
+        assert_eq!(
+            g.inventory.held().count,
+            5,
+            "a refused placement consumed a block"
+        );
+    }
+
+    #[test]
+    fn unstick_lifts_a_player_embedded_in_terrain() {
+        let mut g = Game::new(1);
+        let y = g.world.surface_y(8, 8).expect("surface");
+        // Feet half way into the surface block: the old check only looked at
+        // the feet block and left the camera inside the hill.
+        g.player.body.pos = v3(8.5, y as f32 + 0.5, 8.5);
+        g.unstick_player();
+        let p = g.player.body.pos;
+        assert!(p.y > y as f32, "still stuck at y={}", p.y);
+        assert!(
+            g.body_fits_at(p.x, p.y, p.z),
+            "unstick left the player in another block"
+        );
     }
 
     #[test]

@@ -620,6 +620,8 @@ impl MobKind {
 
 #[derive(Clone)]
 pub struct Entity {
+    /// Stable across ticks, so a headless run can follow one mob.
+    pub id: u64,
     pub kind: MobKind,
     pub body: Body,
     pub health: f32,
@@ -641,6 +643,7 @@ impl Entity {
     pub fn new(kind: MobKind, pos: Vec3, rng: &mut Rng) -> Entity {
         let (w, h) = kind.size();
         Entity {
+            id: 0,
             kind,
             body: Body::new(pos, w, h),
             health: kind.health(),
