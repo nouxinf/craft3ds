@@ -920,6 +920,18 @@ impl Gfx {
     /// its own slice of the dynamic buffer, which is what stops one section
     /// from overwriting another's vertices before C3D_FrameEnd submits them.
     pub fn draw_world(&mut self, verts: &[FlatVertex], depth: f32) {
+        self.draw_world_impl(verts, depth, false);
+    }
+
+    /// Same, but flat vertex colour instead of atlas times vertex colour. The
+    /// mob and highlight boxes project to pixels with one texel of the atlas
+    /// smeared over every face, which painted them as featureless grey slabs
+    /// lying on the ground; they carry their own colour and do not need it.
+    pub fn draw_world_plain(&mut self, verts: &[FlatVertex], depth: f32) {
+        self.draw_world_impl(verts, depth, true);
+    }
+
+    fn draw_world_impl(&mut self, verts: &[FlatVertex], depth: f32, plain: bool) {
         if verts.is_empty() {
             return;
         }
@@ -938,7 +950,11 @@ impl Gfx {
                 0x210,
             );
             c3d::C3D_TexBind(0, &mut self.atlas.tex);
-            self.ui_tev();
+            if plain {
+                self.plain_tev();
+            } else {
+                self.ui_tev();
+            }
             // The flat shader derives z from the projection's third row with
             // w forced to 1, i.e. a constant per draw: give each section its
             // own depth so the depth buffer orders them.
@@ -1099,6 +1115,22 @@ impl Gfx {
             self.stats.sections += 1;
             self.stats.proj_drawn += buf.icount as u32;
         }
+    }
+
+    /// Project a world point to a framebuffer pixel and report the depth the
+    /// same projection gives it, normalised to 0..1. Batches that are drawn
+    /// with a single depth per draw need this: a made-up depth let mobs jump in
+    /// front of terrain they were standing behind.
+    pub fn project_world_depth(&self, p: [f32; 3]) -> Option<([f32; 2], f32)> {
+        let m = self.world_pv;
+        let cw = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+        if cw < NEAR_PLANE {
+            return None;
+        }
+        let cz = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14];
+        let depth = (cz / cw * 0.5 + 0.5).clamp(0.0, 1.0);
+        let px = self.project_world(p)?;
+        Some((px, depth))
     }
 
     /// Project one world-space point all the way to a framebuffer pixel: the

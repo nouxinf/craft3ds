@@ -53,6 +53,10 @@ enum ScriptCmd {
     Save { frame: u32 },
     Shot { frame: u32 },
     Check { frame: u32, x: i32, y: i32, z: i32 },
+    /// Dump the topmost block of every column in a rectangle: what the ground
+    /// actually is, so a screenshot can be compared with the data instead of
+    /// with the assumption that the ground is grass.
+    TopMap { frame: u32, x0: i32, z0: i32, w: i32, h: i32 },
     Proof { frame: u32 },
     /// Put the player where a new session starts, so a test does not inherit
     /// whatever hillside the last session happened to end on.
@@ -123,6 +127,13 @@ fn load_script() -> Vec<ScriptCmd> {
                 x: x as i32,
                 y: y as i32,
                 z: it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            }),
+            ("topmap", Some(f), Some(x), Some(z)) => out.push(ScriptCmd::TopMap {
+                frame: f as u32,
+                x0: x as i32,
+                z0: z as i32,
+                w: it.next().and_then(|v| v.parse().ok()).unwrap_or(16),
+                h: it.next().and_then(|v| v.parse().ok()).unwrap_or(16),
             }),
             ("done", Some(f), _, _) => out.push(ScriptCmd::Done { frame: f as u32 }),
             ("at", Some(f), Some(x), Some(y)) => out.push(ScriptCmd::At {
@@ -520,6 +531,25 @@ impl App {
                     let id = self.game.world.get_block(x, y, z);
                     self.proof_append(&format!("check {x} {y} {z} {id}\n"));
                 }
+                ScriptCmd::TopMap { frame, x0, z0, w, h } if frame == self.frames => {
+                    let mut out = String::new();
+                    for z in z0..z0 + h {
+                        for x in x0..x0 + w {
+                            let mut col = String::new();
+                            for y in (0..craft_core::world::CHUNK_H as i32).rev() {
+                                let id = self.game.world.get_block(x, y, z);
+                                if id != 0 {
+                                    let sky = self.game.world.sky_light(x, y + 1, z);
+                                    let name = craft_core::blocks::def(id).name;
+                                    col = format!("top {x} {z} {y} {id} {sky} {name}\n");
+                                    break;
+                                }
+                            }
+                            out.push_str(&col);
+                        }
+                    }
+                    self.proof_append(&out);
+                }
                 ScriptCmd::Done { frame } if frame == self.frames => {
                     self.proof_append(&format!("done {frame}\n"));
                 }
@@ -530,7 +560,6 @@ impl App {
         self.tick_ms = gfx::ticks_to_us(gfx::ticks().saturating_sub(phase)) / 1000;
         if !self.test_mode {
             self.stream();
-            self.upload_dirty_meshes();
         }
         let draw_start = gfx::ticks();
         self.render();
@@ -801,7 +830,13 @@ impl App {
             line.push_str(&format!(" placed_at {x} {y} {z} {id}"));
         }
         if let Some((x, y, z)) = self.game.last_target {
-            line.push_str(&format!(" target {x} {y} {z}"));
+            // The id and its light go in too: a capture can then be checked
+            // against what the crosshair is actually pointing at, instead of
+            // against a guess about what the ground is made of.
+            let id = self.game.world.get_block(x, y, z);
+            let name = craft_core::blocks::def(id).name;
+            let sky = self.game.world.sky_light(x, y + 1, z);
+            line.push_str(&format!(" target {x} {y} {z} {id} {name} {sky}"));
         }
         if let Some(why) = self.game.last_place_fail {
             line.push_str(&format!(" place_fail {why}"));
@@ -1069,7 +1104,9 @@ impl App {
     }
 
     fn render(&mut self) {
-        self.drawn.clear();
+        // `drawn` still holds last frame's set: upload_dirty_meshes uses it to
+        // avoid evicting a section that is on screen. It is cleared just before
+        // this frame's list is built.
         if self.probe_mode {
             self.gfx.begin_frame(0x000000ff, 0x000000ff);
             self.gfx.force_viewport(gfx::TOP_H as u32, gfx::TOP_W as u32);
@@ -1094,6 +1131,12 @@ impl App {
         let dir = self.game.player.look_dir();
         let sky = self.sky_color();
         self.gfx.begin_frame(sky, 0x0a0a10ff);
+        // Only now is the GPU done with the previous frame: C3D_FrameBegin with
+        // SYNCDRAW waits for it. Uploading and recycling section buffers before
+        // that point rewrote vertex memory the GPU was still drawing from, which
+        // is why whole quads appeared in another section's place — a patch of
+        // tree trunk lying on grass, or a slab of the wrong atlas tile.
+        self.upload_dirty_meshes();
 
         let fov = 70.0f32.to_radians();
         let aspect = gfx::TOP_W as f32 / gfx::TOP_H as f32;
@@ -1117,6 +1160,7 @@ impl App {
         // to save, without ever dropping something that could be seen.
         let frustum = Frustum::new(eye, dir, fov, aspect, 0.05, far);
 
+        self.drawn.clear();
         // Opaque pass: near to far so early depth rejection helps.
         let mut opaque: Vec<((i32, i32, u8), [f32; 3], f32)> = Vec::with_capacity(256);
         for (&(cx, cz, sy), _) in self.sections.iter() {
@@ -1269,7 +1313,7 @@ impl App {
             let head = if hurt { [255, 150, 150, 255] } else { head };
             let (x, y, z) = (pos[0], pos[1], pos[2]);
             buf.clear();
-            let legs_ok = push_box(
+            let legs_depth = push_box(
                 &mut buf,
                 &self.gfx,
                 [x - w * 0.45, y, z - w * 0.28],
@@ -1277,26 +1321,28 @@ impl App {
                 legs,
             );
             let hw = w * 0.6;
-            let body_ok = legs_ok
-                && push_box(
+            let body_depth = legs_depth.and_then(|d| {
+                push_box(
                     &mut buf,
                     &self.gfx,
                     [x - w * 0.5, y + h * 0.40, z - w * 0.3],
                     [x + w * 0.5, y + h * 0.78, z + w * 0.3],
                     body,
-                );
-            let head_ok = body_ok
-                && push_box(
+                )
+                .map(|e| e.min(d))
+            });
+            let head_depth = body_depth.and_then(|d| {
+                push_box(
                     &mut buf,
                     &self.gfx,
                     [x - hw, y + h * 0.78, z - hw],
                     [x + hw, y + h, z + hw],
                     head,
-                );
-            if head_ok {
-                let (dx, dy, dz) = (x - eye.x, y - eye.y, z - eye.z);
-                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                self.gfx.draw_world(&buf, (dist / 96.0).clamp(0.0, 1.0));
+                )
+                .map(|e| e.min(d))
+            });
+            if let Some(depth) = head_depth {
+                self.gfx.draw_world_plain(&buf, depth);
             }
         }
     }
@@ -1311,17 +1357,42 @@ impl App {
         };
         let (x, y, z) = (hit.x as f32, hit.y as f32, hit.z as f32);
         let e = 0.004;
-        let mut buf: Vec<FlatVertex> = Vec::with_capacity(36);
-        if push_box(
-            &mut buf,
-            &self.gfx,
+        // An outline, not a filled box: the box covered the block you were
+        // aiming at in a dark slab pinned to the middle of the screen, which
+        // read as a rendering fault rather than as a selection.
+        let (lo, hi) = (
             [x - e, y - e, z - e],
             [x + 1.0 + e, y + 1.0 + e, z + 1.0 + e],
-            [0, 0, 0, 70],
-        ) {
-            let (dx, dy, dz) = (x + 0.5 - eye.x, y + 0.5 - eye.y, z + 0.5 - eye.z);
-            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-            self.gfx.draw_world(&buf, (dist / 96.0).clamp(0.0, 1.0));
+        );
+        let corners = [
+            [lo[0], lo[1], lo[2]],
+            [hi[0], lo[1], lo[2]],
+            [hi[0], lo[1], hi[2]],
+            [lo[0], lo[1], hi[2]],
+            [lo[0], hi[1], lo[2]],
+            [hi[0], hi[1], lo[2]],
+            [hi[0], hi[1], hi[2]],
+            [lo[0], hi[1], hi[2]],
+        ];
+        const EDGES: [(usize, usize); 12] = [
+            (0, 1), (1, 2), (2, 3), (3, 0),
+            (4, 5), (5, 6), (6, 7), (7, 4),
+            (0, 4), (1, 5), (2, 6), (3, 7),
+        ];
+        let mut buf: Vec<FlatVertex> = Vec::with_capacity(72);
+        let mut nearest = f32::MAX;
+        let mut ok = true;
+        for (a, b) in EDGES {
+            match push_line(&mut buf, &self.gfx, corners[a], corners[b], 2.0, [0, 0, 0, 200]) {
+                Some(depth) => nearest = nearest.min(depth),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && !buf.is_empty() {
+            self.gfx.draw_world_plain(&buf, nearest);
         }
     }
 
@@ -1871,13 +1942,42 @@ fn mob_colours(kind: MobKind) -> (Color, Color, Color) {
 /// Push one world-space box as projected screen-space triangles. Returns false
 /// (and leaves nothing to draw) when a corner is behind the near plane, which
 /// is what previously turned a mob into a screen-wide smear.
+/// One screen-space line: both ends are projected, and the quad is built by
+/// offsetting perpendicular to the segment on screen, so it keeps a constant
+/// visible width whatever the angle.
+fn push_line(
+    out: &mut Vec<FlatVertex>,
+    gfx: &Gfx,
+    a: [f32; 3],
+    b: [f32; 3],
+    width: f32,
+    color: Color,
+) -> Option<f32> {
+    let (pa, da) = gfx.project_world_depth(a)?;
+    let (pb, db) = gfx.project_world_depth(b)?;
+    let (dx, dy) = (pb[0] - pa[0], pb[1] - pa[1]);
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 0.001 {
+        return None;
+    }
+    let (nx, ny) = (-dy / len * width * 0.5, dx / len * width * 0.5);
+    let v = |x: f32, y: f32| FlatVertex::new(x, y, 0.5, 0.5, color);
+    out.push(v(pa[0] - nx, pa[1] - ny));
+    out.push(v(pb[0] - nx, pb[1] - ny));
+    out.push(v(pb[0] + nx, pb[1] + ny));
+    out.push(v(pa[0] - nx, pa[1] - ny));
+    out.push(v(pb[0] + nx, pb[1] + ny));
+    out.push(v(pa[0] + nx, pa[1] + ny));
+    Some(da.min(db))
+}
+
 fn push_box(
     out: &mut Vec<FlatVertex>,
     gfx: &Gfx,
     min: [f32; 3],
     max: [f32; 3],
     color: Color,
-) -> bool {
+) -> Option<f32> {
     let faces: [([[f32; 3]; 4], f32); 6] = [
         (
             [
@@ -1934,7 +2034,10 @@ fn push_box(
             0.7,
         ),
     ];
+    // No texture: the vertices carry the colour, and sampling the atlas would
+    // put one texel over every face.
     let uv = (0.5f32, 0.5f32);
+    let mut nearest = f32::MAX;
     for (quad, f) in faces {
         let col: Color = [
             (color[0] as f32 * f) as u8,
@@ -1944,9 +2047,12 @@ fn push_box(
         ];
         let mut pts = [[0.0f32; 2]; 4];
         for i in 0..4 {
-            match gfx.project_world(quad[i]) {
-                Some(p) => pts[i] = p,
-                None => return false,
+            match gfx.project_world_depth(quad[i]) {
+                Some((p, d)) => {
+                    pts[i] = p;
+                    nearest = nearest.min(d);
+                }
+                None => return None,
             }
         }
         let v = |p: [f32; 2]| FlatVertex::new(p[0], p[1], uv.0, uv.1, col);
@@ -1957,7 +2063,7 @@ fn push_box(
         out.push(v(pts[2]));
         out.push(v(pts[3]));
     }
-    true
+    Some(nearest)
 }
 
 fn save_game(game: &Game) {

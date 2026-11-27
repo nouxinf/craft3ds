@@ -509,7 +509,11 @@ impl Game {
         let (x, y, z) = (hit.x, hit.y, hit.z);
         let face = (x + hit.nx, y + hit.ny, z + hit.nz);
         // The normal case: the cell in front of the face is free, place there.
-        if blocks::is_replaceable(self.world.get_block(face.0, face.1, face.2)) {
+        // A ray that starts inside a solid reports no normal at all, and then
+        // "in front of the face" is the cell the camera is in, which is not a
+        // place to put a block: fall through to the neighbours for that case.
+        let has_normal = hit.nx != 0 || hit.ny != 0 || hit.nz != 0;
+        if has_normal && blocks::is_replaceable(self.world.get_block(face.0, face.1, face.2)) {
             return face;
         }
         let mut best = face;
@@ -524,6 +528,17 @@ impl Game {
             (x, y, z + 1),
         ] {
             if !blocks::is_replaceable(self.world.get_block(cx, cy, cz)) {
+                continue;
+            }
+            // Never hand back a cell the player's body occupies: the caller
+            // would refuse it and the press would be swallowed.
+            let inside = (cx as f32) < self.player.body.pos.x + self.player.body.width
+                && (cx as f32 + 1.0) > self.player.body.pos.x - self.player.body.width
+                && (cz as f32) < self.player.body.pos.z + self.player.body.width
+                && (cz as f32 + 1.0) > self.player.body.pos.z - self.player.body.width
+                && (cy as f32) < self.player.body.pos.y + self.player.body.height
+                && (cy as f32 + 1.0) > self.player.body.pos.y;
+            if inside {
                 continue;
             }
             let d = (cx - ec.0).abs() + (cy - ec.1).abs() + (cz - ec.2).abs();
