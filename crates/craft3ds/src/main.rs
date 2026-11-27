@@ -249,6 +249,10 @@ impl App {
             game.player.mode = GameMode::Creative;
             game.player.flying = true;
         }
+        // Survival is not shippable yet: there is no way to earn gear, and dying
+        // only ends the session. Every world, including saves written by an
+        // earlier build, opens in creative so nothing can kill the player.
+        game.player.mode = GameMode::Creative;
         let mode = std::fs::read_to_string("sdmc:/3ds/craft3ds/mode.txt")
             .map(|s| s.trim().to_ascii_lowercase())
             .unwrap_or_default();
@@ -353,17 +357,24 @@ impl App {
             };
         }
         if down.contains(KeyPad::SELECT) {
-            let mode = if self.game.player.mode == GameMode::Creative {
-                GameMode::Survival
-            } else {
-                GameMode::Creative
-            };
-            self.game.player.mode = mode;
-            self.game.player.flying = mode == GameMode::Creative;
-            self.game.message(match mode {
-                GameMode::Creative => "Creative mode",
-                GameMode::Survival => "Survival mode",
-            });
+            // Survival is not playable yet, so the mode switch only exists for a
+            // session started with `survival.txt` (the test harness). A player
+            // cannot drop into a mode where they can die by pressing a button;
+            // scripts still reach survival through the `mode` command.
+            let allowed = std::fs::metadata(format!("{SAVE_DIR}/survival.txt")).is_ok();
+            if allowed {
+                let mode = if self.game.player.mode == GameMode::Creative {
+                    GameMode::Survival
+                } else {
+                    GameMode::Creative
+                };
+                self.game.player.mode = mode;
+                self.game.player.flying = mode == GameMode::Creative;
+                self.game.message(match mode {
+                    GameMode::Creative => "Creative mode",
+                    GameMode::Survival => "Survival mode",
+                });
+            }
         }
         if down.contains(KeyPad::Y) {
             self.show_debug = !self.show_debug;

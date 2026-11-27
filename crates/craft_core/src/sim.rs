@@ -226,7 +226,10 @@ impl Player {
             saturation: 5.0,
             exhaustion: 0.0,
             xp: 0,
-            mode: GameMode::Survival,
+            // Survival is not worth playing yet: there is no way to earn gear
+            // and a death just ends the session, so a new player starts in
+            // creative where nothing can kill them.
+            mode: GameMode::Creative,
             flying: false,
             sprinting: false,
             sneaking: false,
@@ -858,6 +861,8 @@ mod tests {
     fn player_takes_fall_damage() {
         let w = flat_world(10, b::STONE);
         let mut p = Player::new(v3(8.0, 40.0, 8.0));
+        // A new player starts creative; fall damage is the survival rule.
+        p.mode = GameMode::Survival;
         for _ in 0..200 {
             p.tick_move(&w, 0.0, 0.0, false, false);
         }
@@ -866,8 +871,9 @@ mod tests {
 
     #[test]
     fn creative_players_are_invulnerable() {
+        // The default is already creative, so this also covers a new player.
         let mut p = Player::new(v3(0.0, 40.0, 0.0));
-        p.mode = GameMode::Creative;
+        assert_eq!(p.mode, GameMode::Creative);
         p.damage(100.0);
         assert_eq!(p.health, 20.0);
     }

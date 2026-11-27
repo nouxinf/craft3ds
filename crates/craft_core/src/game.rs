@@ -99,7 +99,9 @@ impl Game {
             inventory: Inventory::default(),
             rng: Rng::new(seed ^ 0xC0FFEE),
             seed,
-            time_of_day: 0.02,
+            // Mid-morning: the first thing a player sees is the landscape in
+            // daylight, not a dark screen that could be anything.
+            time_of_day: 0.32,
             daylight: 1.0,
             breaking: None,
             spawn: v3(8.0, 80.0, 8.0),
@@ -207,16 +209,20 @@ impl Game {
     }
 
     pub fn update_daylight(&mut self) {
-        // Smooth sunrise/sunset around the two transitions.
+        // `time_of_day` is a fraction of the 24-hour clock, so 0.5 is noon. The
+        // light used to run half a day out of step with that clock: the world
+        // was bright at midnight and dark from early afternoon, which made a
+        // fresh world look like an unexplained grey void. Daylight follows the
+        // clock now: dawn from 05:17, full day 07:12 to 16:48, dusk to 18:43.
         let t = self.time_of_day;
-        let day = if t < 0.46 || t > 0.96 {
-            1.0
-        } else if t < 0.54 {
-            1.0 - (t - 0.46) / 0.08
-        } else if t < 0.88 {
+        let day = if t < 0.22 || t > 0.78 {
             0.0
+        } else if t < 0.30 {
+            (t - 0.22) / 0.08
+        } else if t < 0.70 {
+            1.0
         } else {
-            (t - 0.88) / 0.08
+            (0.78 - t) / 0.08
         };
         // The floor is what a player can still see by: at 0.13 the ground was
         // almost black and hostile mobs were invisible until they hit you.
@@ -930,12 +936,51 @@ mod tests {
     }
 
     #[test]
+    fn the_light_follows_the_clock() {
+        let mut g = Game::new(1);
+        // 13:26 is the middle of the afternoon, not night. An earlier build had
+        // the two a half day apart, so this read as night and left the world
+        // dark for the whole afternoon.
+        g.time_of_day = 13.43 / 24.0;
+        g.update_daylight();
+        assert!(!g.is_night(), "afternoon read as night: {}", g.daylight);
+        assert!(g.daylight > 0.9, "afternoon was dim: {}", g.daylight);
+        for hour in [7.2_f32, 9.0, 12.0, 16.0] {
+            g.time_of_day = hour / 24.0;
+            g.update_daylight();
+            assert!(g.daylight > 0.9, "{hour}:00 was dim: {}", g.daylight);
+        }
+        for hour in [0.5_f32, 3.0, 22.0] {
+            g.time_of_day = hour / 24.0;
+            g.update_daylight();
+            assert!(g.is_night(), "{hour}:00 was not night: {}", g.daylight);
+        }
+    }
+
+    #[test]
+    fn a_new_world_starts_in_creative_and_in_daylight() {
+        let mut g = Game::new(7);
+        assert_eq!(g.player.mode, GameMode::Creative);
+        assert!(
+            g.daylight > 0.9,
+            "a new world opens in the dark: {}",
+            g.daylight
+        );
+        assert!(!g.player.dead);
+        // Nothing can end a creative session early: damage is ignored outright.
+        assert!(!g.player.damage(40.0));
+        assert_eq!(g.player.health, 20.0);
+        assert!(!g.player.dead);
+    }
+
+    #[test]
     fn day_night_cycle() {
         let mut g = Game::new(1);
-        g.time_of_day = 0.25;
+        g.time_of_day = 0.5; // noon
         g.update_daylight();
         assert!(g.daylight > 0.9);
-        g.time_of_day = 0.75;
+        assert!(!g.is_night());
+        g.time_of_day = 0.02; // half past midnight
         g.update_daylight();
         // Night keeps a readable floor: dark enough to read as night and to let
         // hostiles spawn, bright enough to see the ground and the mobs on it.
@@ -1066,9 +1111,9 @@ mod tests {
     #[test]
     fn night_is_dark_but_readable() {
         let mut g = Game::new(7);
-        g.time_of_day = 0.70;
+        g.time_of_day = 0.85; // 20:24
         g.update_daylight();
-        assert!(g.is_night(), "0.7 is still night");
+        assert!(g.is_night(), "20:24 is not night");
         assert!(
             (0.25..=0.40).contains(&g.daylight),
             "night brightness {} is out of the readable range",
@@ -1076,7 +1121,7 @@ mod tests {
         );
         let night = light::sky_brightness(15, g.daylight);
         assert!(night >= 60, "open ground at night is {night}/255, too dark");
-        g.time_of_day = 0.25;
+        g.time_of_day = 0.5;
         g.update_daylight();
         assert_eq!(g.daylight, 1.0, "noon must stay full brightness");
         assert_eq!(light::sky_brightness(15, 1.0), 255);
@@ -1242,7 +1287,7 @@ mod tests {
     #[test]
     fn mobs_spawn_at_night() {
         let mut g = Game::new(1234);
-        g.time_of_day = 0.75;
+        g.time_of_day = 0.85; // 20:24
         g.update_daylight();
         for _ in 0..400 {
             g.tick(&Input::default());
@@ -1258,7 +1303,7 @@ mod tests {
     #[test]
     fn sunlight_damages_zombies() {
         let mut g = Game::new(7);
-        g.time_of_day = 0.25;
+        g.time_of_day = 0.5;
         g.update_daylight();
         let px = g.player.body.pos.x as i32;
         let pz = g.player.body.pos.z as i32;

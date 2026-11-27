@@ -140,6 +140,12 @@ def parse_proofs(text):
         )
         for i, item, count in re.findall(r" (\d+):(\d+)x(\d+)", line):
             fields["inv"][int(i)] = (int(item), int(count))
+        m = re.search(r" pos [-\d.]+ [-\d.]+ [-\d.]+ hp ([\d.]+)", line)
+        fields["hp"] = float(m.group(1)) if m else None
+        m = re.search(r" mode (\w+)", line)
+        fields["mode"] = m.group(1) if m else None
+        m = re.search(r" tod ([\d.]+)", line)
+        fields["tod"] = float(m.group(1)) if m else None
         out[int(line.split()[1])] = fields
     return out
 
@@ -154,7 +160,9 @@ def checks(text):
 
 
 def phase_one(player):
-    frames = ["mode 5 0"]
+    # What a player gets with no script at all, before any of the harness's own
+    # mode changes: creative, in daylight, at full health.
+    frames = ["proof 2", "mode 5 0"]
     # Start where a new session starts. Inheriting the previous session's
     # position made the placement steps depend on wherever the last player
     # stopped, which can be a hillside with nothing in reach.
@@ -177,8 +185,9 @@ def phase_one(player):
     frames += ["tap 128 57 44", "aim 132 0.00 -1.50", "attack 136 196", "proof 200", "shot 200"]
     # Back to the stone stack: the HUD label and count must change.
     frames += ["tap 205 110 44", "proof 210", "shot 210"]
-    # Creative makes the fight safe; attacking works in either mode.
-    frames += ["mode 215 1"]
+    # Creative makes the fight safe; attacking works in either mode. Jump to
+    # night first so the player really is among hostiles that try to hit back.
+    frames += ["tod 208 0.85", "mode 215 1"]
     for f in range(225, 556, 6):
         frames.append(f"stalk {f}")
     frames += [
@@ -339,6 +348,21 @@ def main():
         f"a mob carries damage ({[(n[0], n[4], n[5]) for _, n in hurt][:3]})",
     )
     want(p1[500]["killed"] >= 1, f"mobs killed ({p1[500]['killed']})")
+
+    # A session opens in creative and in daylight, not at midnight in survival:
+    # the two together is what made a fresh world read as a grey void that
+    # killed the player. Nothing may hurt a creative player, even at night.
+    start = p1[2]
+    want(start["mode"] == "creative", f"a session starts in creative mode ({start['mode']})")
+    want(
+        start["tod"] is not None and 0.28 <= start["tod"] <= 0.55,
+        f"a session starts in daylight (tod {start['tod']})",
+    )
+    want(start["hp"] == 20.0, f"a session starts at full health ({start['hp']})")
+    want(
+        p1[500]["hp"] == p1[300]["hp"] and p1[500]["hp"] > 0,
+        f"hostiles at night do not hurt a creative player ({p1[300]['hp']} -> {p1[500]['hp']})",
+    )
 
     orientation_checks(want)
 
