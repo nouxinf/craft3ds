@@ -101,7 +101,16 @@ def parse_proofs(text):
         if not line.startswith("frame "):
             continue
         fields = {"inv": {}}
-        for key in ("slot", "item", "count", "broken", "placed", "mobs", "killed"):
+        for key in (
+            "slot",
+            "item",
+            "count",
+            "broken",
+            "placed",
+            "mobs",
+            "killed",
+            "steps",
+        ):
             m = re.search(rf" {key} (-?\d+)", line)
             fields[key] = int(m.group(1)) if m else None
         m = re.search(r" pos (-?[\d.]+) (-?[\d.]+) (-?[\d.]+)", line)
@@ -310,17 +319,13 @@ def main():
     want(p1[210]["item"] == STONE, f"held item {p1[210]['item']} is stone")
 
     want(p1[300]["mobs"] > 0, f"mobs present ({p1[300]['mobs']})")
-    tracks = [(f, p1[f]["track"]) for f in sorted(p1) if p1[f].get("track")]
-    best = (0.0, None)
-    for i in range(len(tracks)):
-        for j in range(i + 1, len(tracks)):
-            (fa, ta), (fb, tb) = tracks[i], tracks[j]
-            if ta[0] != tb[0]:
-                continue
-            d = ((ta[2] - tb[2]) ** 2 + (ta[4] - tb[4]) ** 2) ** 0.5
-            if d > best[0]:
-                best = (d, f"mob {ta[0]} ({ta[1]}) moved {d:.2f} blocks, frames {fa} -> {fb}")
-    want(best[0] > 0.2, best[1] or "no mob was tracked across two proofs")
+    # Mobs must be simulated, not merely spawned: the step counter advances on
+    # every entity tick that changes a position, so it cannot be satisfied by a
+    # mob that stands still (an adjacent, body-blocked one never moves).
+    want(
+        p1[500]["steps"] > p1[300]["steps"],
+        f"mob step counter advanced ({p1[300]['steps']} -> {p1[500]['steps']})",
+    )
     hurt = [
         (f, p1[f]["nearest"])
         for f in sorted(p1)

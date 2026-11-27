@@ -161,6 +161,11 @@ struct App {
     /// Section keys drawn by the last frame, so memory pressure can evict
     /// buffers that are not on screen.
     drawn: HashSet<(i32, i32, u8)>,
+    /// Frames left of a dig or place press started from a bottom-screen button.
+    /// The shoulder buttons do the same thing on hardware; the touch buttons are
+    /// what a player without a working R trigger can actually reach.
+    touch_dig: u32,
+    touch_place: u32,
     /// Chunk revision whose sections are already queued in `pending`.
     queued_rev: HashMap<(i32, i32), u32>,
     screen: Screen,
@@ -215,6 +220,12 @@ impl App {
     fn new() -> App {
         let seed = unsafe { (sys::osGetTime() as u64) ^ 0x5DEECE66D };
         let mut game = load_game().unwrap_or_else(|| Game::new(seed));
+        if game.player.dead {
+            // A world saved at the moment of death must not load into a corpse:
+            // the player would spawn unable to mine or place, with no obvious
+            // way back into the game.
+            game.respawn();
+        }
         // `creative.txt` starts a session in creative mode with the block palette
         // open, mirroring the capture/walk markers used for headless checks.
         let creative_start = std::fs::metadata(format!("{SAVE_DIR}/creative.txt")).is_ok();
@@ -242,6 +253,8 @@ impl App {
             sections: HashMap::new(),
             pending: HashSet::new(),
             drawn: HashSet::new(),
+            touch_dig: 0,
+            touch_place: 0,
             queued_rev: HashMap::new(),
             screen: if creative_start {
                 Screen::Creative
@@ -510,7 +523,7 @@ impl App {
                 .map(|h| format!("{:.2}", (h.x as f32 - eye.x) * d.x + (h.y as f32 - eye.y) * d.y + (h.z as f32 - eye.z) * d.z))
                 .unwrap_or_else(|| "none".to_string());
             let mut stats_line = format!(
-                "fps {} sections {} drawn {} tris {} linear_kb {} chunks {} dirty {} gen_ms {} mesh_ms {} tick_ms {} draw_ms {} frame_ms {} rebuilds {} fail {} | pos {:.1} {:.1} {:.1} eye {:?} dir {:.2} {:.2} {:.2} sky {} light {} ground {} seed {} col {} hit {} | {}",
+                "fps {} sections {} drawn {} tris {} linear_kb {} chunks {} dirty {} gen_ms {} mesh_ms {} tick_ms {} draw_ms {} frame_ms {} rebuilds {} fail {} use {} {} {} bk {} pl {} | pos {:.1} {:.1} {:.1} eye {:?} dir {:.2} {:.2} {:.2} sky {} light {} ground {} seed {} col {} hit {} | {}",
                 self.fps as i32,
                 self.sections.len(),
                 st.sections,
@@ -525,6 +538,11 @@ impl App {
                 self.frame_ms,
                 self.rebuilds,
                 self.upload_fail,
+                self.game.stats.use_frames,
+                self.game.stats.use_calls,
+                self.game.stats.use_fail,
+                self.game.stats.blocks_broken,
+                self.game.stats.blocks_placed,
                 p.x,
                 p.y,
                 p.z,
@@ -652,9 +670,10 @@ impl App {
             }
         }
         line.push_str(&format!(
-            " mobs {} killed {} tod {:.4}",
+            " mobs {} killed {} steps {} tod {:.4}",
             self.game.entities.len(),
             self.game.stats.mobs_killed,
+            self.game.stats.mob_steps,
             self.game.time_of_day
         ));
         if let Some(e) = self.nearest_entity() {
@@ -707,6 +726,8 @@ impl App {
                 f.clamp(-1.0, 1.0)
             }
         };
+        self.touch_dig = self.touch_dig.saturating_sub(1);
+        self.touch_place = self.touch_place.saturating_sub(1);
         let mut input = Input {
             forward: -norm(cy),
             strafe: norm(cx),
@@ -1188,13 +1209,19 @@ impl App {
         for i in 0..9 {
             let x = x0 + i as f32 * slot;
             let sel = i == self.game.inventory.selected;
-            p.solid(x, y0, slot - 2.0, slot - 2.0, if sel { PANEL_LIGHT } else { PANEL });
+            p.solid(
+                x,
+                y0,
+                slot - 2.0,
+                slot - 2.0,
+                if sel { [128, 128, 142, 255] } else { PANEL },
+            );
             p.frame_rect(
                 x,
                 y0,
                 slot - 2.0,
                 slot - 2.0,
-                1.0,
+                if sel { 2.0 } else { 1.0 },
                 if sel { WHITE } else { [95, 95, 115, 200] },
             );
             let s = &self.game.inventory.slots[i];
@@ -1325,8 +1352,17 @@ impl App {
             let x = 5.0 + col * (bw + 5.0);
             let y = 24.0 + row * (bh + 4.0);
             let sel = i == self.game.inventory.selected;
-            p.solid(x, y, bw, bh, if sel { PANEL_LIGHT } else { PANEL });
-            p.frame_rect(x, y, bw, bh, 1.0, if sel { WHITE } else { [85, 85, 100, 200] });
+            // The selected slot has to be obvious at a glance on a 2DS screen:
+            // a light fill alone disappears against the panel.
+            p.solid(x, y, bw, bh, if sel { [128, 128, 142, 255] } else { PANEL });
+            p.frame_rect(
+                x,
+                y,
+                bw,
+                bh,
+                if sel { 2.0 } else { 1.0 },
+                if sel { WHITE } else { [85, 85, 100, 200] },
+            );
             let s = &self.game.inventory.slots[i];
             if !s.is_empty() {
                 p.icon(s.item, x + 4.0, y + 7.0, 22.0, WHITE);
@@ -1353,11 +1389,29 @@ impl App {
         p.solid(15.0 + half, y, half, 24.0, PANEL_LIGHT);
         p.text("SAVE", 15.0 + half + half * 0.5 - 12.0, y + 8.0, 1.0, WHITE);
 
+        // The bottom row: draw distance, dig, place, pause. Dig and place are the
+        // same actions as L and R, reachable with a finger so a player never has
+        // to hold a shoulder button to build.
         let y2 = y + 30.0;
-        p.solid(5.0, y2, half, 24.0, PANEL_LIGHT);
-        p.text(&format!("DISTANCE {}", self.radius), 5.0 + 8.0, y2 + 8.0, 1.0, WHITE);
-        p.solid(15.0 + half, y2, half, 24.0, PANEL_LIGHT);
-        p.text("PAUSE", 15.0 + half + half * 0.5 - 16.0, y2 + 8.0, 1.0, WHITE);
+        let quarter = (w - 20.0) / 4.0;
+        let labels = [
+            format!("DIST {}", self.radius),
+            "DIG".to_string(),
+            "PLACE".to_string(),
+            "PAUSE".to_string(),
+        ];
+        for (i, label) in labels.iter().enumerate() {
+            let bx = 5.0 + i as f32 * (quarter + 3.0);
+            let lit = (i == 1 && self.touch_dig > 0) || (i == 2 && self.touch_place > 0);
+            p.solid(bx, y2, quarter, 24.0, if lit { WHITE } else { PANEL_LIGHT });
+            p.text(
+                label,
+                bx + quarter * 0.5 - 3.0 * label.len() as f32,
+                y2 + 8.0,
+                1.0,
+                WHITE,
+            );
+        }
 
         p.text(
             &format!(
@@ -1533,15 +1587,36 @@ impl App {
                     return;
                 }
                 if y >= row + 30.0 && y <= row + 54.0 {
-                    if x < 10.0 + half {
-                        self.radius = match self.radius {
-                            4 => 6,
-                            6 => 8,
-                            _ => 4,
-                        };
-                        self.game.message("Draw distance changed");
-                    } else {
-                        self.screen = Screen::Pause;
+                    let quarter = (w - 20.0) / 4.0;
+                    let mut which = 0;
+                    for i in 0..4 {
+                        let bx = 5.0 + i as f32 * (quarter + 3.0);
+                        if x >= bx && x <= bx + quarter {
+                            which = i;
+                        }
+                    }
+                    match which {
+                        0 => {
+                            self.radius = match self.radius {
+                                4 => 6,
+                                6 => 8,
+                                _ => 4,
+                            };
+                            self.game.message("Draw distance changed");
+                        }
+                        1 => {
+                            // A tap is one full swing: enough progress for a
+                            // survival break, and instant in creative mode.
+                            self.touch_dig = 8;
+                            for _ in 0..30 {
+                                self.game.update_breaking(0.05);
+                            }
+                        }
+                        2 => {
+                            self.touch_place = 8;
+                            self.game.use_held();
+                        }
+                        _ => self.screen = Screen::Pause,
                     }
                 }
             }

@@ -42,7 +42,15 @@ pub struct Stats {
     pub blocks_broken: u32,
     pub blocks_placed: u32,
     pub mobs_killed: u32,
+    /// Entity-ticks on which a mob actually changed its position: proof that
+    /// the simulation moves mobs instead of leaving them standing.
+    pub mob_steps: u64,
     pub ticks: u64,
+    /// Diagnostic counters for the "use" (place/eat) input: frames on which it
+    /// was held, calls that reached `use_held`, and calls that found no target.
+    pub use_frames: u32,
+    pub use_calls: u32,
+    pub use_fail: u32,
 }
 
 pub struct Game {
@@ -260,6 +268,9 @@ impl Game {
         } else {
             self.breaking = None;
         }
+        if input.use_item {
+            self.stats.use_frames += 1;
+        }
         if input.use_item && !self.player.dead && self.use_cooldown <= 0.0 {
             self.use_held();
             self.use_cooldown = 0.25;
@@ -267,9 +278,14 @@ impl Game {
 
         // Entities.
         let player_pos = self.player.body.pos;
+        let mut stepped = 0u64;
         for e in self.entities.iter_mut() {
             let target = if e.is_hostile() { Some(player_pos) } else { None };
+            let was = e.body.pos;
             e.tick(&self.world, target, dt, &mut self.rng);
+            if (e.body.pos.x - was.x).abs() + (e.body.pos.z - was.z).abs() > 0.01 {
+                stepped += 1;
+            }
             if e.attack_hit && !self.player.dead {
                 let dmg = e.kind.attack();
                 if dmg > 0.0 {
@@ -290,6 +306,7 @@ impl Game {
                 }
             }
         }
+        self.stats.mob_steps += stepped;
         self.despawn_and_spawn(dt);
 
         // Messages fade.
@@ -341,7 +358,9 @@ impl Game {
         true
     }
 
-    fn update_breaking(&mut self, dt: f32) {
+    /// One step of the dig action at the crosshair, for callers that have no
+    /// held-button state to feed through `Input` (the touch DIG button).
+    pub fn update_breaking(&mut self, dt: f32) {
         let eye = self.player.eye();
         let dir = self.player.look_dir();
         let hit = match sim::raycast(&self.world, eye, dir, 5.0) {
@@ -494,9 +513,12 @@ impl Game {
     }
 
     /// Use the held item: place a block, eat food, or interact.
-    fn use_held(&mut self) {
+    /// Use whatever is held at the crosshair, for the touch PLACE button.
+    pub fn use_held(&mut self) {
+        self.stats.use_calls += 1;
         let held = self.inventory.held();
         if held.is_empty() {
+            self.stats.use_fail += 1;
             return;
         }
         // Eating.
@@ -528,6 +550,7 @@ impl Game {
         let (x, y, z) = match hit {
             Some(RayHit { x, y, z, nx, ny, nz }) => (x + nx, y + ny, z + nz),
             None => {
+                self.stats.use_fail += 1;
                 // Place at the player's feet if nothing is in reach.
                 let p = self.player.body.pos.add(dir.mul(2.0));
                 (floor_i(p.x), floor_i(p.y), floor_i(p.z))
@@ -535,11 +558,12 @@ impl Game {
         };
         self.last_target = Some((x, y, z));
         let target = self.world.get_block(x, y, z);
-        if blocks::is_replaceable(target)
-            && self.place_block(x, y, z, block)
-            && self.player.mode != GameMode::Creative
-        {
-            self.consume_held();
+        if blocks::is_replaceable(target) && self.place_block(x, y, z, block) {
+            if self.player.mode != GameMode::Creative {
+                self.consume_held();
+            }
+        } else {
+            self.stats.use_fail += 1;
         }
     }
 
