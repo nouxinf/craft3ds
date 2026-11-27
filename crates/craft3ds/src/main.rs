@@ -16,7 +16,7 @@ use ctru::services::{
 };
 use ctru_sys as sys;
 
-use craft_core::math::v3;
+use craft_core::math::{v3, Frustum};
 use craft_core::blocks;
 use craft_core::game::{Game, Input, TICK};
 use craft_core::items;
@@ -54,6 +54,9 @@ enum ScriptCmd {
     /// Put the player where a new session starts, so a test does not inherit
     /// whatever hillside the last session happened to end on.
     Spawn { frame: u32 },
+    /// Jump to a time of day (0.0..1.0), so a session can pass through night and
+    /// day without waiting twenty real minutes per cycle.
+    Tod { frame: u32, value: f32 },
     Done { frame: u32 },
 }
 
@@ -120,6 +123,10 @@ fn load_script() -> Vec<ScriptCmd> {
                 z: it.next().and_then(|v| v.parse().ok()).unwrap_or(0.0),
             }),
             ("spawn", Some(f), _, _) => out.push(ScriptCmd::Spawn { frame: f as u32 }),
+            ("tod", Some(f), Some(t), _) => out.push(ScriptCmd::Tod {
+                frame: f as u32,
+                value: t,
+            }),
             ("proof", Some(f), _, _) => out.push(ScriptCmd::Proof { frame: f as u32 }),
             _ => {}
         }
@@ -378,6 +385,10 @@ impl App {
                 }
                 ScriptCmd::Spawn { frame } if frame == self.frames => {
                     self.game.respawn();
+                }
+                ScriptCmd::Tod { frame, value } if frame == self.frames => {
+                    self.game.time_of_day = value.rem_euclid(1.0);
+                    self.game.update_daylight();
                 }
                 ScriptCmd::At { frame, x, y, z } if frame == self.frames => {
                     let body = &mut self.game.player.body;
@@ -1015,6 +1026,10 @@ impl App {
         let wproj = perspective(fov, aspect, 0.05, far);
         let wpv = mat4_mul(&wproj, &wview);
         self.gfx.world_begin(&wpv, [eye.x, eye.y, eye.z], [dir.x, dir.y, dir.z]);
+        // Cull whole sections against the real view volume. This is what the
+        // removed "anything far below the camera is hidden" shortcut was trying
+        // to save, without ever dropping something that could be seen.
+        let frustum = Frustum::new(eye, dir, fov, aspect, 0.05, far);
 
         // Opaque pass: near to far so early depth rejection helps.
         let mut opaque: Vec<((i32, i32, u8), [f32; 3], f32)> = Vec::with_capacity(256);
@@ -1040,8 +1055,10 @@ impl App {
             // version skipped sections well below the camera as "hidden by the
             // surface", which tore holes in every hill, cliff and dug-out pit:
             // the surface only hides them when the ground is flat.
-            // Section centre behind the camera and out of range: skip.
-            if dx * dir.x + dy * dir.y + dz * dir.z < -20.0 {
+            if !frustum.intersects_box(
+                origin,
+                [origin[0] + 16.0, origin[1] + 16.0, origin[2] + 16.0],
+            ) {
                 continue;
             }
             opaque.push(((cx, cz, sy), origin, dist2));
@@ -1076,6 +1093,12 @@ impl App {
             // section's cross quads cost hundreds of vertices to cover a few
             // pixels.
             if dx * dx + dy * dy + dz * dz > 24.0 * 24.0 {
+                continue;
+            }
+            if !frustum.intersects_box(
+                origin,
+                [origin[0] + 16.0, origin[1] + 16.0, origin[2] + 16.0],
+            ) {
                 continue;
             }
             clear.push(((cx, cz, sy), origin, dx * dx + dy * dy + dz * dz));
@@ -1336,6 +1359,21 @@ impl App {
 
     fn build_bottom_play(&self, p: &mut ui::Painter) {
         let w = gfx::BOTTOM_W as f32;
+        // Dying used to freeze the game with no way back except tapping a screen
+        // that gave no hint it did anything. Say what happened and how to go on.
+        if self.game.player.dead {
+            let h = gfx::BOTTOM_H as f32;
+            p.solid(0.0, 0.0, w, h, [60, 0, 0, 255]);
+            p.text("YOU DIED", w * 0.5 - 36.0, h * 0.34, 2.0, [255, 230, 230, 255]);
+            p.text(
+                "Tap anywhere to respawn",
+                w * 0.5 - 60.0,
+                h * 0.34 + 26.0,
+                1.0,
+                [255, 200, 200, 255],
+            );
+            return;
+        }
         p.solid(0.0, 0.0, w, 18.0, PANEL);
         p.text("CRAFT3DS", 6.0, 5.0, 1.0, WHITE);
         // The held item, spelled out. The hotbar's selected-slot tint is nearly

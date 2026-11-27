@@ -218,7 +218,9 @@ impl Game {
         } else {
             (t - 0.88) / 0.08
         };
-        self.daylight = 0.13 + 0.87 * day.clamp(0.0, 1.0);
+        // The floor is what a player can still see by: at 0.13 the ground was
+        // almost black and hostile mobs were invisible until they hit you.
+        self.daylight = 0.30 + 0.70 * day.clamp(0.0, 1.0);
     }
 
     pub fn is_night(&self) -> bool {
@@ -935,7 +937,10 @@ mod tests {
         assert!(g.daylight > 0.9);
         g.time_of_day = 0.75;
         g.update_daylight();
-        assert!(g.daylight < 0.2);
+        // Night keeps a readable floor: dark enough to read as night and to let
+        // hostiles spawn, bright enough to see the ground and the mobs on it.
+        assert!(g.daylight < 0.4, "night {}", g.daylight);
+        assert!(g.daylight > 0.25, "night is too dark: {}", g.daylight);
         assert!(g.is_night());
     }
 
@@ -1035,6 +1040,46 @@ mod tests {
             "lifted a resting player to {}",
             g.player.body.pos.y
         );
+    }
+
+    #[test]
+    fn respawn_revives_the_dead_and_clears_the_killers() {
+        let mut g = Game::new(3);
+        let mut rng = Rng::new(9);
+        for i in 0..3 {
+            g.entities
+                .push(Entity::new(MobKind::Zombie, v3(20.0 + i as f32, 70.0, 20.0), &mut rng));
+        }
+        g.player.health = 0.0;
+        g.player.dead = true;
+        g.respawn();
+        assert!(!g.player.dead, "respawn left the player dead");
+        assert_eq!(g.player.health, g.player.max_health);
+        assert!(
+            !g.entities.iter().any(|e| e.is_hostile()),
+            "hostiles survived the respawn and would spawn-kill the player"
+        );
+        let p = g.player.body.pos;
+        assert!(g.body_fits_at(p.x, p.y, p.z), "respawn put the player inside a block");
+    }
+
+    #[test]
+    fn night_is_dark_but_readable() {
+        let mut g = Game::new(7);
+        g.time_of_day = 0.70;
+        g.update_daylight();
+        assert!(g.is_night(), "0.7 is still night");
+        assert!(
+            (0.25..=0.40).contains(&g.daylight),
+            "night brightness {} is out of the readable range",
+            g.daylight
+        );
+        let night = light::sky_brightness(15, g.daylight);
+        assert!(night >= 60, "open ground at night is {night}/255, too dark");
+        g.time_of_day = 0.25;
+        g.update_daylight();
+        assert_eq!(g.daylight, 1.0, "noon must stay full brightness");
+        assert_eq!(light::sky_brightness(15, 1.0), 255);
     }
 
     #[test]

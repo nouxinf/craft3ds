@@ -56,6 +56,69 @@ impl Vec3 {
     }
 }
 
+/// The camera's view volume as six inward planes, for culling whole sections.
+///
+/// A section is skipped only when every part of its box is outside this volume,
+/// so nothing that could be on screen is ever dropped: an earlier version culled
+/// anything well below the camera on the guess that the surface hid it, which
+/// tore holes in hills and pits.
+#[derive(Clone, Copy)]
+pub struct Frustum {
+    /// `[nx, ny, nz, d]`; a point is inside when `dot(n, p) + d >= 0`.
+    pub planes: [[f32; 4]; 6],
+}
+
+impl Frustum {
+    pub fn new(eye: Vec3, dir: Vec3, fov_y: f32, aspect: f32, near: f32, far: f32) -> Frustum {
+        let fwd = dir.normalized();
+        // Looking straight up or down leaves the first cross product degenerate.
+        let mut right = fwd.cross(v3(0.0, 1.0, 0.0));
+        if right.len_sq() < 1e-8 {
+            right = fwd.cross(v3(1.0, 0.0, 0.0));
+        }
+        let right = right.normalized();
+        let up = right.cross(fwd).normalized();
+        let ty = (fov_y * 0.5).tan();
+        let tx = ty * aspect;
+        let through_eye = |n: Vec3| {
+            let n = n.normalized();
+            [n.x, n.y, n.z, -n.dot(eye)]
+        };
+        Frustum {
+            planes: [
+                // Near and far are the only planes not through the eye.
+                {
+                    let n = fwd;
+                    [n.x, n.y, n.z, -n.dot(eye) + near]
+                },
+                {
+                    let n = fwd.mul(-1.0);
+                    [n.x, n.y, n.z, fwd.dot(eye) + far]
+                },
+                through_eye(right.add(fwd.mul(tx))),
+                through_eye(right.mul(-1.0).add(fwd.mul(tx))),
+                through_eye(up.add(fwd.mul(ty))),
+                through_eye(up.mul(-1.0).add(fwd.mul(ty))),
+            ],
+        }
+    }
+
+    /// Whether any part of the axis-aligned box lies inside the view volume.
+    pub fn intersects_box(&self, min: [f32; 3], max: [f32; 3]) -> bool {
+        for p in &self.planes {
+            // The corner furthest along the plane normal: if even that one is
+            // behind the plane, every corner is.
+            let x = if p[0] >= 0.0 { max[0] } else { min[0] };
+            let y = if p[1] >= 0.0 { max[1] } else { min[1] };
+            let z = if p[2] >= 0.0 { max[2] } else { min[2] };
+            if p[0] * x + p[1] * y + p[2] * z + p[3] < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Axis-aligned box, the only collision primitive the game uses.
 #[derive(Clone, Copy, Debug)]
 pub struct Aabb {
@@ -314,6 +377,23 @@ pub fn floor_i(v: f32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frustum_keeps_what_is_in_view_and_drops_what_is_behind() {
+        let eye = v3(8.0, 70.0, 8.0);
+        let f = Frustum::new(eye, v3(1.0, 0.0, 0.0), 70f32.to_radians(), 1.6, 0.05, 80.0);
+        // Straight ahead and below the camera: on screen. This is the case the
+        // old vertical cull wrongly dropped, opening holes under hills.
+        assert!(f.intersects_box([24.0, 52.0, 0.0], [40.0, 68.0, 16.0]));
+        // Directly behind the camera.
+        assert!(!f.intersects_box([-40.0, 64.0, 0.0], [-24.0, 80.0, 16.0]));
+        // Far off to the side, outside the field of view.
+        assert!(!f.intersects_box([24.0, 64.0, 200.0], [40.0, 80.0, 216.0]));
+        // Beyond the far plane.
+        assert!(!f.intersects_box([200.0, 64.0, 0.0], [216.0, 80.0, 16.0]));
+        // A section the camera stands inside is always kept.
+        assert!(f.intersects_box([0.0, 64.0, 0.0], [16.0, 80.0, 16.0]));
+    }
 
     #[test]
     fn sin_cos_are_sane() {
