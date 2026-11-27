@@ -57,6 +57,11 @@ enum ScriptCmd {
     /// actually is, so a screenshot can be compared with the data instead of
     /// with the assumption that the ground is grass.
     TopMap { frame: u32, x0: i32, z0: i32, w: i32, h: i32 },
+    /// Re-mesh one section, expand it the way the uploader does, and compare it
+    /// byte for byte with the vertex data actually sitting in the buffer the
+    /// draw will read. Separates "the wrong bytes were made or uploaded" from
+    /// "the draw reads the wrong memory".
+    Verify { frame: u32, cx: i32, cz: i32, sy: i32 },
     Proof { frame: u32 },
     /// Put the player where a new session starts, so a test does not inherit
     /// whatever hillside the last session happened to end on.
@@ -127,6 +132,12 @@ fn load_script() -> Vec<ScriptCmd> {
                 x: x as i32,
                 y: y as i32,
                 z: it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            }),
+            ("verify", Some(f), Some(x), Some(z)) => out.push(ScriptCmd::Verify {
+                frame: f as u32,
+                cx: x as i32,
+                cz: z as i32,
+                sy: it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             }),
             ("topmap", Some(f), Some(x), Some(z)) => out.push(ScriptCmd::TopMap {
                 frame: f as u32,
@@ -550,6 +561,10 @@ impl App {
                     }
                     self.proof_append(&out);
                 }
+                ScriptCmd::Verify { frame, cx, cz, sy } if frame == self.frames => {
+                    let report = self.verify_section(cx, cz, sy);
+                    self.proof_append(&report);
+                }
                 ScriptCmd::Done { frame } if frame == self.frames => {
                     self.proof_append(&format!("done {frame}\n"));
                 }
@@ -956,6 +971,115 @@ impl App {
     /// frame overshoot by the length of a chunk build. Sections that are left
     /// over stay in `pending` and are picked up next frame, so a chunk that
     /// cannot finish in one frame still makes progress.
+    /// Compare a section's re-meshed vertices against the bytes in the buffer
+    /// its draw reads. Positions and texture coordinates are compared exactly;
+    /// the baked colour is compared loosely because daylight moves between the
+    /// upload and this check.
+    fn verify_section(&self, cx: i32, cz: i32, sy: i32) -> String {
+        let mut out = String::new();
+        let pos = ChunkPos(cx, cz);
+        let (opaque, _) =
+            mesh::build_section(&self.game.world, pos, sy as usize, self.game.daylight);
+        let expanded: Vec<mesh::Vertex> = if opaque.indices.len() == opaque.verts.len() {
+            opaque.verts.clone()
+        } else {
+            opaque
+                .indices
+                .iter()
+                .map(|&i| opaque.verts[i as usize])
+                .collect()
+        };
+        out.push_str(&format!(
+            "verify {cx} {cz} {sy} remesh_verts {} remesh_idx {} expanded {}\n",
+            opaque.verts.len(),
+            opaque.indices.len(),
+            expanded.len()
+        ));
+        let key = (cx, cz, sy as u8);
+        let Some(buf) = self.sections.get(&key) else {
+            out.push_str("verify: no uploaded buffer for this section\n");
+            return out;
+        };
+        out.push_str(&format!(
+            "verify stored icount {} stride 24 pos_off 8 uv_off 20 col_off 28\n",
+            buf.icount
+        ));
+        let n = expanded.len().min(buf.icount);
+        let mut bad_pos = 0usize;
+        let mut bad_uv = 0usize;
+        let mut worst_col = 0i32;
+        let mut first = String::new();
+        unsafe {
+            let base = buf.pos as *const mesh::Vertex;
+            for i in 0..n {
+                let got = std::ptr::read(base.add(i));
+                let want = expanded[i];
+                let dp = got.pos != want.pos;
+                let du = got.uv != want.uv;
+                if dp {
+                    bad_pos += 1;
+                }
+                if du {
+                    bad_uv += 1;
+                }
+                for c in 0..3 {
+                    worst_col = worst_col.max((got.col[c] as i32 - want.col[c] as i32).abs());
+                }
+                if (dp || du) && first.is_empty() {
+                    first = format!(
+                        "verify first mismatch at {i}: got pos {:?} uv {:?} want pos {:?} uv {:?}",
+                        got.pos, got.uv, want.pos, want.uv
+                    );
+                }
+            }
+            out.push_str(&format!(
+                "verify compared {n} bad_pos {bad_pos} bad_uv {bad_uv} worst_col {worst_col} icount_minus_expanded {}\n",
+                buf.icount as i64 - expanded.len() as i64
+            ));
+            if !first.is_empty() {
+                out.push_str(&first);
+                out.push('\n');
+                // Which section's mesh *is* in this buffer, if any? An exact
+                // match names the aliasing: two sections handed the same
+                // memory, which is the only way foreign geometry gets drawn.
+                let head = n.min(24);
+                if head > 0 {
+                    let mut hit = String::from("verify no other section matches those bytes");
+                    for (&(ox, oz, osy), _) in self.sections.iter().take(80) {
+                        if (ox, oz, osy as u8) == key {
+                            continue;
+                        }
+                        let (o, _) = mesh::build_section(
+                            &self.game.world,
+                            ChunkPos(ox, oz),
+                            osy as usize,
+                            self.game.daylight,
+                        );
+                        let other: Vec<mesh::Vertex> = if o.indices.len() == o.verts.len() {
+                            o.verts.clone()
+                        } else {
+                            o.indices.iter().map(|&i| o.verts[i as usize]).collect()
+                        };
+                        if other.len() < head {
+                            continue;
+                        }
+                        let same = (0..head).all(|i| {
+                            let got = std::ptr::read(base.add(i));
+                            got.pos == other[i].pos && got.uv == other[i].uv
+                        });
+                        if same {
+                            hit = format!("verify bytes belong to section {ox} {oz} {osy}");
+                            break;
+                        }
+                    }
+                    out.push_str(&hit);
+                    out.push('\n');
+                }
+            }
+        }
+        out
+    }
+
     fn upload_dirty_meshes(&mut self) {
         let started = gfx::ticks();
         self.rebuilds = 0;
@@ -1306,43 +1430,41 @@ impl App {
             };
             d(b).partial_cmp(&d(a)).unwrap_or(std::cmp::Ordering::Equal)
         });
-        let mut buf: Vec<FlatVertex> = Vec::with_capacity(256);
+        // Each face of each box is its own draw with its own depth. Sharing one
+        // depth across a whole mob made the last face painted win everywhere, so
+        // a cow or a sheep showed up as a flat brown or white patch lying on the
+        // grass instead of a body standing on it.
+        let mut batches: Vec<(Vec<FlatVertex>, f32)> = Vec::with_capacity(18);
         for (pos, w, h, kind, hurt) in list {
             let (body, head, legs) = mob_colours(kind);
             let body = if hurt { [255, 130, 130, 255] } else { body };
             let head = if hurt { [255, 150, 150, 255] } else { head };
             let (x, y, z) = (pos[0], pos[1], pos[2]);
-            buf.clear();
-            let legs_depth = push_box(
-                &mut buf,
+            let hw = w * 0.6;
+            batches.clear();
+            let ok = push_box_batches(
                 &self.gfx,
                 [x - w * 0.45, y, z - w * 0.28],
                 [x + w * 0.45, y + h * 0.42, z + w * 0.28],
                 legs,
+                &mut batches,
+            ) && push_box_batches(
+                &self.gfx,
+                [x - w * 0.5, y + h * 0.40, z - w * 0.3],
+                [x + w * 0.5, y + h * 0.78, z + w * 0.3],
+                body,
+                &mut batches,
+            ) && push_box_batches(
+                &self.gfx,
+                [x - hw, y + h * 0.78, z - hw],
+                [x + hw, y + h, z + hw],
+                head,
+                &mut batches,
             );
-            let hw = w * 0.6;
-            let body_depth = legs_depth.and_then(|d| {
-                push_box(
-                    &mut buf,
-                    &self.gfx,
-                    [x - w * 0.5, y + h * 0.40, z - w * 0.3],
-                    [x + w * 0.5, y + h * 0.78, z + w * 0.3],
-                    body,
-                )
-                .map(|e| e.min(d))
-            });
-            let head_depth = body_depth.and_then(|d| {
-                push_box(
-                    &mut buf,
-                    &self.gfx,
-                    [x - hw, y + h * 0.78, z - hw],
-                    [x + hw, y + h, z + hw],
-                    head,
-                )
-                .map(|e| e.min(d))
-            });
-            if let Some(depth) = head_depth {
-                self.gfx.draw_world_plain(&buf, depth);
+            if ok {
+                for (b, d) in &batches {
+                    self.gfx.draw_world_plain(b, *d);
+                }
             }
         }
     }
@@ -1971,13 +2093,13 @@ fn push_line(
     Some(da.min(db))
 }
 
-fn push_box(
-    out: &mut Vec<FlatVertex>,
+fn push_box_batches(
     gfx: &Gfx,
     min: [f32; 3],
     max: [f32; 3],
     color: Color,
-) -> Option<f32> {
+    out: &mut Vec<(Vec<FlatVertex>, f32)>,
+) -> bool {
     let faces: [([[f32; 3]; 4], f32); 6] = [
         (
             [
@@ -2037,7 +2159,6 @@ fn push_box(
     // No texture: the vertices carry the colour, and sampling the atlas would
     // put one texel over every face.
     let uv = (0.5f32, 0.5f32);
-    let mut nearest = f32::MAX;
     for (quad, f) in faces {
         let col: Color = [
             (color[0] as f32 * f) as u8,
@@ -2046,24 +2167,24 @@ fn push_box(
             color[3],
         ];
         let mut pts = [[0.0f32; 2]; 4];
+        let mut nearest = f32::MAX;
         for i in 0..4 {
             match gfx.project_world_depth(quad[i]) {
                 Some((p, d)) => {
                     pts[i] = p;
                     nearest = nearest.min(d);
                 }
-                None => return None,
+                None => return false,
             }
         }
         let v = |p: [f32; 2]| FlatVertex::new(p[0], p[1], uv.0, uv.1, col);
-        out.push(v(pts[0]));
-        out.push(v(pts[1]));
-        out.push(v(pts[2]));
-        out.push(v(pts[0]));
-        out.push(v(pts[2]));
-        out.push(v(pts[3]));
+        let mut batch: Vec<FlatVertex> = Vec::with_capacity(6);
+        for k in [0usize, 1, 2, 0, 2, 3] {
+            batch.push(v(pts[k]));
+        }
+        out.push((batch, nearest));
     }
-    Some(nearest)
+    true
 }
 
 fn save_game(game: &Game) {

@@ -547,7 +547,44 @@ impl Game {
                 best = (cx, cy, cz);
             }
         }
-        best
+        if best_d != i32::MAX {
+            return best;
+        }
+        // Nothing around the hit is free either. Placing beside yourself is the
+        // one case that must always work (aim straight down on your own feet):
+        // walk out from the player's cell and take the nearest free one.
+        let feet = (floor_i(self.player.body.pos.x), floor_i(self.player.body.pos.y), floor_i(self.player.body.pos.z));
+        let mut best_any = (feet.0, feet.1, feet.2);
+        let mut best_any_d = i32::MAX;
+        for dy in 0..2 {
+            for dx in -2i32..=2 {
+                for dz in -2i32..=2 {
+                    let (cx, cy, cz) = (feet.0 + dx, feet.1 + dy, feet.2 + dz);
+                    if !blocks::is_replaceable(self.world.get_block(cx, cy, cz)) {
+                        continue;
+                    }
+                    let inside = (cx as f32) < self.player.body.pos.x + self.player.body.width
+                        && (cx as f32 + 1.0) > self.player.body.pos.x - self.player.body.width
+                        && (cz as f32) < self.player.body.pos.z + self.player.body.width
+                        && (cz as f32 + 1.0) > self.player.body.pos.z - self.player.body.width
+                        && (cy as f32) < self.player.body.pos.y + self.player.body.height
+                        && (cy as f32 + 1.0) > self.player.body.pos.y;
+                    if inside {
+                        continue;
+                    }
+                    // Must have something to stand on.
+                    if !blocks::def(self.world.get_block(cx, cy - 1, cz)).solid {
+                        continue;
+                    }
+                    let d = dx.abs() + dz.abs() + dy;
+                    if d < best_any_d {
+                        best_any_d = d;
+                        best_any = (cx, cy, cz);
+                    }
+                }
+            }
+        }
+        best_any
     }
 
     pub fn place_block(&mut self, x: i32, y: i32, z: i32, block: u16) -> bool {
@@ -753,7 +790,13 @@ impl Game {
 
     fn try_spawn(&mut self, hostile: bool) {
         let angle = self.rng.next_f32() * 6.2831855;
-        let dist = 12.0 + self.rng.next_f32() * 16.0;
+        // Hostiles spawn further out: a zombie that appears 12 blocks away and
+        // walks straight at you owns the first thing you see in a new world.
+        let dist = if hostile {
+            24.0 + self.rng.next_f32() * 16.0
+        } else {
+            12.0 + self.rng.next_f32() * 16.0
+        };
         let x = floor_i(self.player.body.pos.x + crate::math::cos(angle) * dist);
         let z = floor_i(self.player.body.pos.z + crate::math::sin(angle) * dist);
         if !self.world.is_loaded(x, z) {

@@ -942,13 +942,17 @@ impl Gfx {
             return;
         }
         let bytes = verts.len() * std::mem::size_of::<FlatVertex>();
-        if self.dyn_used + bytes > self.dyn_cap {
+        // 32-byte alignment at both ends of the flush: an unaligned range leaves
+        // the tail of the batch in a stale GPU-side copy.
+        let start = (self.dyn_used + 31) & !31;
+        let flush = (bytes + 31) & !31;
+        if start + flush > self.dyn_cap {
             return;
         }
         unsafe {
-            let dst = self.dyn_buf.add(self.dyn_used);
+            let dst = self.dyn_buf.add(start);
             std::ptr::copy_nonoverlapping(verts.as_ptr() as *const u8, dst, bytes);
-            let _ = ctru::GSPGPU_FlushDataCache(dst as *const c_void, bytes as u32);
+            let _ = ctru::GSPGPU_FlushDataCache(dst as *const c_void, flush as u32);
             self.set_buffer(
                 dst as *const c_void,
                 std::mem::size_of::<FlatVertex>() as isize,
@@ -979,7 +983,7 @@ impl Gfx {
             self.stats.triangles += (verts.len() / 3) as u32;
             self.stats.sections += 1;
             self.stats.proj_drawn += verts.len() as u32;
-            self.dyn_used += bytes;
+            self.dyn_used = start + flush;
         }
     }
 
@@ -1211,18 +1215,22 @@ impl Gfx {
             return;
         }
         let bytes = verts.len() * std::mem::size_of::<FlatVertex>();
-        if self.ui_used + bytes > self.ui_cap {
+        // Aligned like the world arena: a flush whose ends are not 0x20-aligned
+        // leaves the tail of the batch stale on the GPU side.
+        let start = (self.ui_used + 31) & !31;
+        let flush = (bytes + 31) & !31;
+        if start + flush > self.ui_cap {
             self.stats.dropped += 1;
             return;
         }
         unsafe {
-            let dst = self.ui_buf.add(self.ui_used);
+            let dst = self.ui_buf.add(start);
             std::ptr::copy_nonoverlapping(
                 verts.as_ptr() as *const u8,
                 dst,
                 bytes,
             );
-            ctru::GSPGPU_FlushDataCache(dst as *const c_void, bytes as u32);
+            ctru::GSPGPU_FlushDataCache(dst as *const c_void, flush as u32);
 
             self.set_buffer(
                 dst as *const c_void,
@@ -1248,7 +1256,7 @@ impl Gfx {
             c3d::C3D_DrawArrays(ctru::GPU_TRIANGLES, 0, verts.len() as i32);
             self.stats.draws += 1;
             self.stats.triangles += (verts.len() / 3) as u32;
-            self.ui_used += bytes;
+            self.ui_used = start + flush;
         }
     }
 
@@ -1324,17 +1332,23 @@ fn class_bytes(class: usize) -> usize {
 pub fn upload_mesh(gfx: &mut Gfx, verts: &[Vertex], indices: &[u16]) -> Option<SectionBuf> {
     let n = indices.len().max(verts.len());
     let vbytes = n * std::mem::size_of::<Vertex>();
-    // Eight bytes of lead-in: a buffer whose physical address equals the PICA
-    // window base (offset 0) is not the same memory, so never place vertices
-    // first in the allocation.
-    let total = (vbytes + 8 + 7) & !7;
+    // 32 bytes of lead-in, and a 32-byte aligned size: GSPGPU_FlushDataCache
+    // wants both ends aligned to 0x20, and a range that is not gets the tail of
+    // the buffer served from a stale GPU-side copy. The RAM then holds the right
+    // vertices while the screen shows pieces of whatever mesh last used that
+    // memory: stray wedges of another tile lying on the grass, even though the
+    // buffer compares byte for byte with a fresh CPU build of the same section.
+    // The lead-in also keeps the vertices off the PICA window base at offset 0,
+    // where they are not the same memory.
+    const LEAD_IN: usize = 32;
+    let total = (vbytes + LEAD_IN + 31) & !31;
     let base = gfx.alloc_section_buffer(total);
     if base.is_null() {
         return None;
     }
     unsafe {
         let p = base;
-        let dst = p.add(8) as *mut Vertex;
+        let dst = p.add(LEAD_IN) as *mut Vertex;
         if indices.len() == verts.len() {
             // Already a plain triangle list: copy straight through.
             std::ptr::copy_nonoverlapping(verts.as_ptr(), dst, verts.len());
@@ -1343,14 +1357,15 @@ pub fn upload_mesh(gfx: &mut Gfx, verts: &[Vertex], indices: &[u16]) -> Option<S
                 *dst.add(i) = verts[*idx as usize];
             }
         }
-        let used = 8 + indices.len().max(verts.len()) * std::mem::size_of::<Vertex>();
+        let used = (LEAD_IN + indices.len().max(verts.len()) * std::mem::size_of::<Vertex>() + 31)
+            & !31;
         ctru::GSPGPU_FlushDataCache(p as *const c_void, used as u32);
         Some(SectionBuf {
             base: p,
             indices: p,
-            pos: p.add(8),
-            uv: p.add(8 + 12),
-            col: p.add(8 + 20),
+            pos: p.add(LEAD_IN),
+            uv: p.add(LEAD_IN + 12),
+            col: p.add(LEAD_IN + 20),
             icount: indices.len().max(verts.len()),
             class: size_class(total),
         })
