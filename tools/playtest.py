@@ -155,9 +155,12 @@ def checks(text):
 
 def phase_one(player):
     frames = ["mode 5 0"]
+    # Start where a new session starts. Inheriting the previous session's
+    # position made the placement steps depend on wherever the last player
+    # stopped, which can be a hillside with nothing in reach.
+    frames.append("spawn 8")
     if player:
-        x, y, z, yaw = player
-        frames.append(f"at 8 {x:.2f} {y:.2f} {z:.2f}")
+        _x, _y, _z, yaw = player
         frames.append(f"aim 9 {yaw:.3f} 0.0")
     frames += ["proof 15", "shot 15"]
     frames += ["walk 20 70", "proof 75", "shot 75"]

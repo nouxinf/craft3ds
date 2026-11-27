@@ -259,15 +259,20 @@ impl Player {
         .normalized()
     }
 
-    pub fn damage(&mut self, amount: f32) {
-        if self.mode == GameMode::Creative || self.dead {
-            return;
+    /// Apply damage and report whether it landed. Creative players and a player
+    /// still flashing from the previous hit ignore it; the caller uses the
+    /// answer to decide knockback, so mobs cannot shove a player they cannot
+    /// hurt (which looked like the world moving on its own).
+    pub fn damage(&mut self, amount: f32) -> bool {
+        if self.mode == GameMode::Creative || self.dead || self.hurt_time > 0.0 {
+            return false;
         }
         self.health = (self.health - amount).max(0.0);
         self.hurt_time = 0.35;
         if self.health <= 0.0 {
             self.dead = true;
         }
+        true
     }
 
     pub fn heal(&mut self, amount: f32) {

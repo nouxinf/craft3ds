@@ -6,7 +6,7 @@
 use crate::blocks::{self, b};
 use crate::items::{self, Inventory, ItemKind, Stack, INVENTORY_SLOTS};
 use crate::light;
-use crate::math::{floor_i, v3, Vec3};
+use crate::math::{floor_i, v3, Aabb, Vec3};
 use crate::rng::Rng;
 use crate::sim::{self, Entity, GameMode, MobKind, Player, RayHit};
 use crate::world::{Chunk, ChunkPos, World, CHUNK_H, SEA_LEVEL};
@@ -288,8 +288,11 @@ impl Game {
             }
             if e.attack_hit && !self.player.dead {
                 let dmg = e.kind.attack();
-                if dmg > 0.0 {
-                    self.player.damage(dmg);
+                // Only a hit that actually lands knocks the player around: a
+                // creative player, or one still flashing from the previous hit,
+                // was being shoved with no damage taken, which read as the game
+                // moving the camera on its own.
+                if dmg > 0.0 && self.player.damage(dmg) {
                     self.player.body.vel.y = 4.0;
                     let push = e.body.pos.sub(player_pos).normalized();
                     self.player.body.vel.x += push.x * 4.0;
@@ -329,12 +332,17 @@ impl Game {
         // Lift to the first height where the whole body fits, not just the
         // feet: a save made in an older world can leave the camera inside a
         // hillside, where looking around hits the block it is embedded in and
-        // walking is blocked.
-        let y0 = floor_i(p.y);
-        let top = (y0 + 48).min(CHUNK_H as i32);
-        for y in y0..top {
-            if self.body_fits_at(p.x, y as f32 + 0.01, p.z) {
-                self.player.body.pos.y = y as f32 + 0.01;
+        // walking is blocked. The scan is fine-grained and stops at the first
+        // free spot, so a body that is only a fraction of a block inside is
+        // nudged out instead of being thrown a whole block into the air (which
+        // made an idle player rise and fall forever).
+        let step = 1.0 / 16.0;
+        let mut y = p.y;
+        let ceiling = (p.y + 3.0).min(CHUNK_H as f32);
+        while y < ceiling {
+            y += step;
+            if self.body_fits_at(p.x, y, p.z) {
+                self.player.body.pos.y = y;
                 self.player.body.vel.y = 0.0;
                 return;
             }
@@ -342,20 +350,25 @@ impl Game {
     }
 
     /// Whether the player's feet-to-head box at `p` is free of solid blocks.
+    ///
+    /// This tests the real box rather than the blocks its feet happen to sit in:
+    /// a body resting on a block top lands a float's breadth inside it, and
+    /// calling that "stuck" lifted the player a whole block on every landing.
     fn body_fits_at(&self, px: f32, py: f32, pz: f32) -> bool {
+        const TOL: f32 = 1e-3;
         let hw = self.player.body.width * 0.5;
         for (ox, oz) in [(-hw, -hw), (hw, -hw), (-hw, hw), (hw, hw)] {
             let (bx, bz) = (floor_i(px + ox), floor_i(pz + oz));
             if !self.world.is_loaded(bx, bz) {
                 return false;
             }
-            for dy in 0..2 {
-                if blocks::def(self.world.get_block(bx, floor_i(py) + dy, bz)).solid {
-                    return false;
-                }
-            }
         }
-        true
+        let body = Aabb::entity(
+            v3(px, py + TOL, pz),
+            self.player.body.width,
+            self.player.body.height - 2.0 * TOL,
+        );
+        !sim::collides(&self.world, body)
     }
 
     /// One step of the dig action at the crosshair, for callers that have no
@@ -1005,6 +1018,50 @@ mod tests {
             g.inventory.held().count,
             5,
             "a refused placement consumed a block"
+        );
+    }
+
+    #[test]
+    fn resting_on_a_block_top_is_not_stuck() {
+        let mut g = Game::new(1);
+        let y = g.world.surface_y(8, 8).expect("surface") as f32 + 1.0;
+        // A bisected landing leaves the feet a hair inside the block below; that
+        // must not count as embedded, or the player is lifted every frame.
+        g.player.body.pos = v3(8.5, y - 1e-4, 8.5);
+        g.player.body.vel = Vec3::ZERO;
+        g.unstick_player();
+        assert!(
+            (g.player.body.pos.y - (y - 1e-4)).abs() < 1e-6,
+            "lifted a resting player to {}",
+            g.player.body.pos.y
+        );
+    }
+
+    #[test]
+    fn a_hit_that_does_not_land_does_not_knock_the_player() {
+        let mut g = Game::new(1);
+        let y = g.world.spawn_y(8, 8).unwrap_or(70) as f32 + 0.1;
+        g.player.body.pos = v3(8.0, y, 8.0);
+        g.player.body.vel = Vec3::ZERO;
+        g.player.mode = GameMode::Creative;
+        let mut rng = Rng::new(3);
+        let mut zombie = Entity::new(MobKind::Zombie, v3(9.0, y, 8.0), &mut rng);
+        zombie.attack_cooldown = 0.0;
+        zombie.attack_hit = true;
+        g.entities.push(zombie);
+        let before = g.player.body.vel;
+        g.tick(&Input::default());
+        // Gravity still pulls (that is the body falling), but a hit that does
+        // not land must not shove the player sideways or bounce them upward.
+        assert_eq!(
+            (g.player.body.vel.x, g.player.body.vel.z),
+            (before.x, before.z),
+            "creative player was shoved sideways by a mob"
+        );
+        assert!(
+            g.player.body.vel.y < 0.5,
+            "creative player was bounced upward by a mob: {}",
+            g.player.body.vel.y
         );
     }
 

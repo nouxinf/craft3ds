@@ -51,6 +51,9 @@ enum ScriptCmd {
     Shot { frame: u32 },
     Check { frame: u32, x: i32, y: i32, z: i32 },
     Proof { frame: u32 },
+    /// Put the player where a new session starts, so a test does not inherit
+    /// whatever hillside the last session happened to end on.
+    Spawn { frame: u32 },
     Done { frame: u32 },
 }
 
@@ -116,6 +119,7 @@ fn load_script() -> Vec<ScriptCmd> {
                 y,
                 z: it.next().and_then(|v| v.parse().ok()).unwrap_or(0.0),
             }),
+            ("spawn", Some(f), _, _) => out.push(ScriptCmd::Spawn { frame: f as u32 }),
             ("proof", Some(f), _, _) => out.push(ScriptCmd::Proof { frame: f as u32 }),
             _ => {}
         }
@@ -184,6 +188,11 @@ struct App {
     /// emulator click can be told apart from the game ignoring it.
     last_touch: Option<(u32, f32, f32)>,
     keys: KeyPad,
+    /// Raw circle-pad reading and the movement it produced, recorded so a drift
+    /// with nothing pressed can be attributed to the pad or to the physics.
+    pad_raw: (i16, i16),
+    in_fwd: f32,
+    in_str: f32,
     diag_timer: u32,
     gen_ms: u64,
     mesh_ms: u64,
@@ -272,6 +281,9 @@ impl App {
             autosave: 0.0,
             touch_latch: false,
             last_touch: None,
+            pad_raw: (0, 0),
+            in_fwd: 0.0,
+            in_str: 0.0,
             keys: KeyPad::empty(),
             diag_timer: 0,
             gen_ms: 0,
@@ -363,6 +375,9 @@ impl App {
                 ScriptCmd::Aim { frame, yaw, pitch } if frame == self.frames => {
                     self.game.player.yaw = yaw;
                     self.game.player.pitch = pitch;
+                }
+                ScriptCmd::Spawn { frame } if frame == self.frames => {
+                    self.game.respawn();
                 }
                 ScriptCmd::At { frame, x, y, z } if frame == self.frames => {
                     let body = &mut self.game.player.body;
@@ -523,7 +538,7 @@ impl App {
                 .map(|h| format!("{:.2}", (h.x as f32 - eye.x) * d.x + (h.y as f32 - eye.y) * d.y + (h.z as f32 - eye.z) * d.z))
                 .unwrap_or_else(|| "none".to_string());
             let mut stats_line = format!(
-                "fps {} sections {} drawn {} tris {} linear_kb {} chunks {} dirty {} gen_ms {} mesh_ms {} tick_ms {} draw_ms {} frame_ms {} rebuilds {} fail {} use {} {} {} bk {} pl {} | pos {:.1} {:.1} {:.1} eye {:?} dir {:.2} {:.2} {:.2} sky {} light {} ground {} seed {} col {} hit {} | {}",
+                "fps {} sections {} drawn {} tris {} linear_kb {} chunks {} dirty {} gen_ms {} mesh_ms {} tick_ms {} draw_ms {} frame_ms {} rebuilds {} fail {} use {} {} {} bk {} pl {} | pos {:.1} {:.1} {:.1} eye {:?} dir {:.2} {:.2} {:.2} sky {} light {} ground {} seed {} col {} hit {} hp {:.0} dead {} pad {} {} in {:.2} {:.2} vel {:.2} {:.2} {:.2} | {}",
                 self.fps as i32,
                 self.sections.len(),
                 st.sections,
@@ -558,6 +573,15 @@ impl App {
                 self.game.seed,
                 column,
                 hit,
+                self.game.player.health,
+                self.game.player.dead,
+                self.pad_raw.0,
+                self.pad_raw.1,
+                self.in_fwd,
+                self.in_str,
+                self.game.player.body.vel.x,
+                self.game.player.body.vel.y,
+                self.game.player.body.vel.z,
                 self.gfx.info,
             );
             stats_line.push_str(&format!(
@@ -728,6 +752,7 @@ impl App {
         };
         self.touch_dig = self.touch_dig.saturating_sub(1);
         self.touch_place = self.touch_place.saturating_sub(1);
+        self.pad_raw = (cx, cy);
         let mut input = Input {
             forward: -norm(cy),
             strafe: norm(cx),
@@ -766,6 +791,8 @@ impl App {
             input.forward = 1.0;
             input.jump = true;
         }
+        self.in_fwd = input.forward;
+        self.in_str = input.strafe;
         input
     }
 
@@ -1009,12 +1036,10 @@ impl App {
             if dist2 > (far + 20.0) * (far + 20.0) {
                 continue;
             }
-            // Sections entirely below the ground the camera stands on are cave
-            // interiors that the surface hides anyway: skipping them keeps the
-            // per-frame vertex budget for what can actually be seen.
-            if origin[1] + 16.0 < eye.y - 8.0 {
-                continue;
-            }
+            // Every section in range goes through the depth buffer. An earlier
+            // version skipped sections well below the camera as "hidden by the
+            // surface", which tore holes in every hill, cliff and dug-out pit:
+            // the surface only hides them when the ground is flat.
             // Section centre behind the camera and out of range: skip.
             if dx * dir.x + dy * dir.y + dz * dir.z < -20.0 {
                 continue;
@@ -1047,9 +1072,6 @@ impl App {
                 origin[1] + 8.0 - eye.y,
                 origin[2] + 8.0 - eye.z,
             );
-            if origin[1] + 16.0 < eye.y - 8.0 {
-                continue;
-            }
             // Cutout plants are only worth drawing near the camera: a distant
             // section's cross quads cost hundreds of vertices to cover a few
             // pixels.

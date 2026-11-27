@@ -505,17 +505,21 @@ impl Gfx {
             // Terrain and interface share this arena. A frame of projected
             // terrain is over a megabyte (127k vertices at 20 bytes), so a
             // quarter-megabyte buffer silently dropped every section.
-            let dyn_cap = 4 * 1024 * 1024;
+            // The interface needs a few hundred kilobytes even on a busy frame.
+            // Four megabytes left the linear heap (about six on the original
+            // 3DS) with almost nothing for terrain, so sections failed to
+            // upload and the world had holes in it.
+            let dyn_cap = 1024 * 1024;
             let dyn_buf = ctru::linearAlloc(dyn_cap) as *mut u8;
             assert!(!dyn_buf.is_null(), "failed to allocate the UI vertex buffer");
             // Interface geometry gets its own arena so terrain can never crowd
             // the HUD out of the shared one.
-            let ui_cap = 1024 * 1024;
+            let ui_cap = 512 * 1024;
             let ui_buf = ctru::linearAlloc(ui_cap) as *mut u8;
             assert!(!ui_buf.is_null(), "failed to allocate the interface buffer");
             // CPU-projected terrain vertices land here; one megabyte holds about
             // 43k vertices, and larger sections are drawn in chunks.
-            let proj_cap = 1024 * 1024;
+            let proj_cap = 256 * 1024;
             let proj_buf = ctru::linearAlloc(proj_cap) as *mut u8;
             assert!(!proj_buf.is_null(), "failed to allocate the terrain buffer");
 
