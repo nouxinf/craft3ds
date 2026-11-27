@@ -1,0 +1,310 @@
+"""Drive one scripted play session on the emulator and check the result.
+
+The game reads `script.txt` from its save directory and appends one line per
+`proof` command to `proof.txt`; `shot` dumps that frame's framebuffers as
+`top<frame>.raw` / `bot<frame>.raw`. This driver writes the script, launches
+the hidden emulator, waits for the `done` marker, then runs a second session
+that reloads the saved world and checks the edited cells.
+
+usage: python tools/playtest.py [--keep-world]
+"""
+
+import os
+import re
+import struct
+import subprocess
+import sys
+import time
+
+SD = os.path.join(os.environ["APPDATA"], "Azahar", "sdmc", "3ds", "craft3ds")
+WORLD = os.path.join(SD, "world.bin")
+BACKUP = os.path.join(SD, "world.bin.playtest-backup")
+MARKER = BACKUP + ".marker"
+EXE = os.path.abspath(
+    os.path.join("target", "armv6k-nintendo-3ds", "release", "craft3ds.3dsx")
+)
+STONE = 1
+AIR = 0
+
+
+def kill_emulator():
+    subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            "Get-Process azahar -ErrorAction SilentlyContinue | Stop-Process -Force",
+        ],
+        capture_output=True,
+    )
+
+
+def write(path, text):
+    with open(path, "w", newline="\n") as f:
+        f.write(text)
+
+
+def launch(script, marker, timeout=300.0):
+    write(os.path.join(SD, "script.txt"), script)
+    kill_emulator()
+    time.sleep(0.5)
+    if not os.path.exists(EXE):
+        raise SystemExit("no release .3dsx: run bash ./x.sh release")
+    # The same hidden launch as `x.sh emu`, without needing cygpath on PATH.
+    subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            "Start-Process -FilePath 'C:\\Program Files\\azahar\\azahar.exe' "
+            f"-ArgumentList '{EXE}' -WindowStyle Hidden",
+        ],
+        check=True,
+    )
+    proof = os.path.join(SD, "proof.txt")
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if os.path.exists(proof):
+            text = open(proof, errors="replace").read()
+            if marker in text:
+                # Screenshots are written at the start of the frame after the one
+                # they capture (that is the only point where the GPU is known to
+                # have finished), so let a few frames pass before killing.
+                time.sleep(1.0)
+                kill_emulator()
+                return text
+        time.sleep(0.5)
+    kill_emulator()
+    try:
+        tail = open(proof, errors="replace").read()[-2000:]
+    except OSError:
+        tail = "(no proof.txt)"
+    raise SystemExit(f"timed out waiting for {marker!r}; proof so far:\n{tail}")
+
+
+def save_pos():
+    """Player position and yaw at the start, read from the save file header."""
+    try:
+        data = open(WORLD, "rb").read()
+    except OSError:
+        return None
+    if len(data) < 40 or data[:4] != b"C3DS":
+        return None
+    o = 5 + 8 + 4 + 12
+    x, y, z, yaw, _pitch = struct.unpack("<fffff", data[o : o + 20])
+    return x, y, z, yaw
+
+
+def parse_proofs(text):
+    out = {}
+    for line in text.splitlines():
+        if not line.startswith("frame "):
+            continue
+        fields = {"inv": {}}
+        for key in ("slot", "item", "count", "broken", "placed", "mobs", "killed"):
+            m = re.search(rf" {key} (-?\d+)", line)
+            fields[key] = int(m.group(1)) if m else None
+        m = re.search(r" pos (-?[\d.]+) (-?[\d.]+) (-?[\d.]+)", line)
+        fields["pos"] = tuple(float(v) for v in m.groups()) if m else None
+        m = re.search(r" placed_at (-?\d+) (-?\d+) (-?\d+) (\d+)", line)
+        fields["placed_at"] = tuple(int(v) for v in m.groups()) if m else None
+        m = re.search(r" broken_at (-?\d+) (-?\d+) (-?\d+) (\d+)", line)
+        fields["broken_at"] = tuple(int(v) for v in m.groups()) if m else None
+        m = re.search(
+            r" track (\d+) (\w+) (-?[\d.]+) (-?[\d.]+) (-?[\d.]+) hp ([\d.]+)/([\d.]+)",
+            line,
+        )
+        fields["track"] = (
+            (int(m.group(1)), m.group(2), float(m.group(3)), float(m.group(4)),
+             float(m.group(5)), float(m.group(6)), float(m.group(7)))
+            if m
+            else None
+        )
+        m = re.search(
+            r" nearest (\w+) (-?[\d.]+) (-?[\d.]+) (-?[\d.]+) hp ([\d.]+)/([\d.]+)", line
+        )
+        fields["nearest"] = (
+            (m.group(1), float(m.group(2)), float(m.group(3)), float(m.group(4)),
+             float(m.group(5)), float(m.group(6)))
+            if m
+            else None
+        )
+        for i, item, count in re.findall(r" (\d+):(\d+)x(\d+)", line):
+            fields["inv"][int(i)] = (int(item), int(count))
+        out[int(line.split()[1])] = fields
+    return out
+
+
+def checks(text):
+    out = []
+    for line in text.splitlines():
+        if line.startswith("check "):
+            _, x, y, z, block = line.split()
+            out.append((int(x), int(y), int(z), int(block)))
+    return out
+
+
+def phase_one(player):
+    frames = ["mode 5 0"]
+    if player:
+        x, y, z, yaw = player
+        frames.append(f"at 8 {x:.2f} {y:.2f} {z:.2f}")
+        frames.append(f"aim 9 {yaw:.3f} 0.0")
+    frames += ["proof 15", "shot 15"]
+    frames += ["walk 20 70", "proof 75", "shot 75"]
+    # Pick the second hotbar slot through the touch layout, then stock it.
+    frames += ["tap 80 110 44", f"give 82 {STONE} 8"]
+    # Three placement attempts at different pitches; one must land.
+    for aim, use, proof in [
+        ("-0.35 -0.55", 90, 95),
+        ("0.50 -0.60", 104, 109),
+        ("0.00 -0.75", 118, 123),
+    ]:
+        frames += [f"aim {use - 4} {aim}", f"use {use} {use}", f"proof {proof}", f"shot {proof}"]
+    # Pickaxe in slot 0, then mine the block underfoot.
+    frames += ["tap 128 57 44", "aim 132 0.00 -1.50", "attack 136 196", "proof 200", "shot 200"]
+    # Back to the stone stack: the HUD label and count must change.
+    frames += ["tap 205 110 44", "proof 210", "shot 210"]
+    # Creative makes the fight safe; attacking works in either mode.
+    frames += ["mode 215 1"]
+    for f in range(225, 556, 6):
+        frames.append(f"stalk {f}")
+    frames += [
+        "attack 225 555",
+        "proof 300",
+        "shot 300",
+        "proof 400",
+        "proof 500",
+        "shot 500",
+        "save 565",
+        "proof 570",
+        "shot 570",
+        "done 575",
+    ]
+    text = "\n".join(frames) + "\n"
+    write(os.path.join(SD, "script.txt"), text)
+    return text
+
+
+def main():
+    keep_world = "--keep-world" in sys.argv
+    os.makedirs(SD, exist_ok=True)
+    for name in os.listdir(SD):
+        if re.fullmatch(r"(top|bot)\d+\.raw", name) or name == "proof.txt":
+            os.remove(os.path.join(SD, name))
+    if os.path.exists(WORLD):
+        with open(BACKUP, "wb") as f:
+            f.write(open(WORLD, "rb").read())
+        write(MARKER, "1")
+
+    player = save_pos()
+    text = launch(phase_one(player), "done 575")
+    p1 = parse_proofs(text)
+    print("phase 1 proof:")
+    print(text.rstrip())
+
+    placed = [(f, p1[f]["placed_at"]) for f in (95, 109, 123) if p1.get(f, {}).get("placed_at")]
+    if not placed:
+        raise SystemExit("no placement succeeded: see proof above")
+    placed_frame, placed_cell = placed[0]
+    broken = p1[200]["broken_at"]
+    if not broken:
+        raise SystemExit("no block was mined: see proof above")
+
+    # Phase two: reload the saved world and read the edited cells back.
+    script2 = "\n".join(
+        [
+            f"check 10 {placed_cell[0]} {placed_cell[1]} {placed_cell[2]}",
+            f"check 14 {broken[0]} {broken[1]} {broken[2]}",
+            "proof 20",
+            "shot 20",
+            "done 24",
+        ]
+    ) + "\n"
+    text2 = launch(script2, "done 24")
+    p2 = parse_proofs(text2)
+    got = checks(text2)
+    print("phase 2 proof:")
+    print(text2.rstrip())
+
+    failures = []
+
+    def want(ok, what):
+        print(("PASS  " if ok else "FAIL  ") + what)
+        if not ok:
+            failures.append(what)
+
+    a, b = p1[15]["pos"], p1[75]["pos"]
+    moved = ((a[0] - b[0]) ** 2 + (a[2] - b[2]) ** 2) ** 0.5
+    want(moved > 0.5, f"walked forward ({moved:.2f} blocks)")
+
+    want(placed_cell is not None, f"block placed at {placed_cell[:3]} (frame {placed_frame})")
+    want(p1[123]["inv"].get(1, (0, 0))[1] < 8, f"stone stack consumed ({p1[123]['inv'].get(1)})")
+    want(p1[200]["placed"] >= 1, f"place count {p1[200]['placed']}")
+
+    before = sum(c for i, (_, c) in p1[123]["inv"].items() if i in (2, 3))
+    after = sum(c for i, (_, c) in p1[200]["inv"].items() if i in (2, 3))
+    want(
+        p1[200]["broken"] > p1[123]["broken"],
+        f"break count {p1[123]['broken']} -> {p1[200]['broken']}",
+    )
+    want(after > before, f"mined drops in inventory (dirt+cobble {before} -> {after})")
+
+    want(p1[200]["slot"] == 0, f"slot after tap {p1[200]['slot']}")
+    want(p1[210]["slot"] == 1, f"slot switched to {p1[210]['slot']}")
+    want(p1[210]["item"] == STONE, f"held item {p1[210]['item']} is stone")
+
+    want(p1[300]["mobs"] > 0, f"mobs present ({p1[300]['mobs']})")
+    tracks = [(f, p1[f]["track"]) for f in sorted(p1) if p1[f].get("track")]
+    best = (0.0, None)
+    for i in range(len(tracks)):
+        for j in range(i + 1, len(tracks)):
+            (fa, ta), (fb, tb) = tracks[i], tracks[j]
+            if ta[0] != tb[0]:
+                continue
+            d = ((ta[2] - tb[2]) ** 2 + (ta[4] - tb[4]) ** 2) ** 0.5
+            if d > best[0]:
+                best = (d, f"mob {ta[0]} ({ta[1]}) moved {d:.2f} blocks, frames {fa} -> {fb}")
+    want(best[0] > 0.2, best[1] or "no mob was tracked across two proofs")
+    hurt = [
+        (f, p1[f]["nearest"])
+        for f in sorted(p1)
+        if p1[f].get("nearest") and p1[f]["nearest"][4] < p1[f]["nearest"][5]
+    ]
+    want(
+        bool(hurt),
+        f"a mob carries damage ({[(n[0], n[4], n[5]) for _, n in hurt][:3]})",
+    )
+    want(p1[500]["killed"] >= 1, f"mobs killed ({p1[500]['killed']})")
+
+    def cell(x, y, z):
+        for cx, cy, cz, block in got:
+            if (cx, cy, cz) == (x, y, z):
+                return block
+        return None
+
+    want(cell(*placed_cell[:3]) == STONE, "placed block survived reload")
+    want(cell(*broken[:3]) == AIR, "mined cell is air after reload")
+    want(p2[20]["inv"] == p1[570]["inv"], "inventory survived reload")
+    want(p2[20]["broken"] == p1[570]["broken"], "break count survived reload")
+    want(p2[20]["placed"] == p1[570]["placed"], "place count survived reload")
+
+    if not keep_world and os.path.exists(MARKER):
+        with open(BACKUP, "rb") as f:
+            data = f.read()
+        with open(WORLD, "wb") as f:
+            f.write(data)
+        os.remove(BACKUP)
+        os.remove(MARKER)
+        print("restored the pre-test world.bin")
+
+    dumps = sorted(n for n in os.listdir(SD) if re.fullmatch(r"(top|bot)\d+\.raw", n))
+    print("dumps:", ", ".join(dumps))
+    if failures:
+        print(f"\n{len(failures)} FAILURE(S)")
+        return 1
+    print("\nPLAYTEST PASSED")
+    return 0
+
+
+sys.exit(main())

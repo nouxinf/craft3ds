@@ -202,6 +202,8 @@ pub struct FrameStats {
     /// Diagnostics: whether the frame and the render target were accepted.
     pub frame_ok: bool,
     pub target_ok: bool,
+    /// Draws skipped because their vertex arena was full. Must stay 0.
+    pub dropped: u32,
 }
 
 /// Triangle used by the rendering self-test (see `mode.txt`).
@@ -256,6 +258,12 @@ pub struct Gfx {
     dyn_buf: *mut u8,
     dyn_cap: usize,
     dyn_used: usize,
+    /// Separate scratch for the interface. Sharing the world arena let a heavy
+    /// terrain frame exhaust it, after which every interface draw was silently
+    /// dropped and the HUD vanished (a clear-coloured bottom screen).
+    ui_buf: *mut u8,
+    ui_cap: usize,
+    ui_used: usize,
     pub stats: FrameStats,
     pub fog_start: f32,
     pub fog_end: f32,
@@ -428,6 +436,11 @@ impl Gfx {
             let dyn_cap = 4 * 1024 * 1024;
             let dyn_buf = ctru::linearAlloc(dyn_cap) as *mut u8;
             assert!(!dyn_buf.is_null(), "failed to allocate the UI vertex buffer");
+            // Interface geometry gets its own arena so terrain can never crowd
+            // the HUD out of the shared one.
+            let ui_cap = 1024 * 1024;
+            let ui_buf = ctru::linearAlloc(ui_cap) as *mut u8;
+            assert!(!ui_buf.is_null(), "failed to allocate the interface buffer");
             // CPU-projected terrain vertices land here; one megabyte holds about
             // 43k vertices, and larger sections are drawn in chunks.
             let proj_cap = 1024 * 1024;
@@ -537,6 +550,9 @@ impl Gfx {
                 dyn_buf,
                 dyn_cap,
                 dyn_used: 0,
+                ui_buf,
+                ui_cap,
+                ui_used: 0,
                 stats: FrameStats::default(),
                 fog_start: 56.0,
                 fog_end: 84.0,
@@ -565,6 +581,7 @@ impl Gfx {
         // never reuse the memory of an earlier one: it would overwrite the
         // vertices the earlier draw is going to read.
         self.dyn_used = 0;
+        self.ui_used = 0;
         unsafe {
             self.clear_top = clear_top;
             self.clear_bottom = clear_bottom;
@@ -995,11 +1012,12 @@ impl Gfx {
             return;
         }
         let bytes = verts.len() * std::mem::size_of::<FlatVertex>();
-        if self.dyn_used + bytes > self.dyn_cap {
+        if self.ui_used + bytes > self.ui_cap {
+            self.stats.dropped += 1;
             return;
         }
         unsafe {
-            let dst = self.dyn_buf.add(self.dyn_used);
+            let dst = self.ui_buf.add(self.ui_used);
             std::ptr::copy_nonoverlapping(
                 verts.as_ptr() as *const u8,
                 dst,
@@ -1031,7 +1049,7 @@ impl Gfx {
             c3d::C3D_DrawArrays(ctru::GPU_TRIANGLES, 0, verts.len() as i32);
             self.stats.draws += 1;
             self.stats.triangles += (verts.len() / 3) as u32;
-            self.dyn_used += bytes;
+            self.ui_used += bytes;
         }
     }
 

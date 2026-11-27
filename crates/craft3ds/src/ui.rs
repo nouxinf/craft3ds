@@ -21,11 +21,10 @@ pub const GREEN: Color = [120, 220, 120, 255];
 pub const RED: Color = [230, 90, 90, 255];
 pub const YELLOW: Color = [240, 220, 100, 255];
 
-/// A deliberately empty tile in the atlas is not needed: solid fills sample one
-/// texel from the snow tile, which is white, and modulate it with the vertex
-/// colour.
 fn solid_uv() -> [f32; 2] {
-    // A mid-grey block tile, so filled panels stay readable behind white text.
+    // Fills are drawn texture-modulated, so the sampled texel must be pure
+    // white: sampling the grey stone tile crushed every dark panel colour to
+    // near-invisibility and washed out the rest.
     let t = tile::STONE as f32;
     let tx = (t % 16.0) * 16.0 + 8.0;
     let ty = (t / 16.0).floor() * 16.0 + 8.0;
@@ -35,27 +34,36 @@ fn solid_uv() -> [f32; 2] {
 
 #[derive(Default)]
 pub struct Painter {
-    /// Atlas-textured quads (panels, icons, hearts).
+    /// Untextured fills (panels, hearts, frames). They are drawn through the
+    /// plain colour pass: modulating by an atlas texel made every dark fill
+    /// nearly invisible and washed the rest out.
     pub verts: Vec<FlatVertex>,
+    /// Atlas-textured quads (icons, sprites).
+    pub tex_verts: Vec<FlatVertex>,
     /// Font-textured quads. Kept separate because a batch can only bind one
     /// texture, and text and shapes are interleaved all over the interface.
     pub font_verts: Vec<FlatVertex>,
     target_font: bool,
+    target_tex: bool,
 }
 
 impl Painter {
     pub fn new() -> Painter {
         Painter {
             verts: Vec::with_capacity(4096),
+            tex_verts: Vec::with_capacity(2048),
             font_verts: Vec::with_capacity(2048),
             target_font: false,
+            target_tex: false,
         }
     }
 
     pub fn clear(&mut self) {
         self.verts.clear();
+        self.tex_verts.clear();
         self.font_verts.clear();
         self.target_font = false;
+        self.target_tex = false;
     }
 
     /// Raw textured quad from atlas UV coordinates.
@@ -64,6 +72,8 @@ impl Painter {
         let p = |px: f32, py: f32, u: f32, v: f32| FlatVertex::new(px, py, u, v, color);
         let dst = if self.target_font {
             &mut self.font_verts
+        } else if self.target_tex {
+            &mut self.tex_verts
         } else {
             &mut self.verts
         };
@@ -96,7 +106,9 @@ impl Painter {
         let fy = 256.0 - ty - 16.0;
         let (u0, v0) = (tx / 256.0, (fy + 16.0) / 256.0);
         let (u1, v1) = ((tx + 16.0) / 256.0, fy / 256.0);
+        self.target_tex = true;
         self.quad(x, y, size, size, [u0, v0, u1, v1], color);
+        self.target_tex = false;
     }
 
     /// Draw one character. Returns the advance width.
@@ -183,15 +195,15 @@ pub fn recipe_rows(inv: &items::Inventory) -> Vec<RecipeRow> {
     out
 }
 
-/// Display name for a block or item id, with a friendly fallback.
-pub fn label(id: u16) -> &'static str {
+/// Display name for a block or item id, with a friendly fallback. Item ids use
+/// underscores internally; the screen must read "PICK STONE", not
+/// "PICK_STONE" (the font draws `_` as a chevron pair).
+pub fn label(id: u16) -> String {
     let n = items::name_of(id);
-    if n == "unknown" {
-        "?"
-    } else if n.is_empty() {
-        "?"
+    if n.is_empty() || n == "unknown" {
+        "?".to_string()
     } else {
-        n
+        n.replace('_', " ")
     }
 }
 

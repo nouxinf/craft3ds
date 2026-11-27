@@ -40,7 +40,18 @@ enum ScriptCmd {
     Aim { frame: u32, yaw: f32, pitch: f32 },
     At { frame: u32, x: f32, y: f32, z: f32 },
     Use { from: u32, to: u32 },
+    Walk { from: u32, to: u32 },
+    Attack { from: u32, to: u32 },
+    Give { frame: u32, item: u16, count: u8 },
+    Mode { frame: u32, creative: bool },
+    /// Stand next to the nearest mob and look at it, so a scripted fight does
+    /// not depend on where the wander AI happens to be.
+    Stalk { frame: u32 },
+    Save { frame: u32 },
+    Shot { frame: u32 },
+    Check { frame: u32, x: i32, y: i32, z: i32 },
     Proof { frame: u32 },
+    Done { frame: u32 },
 }
 
 fn load_script() -> Vec<ScriptCmd> {
@@ -72,6 +83,33 @@ fn load_script() -> Vec<ScriptCmd> {
                 from: from as u32,
                 to: to as u32,
             }),
+            ("walk", Some(from), Some(to), _) => out.push(ScriptCmd::Walk {
+                from: from as u32,
+                to: to as u32,
+            }),
+            ("attack", Some(from), Some(to), _) => out.push(ScriptCmd::Attack {
+                from: from as u32,
+                to: to as u32,
+            }),
+            ("give", Some(f), Some(item), Some(count)) => out.push(ScriptCmd::Give {
+                frame: f as u32,
+                item: item as u16,
+                count: count as u8,
+            }),
+            ("mode", Some(f), Some(m), _) => out.push(ScriptCmd::Mode {
+                frame: f as u32,
+                creative: m >= 0.5,
+            }),
+            ("stalk", Some(f), _, _) => out.push(ScriptCmd::Stalk { frame: f as u32 }),
+            ("save", Some(f), _, _) => out.push(ScriptCmd::Save { frame: f as u32 }),
+            ("shot", Some(f), _, _) => out.push(ScriptCmd::Shot { frame: f as u32 }),
+            ("check", Some(f), Some(x), Some(y)) => out.push(ScriptCmd::Check {
+                frame: f as u32,
+                x: x as i32,
+                y: y as i32,
+                z: it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            }),
+            ("done", Some(f), _, _) => out.push(ScriptCmd::Done { frame: f as u32 }),
             ("at", Some(f), Some(x), Some(y)) => out.push(ScriptCmd::At {
                 frame: f as u32,
                 x,
@@ -148,7 +186,12 @@ struct App {
     jump_tap: f32,
     script: Vec<ScriptCmd>,
     script_use: bool,
+    script_walk: bool,
+    script_attack: bool,
     script_use_frames: u32,
+    /// A dump that read the undrawn LCD buffer, to try again next frame.
+    retry_dump: Option<u32>,
+    dump_retries: u8,
 }
 
 impl App {
@@ -208,7 +251,11 @@ impl App {
             jump_tap: -10.0,
             script: load_script(),
             script_use: false,
+            script_walk: false,
+            script_attack: false,
             script_use_frames: 0,
+            retry_dump: None,
+            dump_retries: 0,
         }
     }
 
@@ -264,9 +311,11 @@ impl App {
             self.show_debug = !self.show_debug;
         }
 
-        // Scripted input: taps and aims fire on their frame; `use` holds the use
-        // action across a frame range.
+        // Scripted input: taps, aims and one-shot actions fire on their frame;
+        // `use`, `walk` and `attack` hold an input across a frame range.
         self.script_use = false;
+        self.script_walk = false;
+        self.script_attack = false;
         for i in 0..self.script.len() {
             match self.script[i] {
                 ScriptCmd::Tap { frame, x, y } if frame == self.frames => {
@@ -284,6 +333,51 @@ impl App {
                 ScriptCmd::Use { from, to } if self.frames >= from && self.frames <= to => {
                     self.script_use = true;
                     self.script_use_frames += 1;
+                }
+                ScriptCmd::Walk { from, to } if self.frames >= from && self.frames <= to => {
+                    self.script_walk = true;
+                }
+                ScriptCmd::Attack { from, to } if self.frames >= from && self.frames <= to => {
+                    self.script_attack = true;
+                }
+                ScriptCmd::Give { frame, item, count } if frame == self.frames => {
+                    self.game.creative_give(item, count);
+                }
+                ScriptCmd::Mode { frame, creative } if frame == self.frames => {
+                    self.game.player.mode = if creative {
+                        GameMode::Creative
+                    } else {
+                        GameMode::Survival
+                    };
+                    self.game.player.flying = creative;
+                }
+                ScriptCmd::Stalk { frame } if frame == self.frames => {
+                    let at = self.game.player.body.pos;
+                    let mut best: Option<([f32; 3], f32)> = None;
+                    for e in &self.game.entities {
+                        if !e.alive {
+                            continue;
+                        }
+                        let d = e.body.pos.sub(at).len();
+                        if best.map(|(_, bd)| d < bd).unwrap_or(true) {
+                            best = Some(([e.body.pos.x, e.body.pos.y, e.body.pos.z], d));
+                        }
+                    }
+                    if let Some((pos, _)) = best {
+                        self.game.player.body.pos = v3(pos[0] + 2.2, pos[1], pos[2]);
+                        self.game.player.body.vel = v3(0.0, 0.0, 0.0);
+                        let target = v3(pos[0], pos[1] + 0.9, pos[2]);
+                        let eye = self.game.player.eye();
+                        let d = target.sub(eye);
+                        let h = (d.x * d.x + d.z * d.z).sqrt();
+                        self.game.player.yaw = d.z.atan2(d.x);
+                        self.game.player.pitch = d.y.atan2(h);
+                    }
+                }
+                ScriptCmd::Save { frame } if frame == self.frames => {
+                    save_game(&self.game);
+                    self.game.dirty_save = false;
+                    self.game.message("World saved");
                 }
                 _ => {}
             }
@@ -312,15 +406,22 @@ impl App {
                 self.tick_accum = 0.0;
             }
         } else {
-            self.game.time_of_day = (self.game.time_of_day + dt * 20.0) % craft_core::game::DAY_TICKS;
+            self.game.time_of_day =
+                (self.game.time_of_day + dt / (craft_core::game::DAY_TICKS * TICK)).fract();
             self.game.update_daylight();
         }
 
         for i in 0..self.script.len() {
-            if let ScriptCmd::Proof { frame } = self.script[i] {
-                if frame == self.frames {
-                    self.write_proof();
+            match self.script[i] {
+                ScriptCmd::Proof { frame } if frame == self.frames => self.write_proof(),
+                ScriptCmd::Check { frame, x, y, z } if frame == self.frames => {
+                    let id = self.game.world.get_block(x, y, z);
+                    self.proof_append(&format!("check {x} {y} {z} {id}\n"));
                 }
+                ScriptCmd::Done { frame } if frame == self.frames => {
+                    self.proof_append(&format!("done {frame}\n"));
+                }
+                _ => {}
             }
         }
 
@@ -329,9 +430,32 @@ impl App {
             self.upload_dirty_meshes();
         }
         self.render();
-        if self.capture && matches!(self.frames, 60 | 180 | 360) {
-            dump_screen(sys::GFX_TOP, &format!("{SAVE_DIR}/top{}.raw", self.frames));
-            dump_screen(sys::GFX_BOTTOM, &format!("{SAVE_DIR}/bot{}.raw", self.frames));
+        let mut want_dump = self.capture && matches!(self.frames, 60 | 180 | 360);
+        // `shot` dumps any scripted frame, which is how a play session is
+        // captured where the action happened instead of at three fixed frames.
+        for i in 0..self.script.len() {
+            if let ScriptCmd::Shot { frame } = self.script[i] {
+                if frame == self.frames {
+                    want_dump = true;
+                }
+            }
+        }
+        // The display transfer rotates through two LCD buffers, and
+        // `gfxGetFramebuffer` can hand back the one that was never drawn (a flat
+        // clear colour). Retry on the next frame, which reads the other buffer.
+        if let Some(frame) = self.retry_dump.take() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            if dump_frame(frame) && self.dump_retries < 3 {
+                self.dump_retries += 1;
+                self.retry_dump = Some(frame);
+            }
+        }
+        if want_dump {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            self.dump_retries = 0;
+            if dump_frame(self.frames) {
+                self.retry_dump = Some(self.frames);
+            }
         }
 
         self.diag_timer += 1;
@@ -353,7 +477,7 @@ impl App {
             let hit = sim::raycast(&self.game.world, eye, d, 6.0)
                 .map(|h| format!("{:.2}", (h.x as f32 - eye.x) * d.x + (h.y as f32 - eye.y) * d.y + (h.z as f32 - eye.z) * d.z))
                 .unwrap_or_else(|| "none".to_string());
-            diag(&format!(
+            let mut stats_line = format!(
                 "fps {} sections {} drawn {} tris {} linear_kb {} chunks {} dirty {} gen_ms {} mesh_ms {} | pos {:.1} {:.1} {:.1} eye {:?} dir {:.2} {:.2} {:.2} sky {} light {} ground {} seed {} col {} hit {} | {}",
                 self.fps as i32,
                 self.sections.len(),
@@ -380,12 +504,13 @@ impl App {
                 column,
                 hit,
                 self.gfx.info,
-            ));
-            diag(&format!(
-                "proj verts {} drawn {} w3 {:.3} {:.3} {:.3} {:.3}",
+            );
+            stats_line.push_str(&format!(
+                " | proj verts {} drawn {} w3 {:.3} {:.3} {:.3} {:.3}",
                 st.proj_verts, st.proj_drawn,
                 self.gfx.pv_dbg()[3], self.gfx.pv_dbg()[7], self.gfx.pv_dbg()[11], self.gfx.pv_dbg()[15]
             ));
+            diag(&stats_line);
 
             let (mut fw, mut fh) = (0u16, 0u16);
             unsafe {
@@ -416,9 +541,34 @@ impl App {
         }
     }
 
+    fn proof_append(&self, line: &str) {
+        use std::io::Write;
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(format!("{SAVE_DIR}/proof.txt"))
+            .map(|mut f| {
+                let _ = f.write_all(line.as_bytes());
+            });
+    }
+
+    fn nearest_entity(&self) -> Option<&craft_core::sim::Entity> {
+        let p = self.game.player.body.pos;
+        self.game
+            .entities
+            .iter()
+            .filter(|e| e.alive)
+            .min_by(|a, b| {
+                let da = a.body.pos.sub(p).len();
+                let db = b.body.pos.sub(p).len();
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+    }
+
     /// Record what a headless run must prove, appending to `proof.txt`.
     fn write_proof(&self) {
         let held = self.game.inventory.held();
+        let p = self.game.player.body.pos;
         let screen = match self.screen {
             Screen::Play => "play",
             Screen::Craft => "craft",
@@ -426,8 +576,9 @@ impl App {
             Screen::Pause => "pause",
         };
         let mut line = format!(
-            "frame {} screen {} slot {} item {} count {} scroll {} broken {} placed {}",
+            "frame {} ticks {} screen {} slot {} item {} count {} scroll {} broken {} placed {}",
             self.frames,
+            self.game.stats.ticks,
             screen,
             self.game.inventory.selected,
             held.item,
@@ -437,11 +588,57 @@ impl App {
             self.game.stats.blocks_placed,
         );
         line.push_str(&format!(
-            " use_frames {} aim {:.2} {:.2}",
+            " use_frames {} aim {:.2} {:.2} pos {:.2} {:.2} {:.2} hp {:.1} ground {}",
             self.script_use_frames,
             self.game.player.yaw,
-            self.game.player.pitch
+            self.game.player.pitch,
+            p.x,
+            p.y,
+            p.z,
+            self.game.player.health,
+            self.game.player.on_ground,
         ));
+        // A dropped UI draw leaves the HUD missing, so every proof records it.
+        line.push_str(&format!(" ui_drops {}", self.gfx.stats.dropped));
+        line.push_str(&format!(" mode {}", match self.game.player.mode {
+            GameMode::Creative => "creative",
+            GameMode::Survival => "survival",
+        }));
+        line.push_str(&format!(" inv"));
+        for (i, s) in self.game.inventory.slots.iter().enumerate() {
+            if !s.is_empty() {
+                line.push_str(&format!(" {}:{}x{}", i, s.item, s.count));
+            }
+        }
+        line.push_str(&format!(
+            " mobs {} killed {} tod {:.4}",
+            self.game.entities.len(),
+            self.game.stats.mobs_killed,
+            self.game.time_of_day
+        ));
+        if let Some(e) = self.nearest_entity() {
+            line.push_str(&format!(
+                " nearest {} {:.1} {:.1} {:.1} hp {:.1}/{:.1}",
+                e.kind.name(),
+                e.body.pos.x,
+                e.body.pos.y,
+                e.body.pos.z,
+                e.health,
+                e.kind.health()
+            ));
+        }
+        if let Some(e) = self.game.entities.iter().filter(|e| e.alive).min_by_key(|e| e.id) {
+            line.push_str(&format!(
+                " track {} {} {:.1} {:.1} {:.1} hp {:.1}/{:.1}",
+                e.id,
+                e.kind.name(),
+                e.body.pos.x,
+                e.body.pos.y,
+                e.body.pos.z,
+                e.health,
+                e.kind.health()
+            ));
+        }
         if let Some((x, y, z, id)) = self.game.last_placed {
             line.push_str(&format!(" placed_at {x} {y} {z} {id}"));
         }
@@ -452,14 +649,7 @@ impl App {
             line.push_str(&format!(" broken_at {x} {y} {z} {id}"));
         }
         line.push('\n');
-        use std::io::Write;
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(format!("{SAVE_DIR}/proof.txt"))
-            .map(|mut f| {
-                let _ = f.write_all(line.as_bytes());
-            });
+        self.proof_append(&line);
     }
 
     fn read_input(&mut self, hid: &Hid, keys: KeyPad) -> Input {
@@ -508,6 +698,12 @@ impl App {
             input.use_item = keys.contains(KeyPad::B);
         }
         input.use_item |= self.script_use;
+        input.attack |= self.script_attack;
+        if self.script_walk {
+            // Hop while walking so a one-block step does not stop the session.
+            input.forward = 1.0;
+            input.jump = true;
+        }
         input
     }
 
@@ -951,12 +1147,26 @@ impl App {
         let w = gfx::BOTTOM_W as f32;
         p.solid(0.0, 0.0, w, 18.0, PANEL);
         p.text("CRAFT3DS", 6.0, 5.0, 1.0, WHITE);
-        let hour = (self.game.time_of_day / 1000.0) as i32;
+        // The held item, spelled out. The hotbar's selected-slot tint is nearly
+        // invisible against this panel shade, so this line is what shows a slot
+        // switch at a glance.
+        let held = self.game.inventory.held();
+        let held_text = if held.is_empty() {
+            "EMPTY".to_string()
+        } else {
+            format!("{} {}", ui::label(held.item), held.count)
+        };
+        p.text(&held_text, 70.0, 5.0, 1.0, [200, 200, 210, 255]);
+        // `time_of_day` is a 0..1 fraction of a day, not ticks: dividing it by
+        // 1000 (as an earlier version did) pinned the clock at 00:00 forever.
+        let hours = self.game.time_of_day * 24.0;
+        let (hh, mm) = ((hours as i32) % 24, (hours.fract() * 60.0) as i32);
         p.text(
             &format!(
-                "{}  {:02}:00",
+                "{}  {:02}:{:02}",
                 if self.game.is_night() { "NIGHT" } else { "DAY" },
-                hour % 24
+                hh,
+                mm
             ),
             w - 78.0,
             5.0,
@@ -979,7 +1189,7 @@ impl App {
             if !s.is_empty() {
                 p.icon(s.item, x + 4.0, y + 7.0, 22.0, WHITE);
                 p.text(&format!("{}", s.count), x + 30.0, y + 7.0, 1.0, WHITE);
-                p.text(ui::label(s.item), x + 4.0, y + 30.0, 1.0, [195, 195, 205, 255]);
+                p.text(&ui::label(s.item), x + 4.0, y + 30.0, 1.0, [195, 195, 205, 255]);
             }
         }
 
@@ -1035,7 +1245,7 @@ impl App {
             let dim = if row.craftable { WHITE } else { [110, 110, 125, 255] };
             p.solid(4.0, ry, w - 12.0, 30.0, if row.craftable { PANEL_LIGHT } else { PANEL });
             p.icon(row.result, 8.0, ry + 3.0, 24.0, dim);
-            p.text(ui::label(row.result), 38.0, ry + 4.0, 1.0, dim);
+            p.text(&ui::label(row.result), 38.0, ry + 4.0, 1.0, dim);
             p.text(&self.requirements(row.index), 38.0, ry + 15.0, 1.0, [175, 175, 190, 255]);
             p.text(&format!("x{}", row.count), w - 34.0, ry + 10.0, 1.0, dim);
         }
@@ -1131,6 +1341,7 @@ impl App {
         // exactly, while a textured fill sampled the bound atlas instead.
         self.gfx.flat_begin(&m);
         self.gfx.draw_flat(&p.verts, 0, false);
+        self.gfx.draw_flat(&p.tex_verts, 0, false);
         self.gfx.draw_flat(&p.font_verts, 1, false);
     }
 
@@ -1138,6 +1349,7 @@ impl App {
         let m = ortho(gfx::BOTTOM_W as f32, gfx::BOTTOM_H as f32);
         self.gfx.flat_begin(&m);
         self.gfx.draw_flat(&p.verts, 0, false);
+        self.gfx.draw_flat(&p.tex_verts, 0, false);
         self.gfx.draw_flat(&p.font_verts, 1, false);
     }
 
@@ -1420,26 +1632,39 @@ fn ortho(w: f32, h: f32) -> c3d::C3D_Mtx {
     gfx::ui_ortho(w, h)
 }
 
+/// Dump both screens for `frame`. Returns true when a dump came back as one flat
+/// colour (the undrawn LCD buffer), so the caller can try again next frame.
+fn dump_frame(frame: u32) -> bool {
+    let top = dump_screen(sys::GFX_TOP, &format!("{SAVE_DIR}/top{frame}.raw"));
+    let bot = dump_screen(sys::GFX_BOTTOM, &format!("{SAVE_DIR}/bot{frame}.raw"));
+    top || bot
+}
+
 /// Write one LCD framebuffer to the SD card as `u16 width, u16 height, u8
-/// format, pixels`. The dump is in the LCD's native 24-bit BGR order and is
-/// stored rotated, exactly as the display transfer reads it.
-fn dump_screen(screen: u8, path: &str) {
+/// format, pixels`, in the LCD's native BGR order and rotated exactly as the
+/// display scans it out. `tools/raw2png.py` transposes it back. Returns true if
+/// the picture is a single flat colour, which means this was the buffer the
+/// display transfer had not filled yet.
+fn dump_screen(screen: u8, path: &str) -> bool {
     unsafe {
         let mut w = 0u16;
         let mut h = 0u16;
         let fb = sys::gfxGetFramebuffer(screen, sys::GFX_LEFT, &mut w, &mut h);
         let fmt = sys::gfxGetScreenFormat(screen);
         if fb.is_null() || fmt != sys::GSP_BGR8_OES {
-            return;
+            return true;
         }
         let len = w as usize * h as usize * 3;
         let data = std::slice::from_raw_parts(fb as *const u8, len);
+        let first = data[0];
+        let flat = data.iter().step_by(1013).all(|b| *b == first);
         let mut out = Vec::with_capacity(len + 5);
         out.extend_from_slice(&w.to_le_bytes());
         out.extend_from_slice(&h.to_le_bytes());
         out.push(fmt as u8);
         out.extend_from_slice(data);
         let _ = std::fs::write(path, out);
+        flat
     }
 }
 
