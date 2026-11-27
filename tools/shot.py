@@ -1,8 +1,8 @@
 """Wait for the emulator's framebuffer dumps and convert them for viewing.
 
 The game writes top60.raw / bot60.raw into its save directory once per run.
-Rotating by 270 degrees matches the display: the render path rotates the
-picture by 180 degrees to compensate the framebuffer orientation.
+The LCD framebuffer is stored rotated with row 0 at the panel's bottom edge,
+so transposing it is exactly the picture the player sees.
 """
 
 import os
@@ -36,7 +36,7 @@ def main():
         src = os.path.join(D, n + "60.raw")
         dst = f"shot_{n}.png"
         r = subprocess.run(
-            [sys.executable, "tools/raw2png.py", src, dst, "270"],
+            [sys.executable, "tools/raw2png.py", src, dst, "transpose"],
             capture_output=True,
             text=True,
         )

@@ -1,10 +1,11 @@
 """Convert a framebuffer dump written by craft3ds (`capture.txt`) into a PNG.
 
 The dump is `u16 width, u16 height, u8 format, pixels` in the LCD's native
-24-bit BGR order, stored rotated the way the GPU writes it. Rotation turns it
-into the landscape image the player sees.
+24-bit BGR order, stored rotated the way the GPU writes it: the panel's row 0
+sits along its bottom edge, so transposing the buffer is exactly the picture
+the player sees. Rotating it instead mirrors one axis.
 
-usage: raw2png.py <in.raw> <out.png> [rotation-degrees]
+usage: raw2png.py <in.raw> <out.png> [transpose|rotation-degrees]
 """
 
 import struct
@@ -18,7 +19,7 @@ def main():
         print(__doc__, file=sys.stderr)
         return 2
     src, dst = sys.argv[1], sys.argv[2]
-    rot = int(sys.argv[3]) if len(sys.argv) > 3 else 270
+    rot = sys.argv[3] if len(sys.argv) > 3 else "transpose"
     data = open(src, "rb").read()
     if len(data) < 5:
         print(f"{src}: truncated", file=sys.stderr)
@@ -32,8 +33,10 @@ def main():
         print(f"{src}: {len(pixels)} pixel bytes, want {w * h * 3}", file=sys.stderr)
         return 1
     img = Image.frombytes("RGB", (w, h), pixels, "raw", "BGR")
-    if rot % 360:
-        img = img.rotate(rot, expand=True)
+    if rot in ("t", "transpose"):
+        img = img.transpose(Image.Transpose.TRANSPOSE)
+    elif int(rot) % 360:
+        img = img.rotate(int(rot), expand=True)
     img.save(dst)
     print(f"{src}: {w}x{h} -> {img.size} {dst}")
     return 0
