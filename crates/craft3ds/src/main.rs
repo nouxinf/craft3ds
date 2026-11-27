@@ -6,7 +6,7 @@
 mod gfx;
 mod ui;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use citro3d_sys as c3d;
 use ctru::services::{
@@ -155,6 +155,11 @@ struct App {
     /// GPU buffers, keyed by (chunk x, chunk z, section y). Transparent meshes
     /// use `sy + TRANSPARENT_OFFSET`.
     sections: HashMap<(i32, i32, u8), SectionBuf>,
+    /// Sections of dirty chunks still waiting to be rebuilt, so a chunk that
+    /// does not fit in one frame's budget resumes where it stopped.
+    pending: HashSet<(i32, i32, u8)>,
+    /// Chunk revision whose sections are already queued in `pending`.
+    queued_rev: HashMap<(i32, i32), u32>,
     screen: Screen,
     radius: i32,
     craft_scroll: usize,
@@ -167,10 +172,19 @@ struct App {
     autosave: f32,
     /// Set when the touch screen was released, so a tap fires once.
     touch_latch: bool,
+    /// Last touch the HID layer reported, recorded in the proof so a real
+    /// emulator click can be told apart from the game ignoring it.
+    last_touch: Option<(u32, f32, f32)>,
     keys: KeyPad,
     diag_timer: u32,
     gen_ms: u64,
     mesh_ms: u64,
+    /// Frame phase timings, so a slow frame can be attributed instead of guessed.
+    tick_ms: u64,
+    draw_ms: u64,
+    frame_ms: u64,
+    rebuilds: u32,
+    upload_fail: u32,
     test_mode: bool,
     /// Draw only the layout probe: corner markers at known coordinates.
     probe_mode: bool,
@@ -223,6 +237,8 @@ impl App {
             gfx,
             game,
             sections: HashMap::new(),
+            pending: HashSet::new(),
+            queued_rev: HashMap::new(),
             screen: if creative_start {
                 Screen::Creative
             } else {
@@ -238,10 +254,16 @@ impl App {
             show_debug: false,
             autosave: 0.0,
             touch_latch: false,
+            last_touch: None,
             keys: KeyPad::empty(),
             diag_timer: 0,
             gen_ms: 0,
             mesh_ms: 0,
+            tick_ms: 0,
+            draw_ms: 0,
+            frame_ms: 0,
+            rebuilds: 0,
+            upload_fail: 0,
             test_mode,
             probe_mode,
             capture,
@@ -385,6 +407,7 @@ impl App {
 
         if keys.contains(KeyPad::TOUCH) {
             let (tx, ty) = hid.touch_position();
+            self.last_touch = Some((self.frames, tx as f32, ty as f32));
             if !self.touch_latch {
                 self.touch_latch = true;
                 self.handle_touch(tx as f32, ty as f32);
@@ -393,6 +416,7 @@ impl App {
             self.touch_latch = false;
         }
 
+        let phase = gfx::ticks();
         if self.screen == Screen::Play {
             let input = self.read_input(hid, keys);
             self.tick_accum += dt;
@@ -425,11 +449,15 @@ impl App {
             }
         }
 
+        self.tick_ms = gfx::ticks_to_us(gfx::ticks().saturating_sub(phase)) / 1000;
         if !self.test_mode {
             self.stream();
             self.upload_dirty_meshes();
         }
+        let draw_start = gfx::ticks();
         self.render();
+        self.draw_ms = gfx::ticks_to_us(gfx::ticks().saturating_sub(draw_start)) / 1000;
+        self.frame_ms = dt_us / 1000;
         let mut want_dump = self.capture && matches!(self.frames, 60 | 180 | 360);
         // `shot` dumps any scripted frame, which is how a play session is
         // captured where the action happened instead of at three fixed frames.
@@ -478,7 +506,7 @@ impl App {
                 .map(|h| format!("{:.2}", (h.x as f32 - eye.x) * d.x + (h.y as f32 - eye.y) * d.y + (h.z as f32 - eye.z) * d.z))
                 .unwrap_or_else(|| "none".to_string());
             let mut stats_line = format!(
-                "fps {} sections {} drawn {} tris {} linear_kb {} chunks {} dirty {} gen_ms {} mesh_ms {} | pos {:.1} {:.1} {:.1} eye {:?} dir {:.2} {:.2} {:.2} sky {} light {} ground {} seed {} col {} hit {} | {}",
+                "fps {} sections {} drawn {} tris {} linear_kb {} chunks {} dirty {} gen_ms {} mesh_ms {} tick_ms {} draw_ms {} frame_ms {} rebuilds {} fail {} | pos {:.1} {:.1} {:.1} eye {:?} dir {:.2} {:.2} {:.2} sky {} light {} ground {} seed {} col {} hit {} | {}",
                 self.fps as i32,
                 self.sections.len(),
                 st.sections,
@@ -488,6 +516,11 @@ impl App {
                 self.game.world.chunks.values().filter(|c| c.dirty).count(),
                 self.gen_ms,
                 self.mesh_ms,
+                self.tick_ms,
+                self.draw_ms,
+                self.frame_ms,
+                self.rebuilds,
+                self.upload_fail,
                 p.x,
                 p.y,
                 p.z,
@@ -600,6 +633,10 @@ impl App {
         ));
         // A dropped UI draw leaves the HUD missing, so every proof records it.
         line.push_str(&format!(" ui_drops {}", self.gfx.stats.dropped));
+        match self.last_touch {
+            Some((f, x, y)) => line.push_str(&format!(" touch {f} {x:.0} {y:.0}")),
+            None => line.push_str(" touch -"),
+        }
         line.push_str(&format!(" mode {}", match self.game.player.mode {
             GameMode::Creative => "creative",
             GameMode::Survival => "survival",
@@ -720,10 +757,23 @@ impl App {
         self.gen_ms = gfx::ticks_to_us(gfx::ticks().saturating_sub(started)) / 1000;
         self.game.unload_far(center, self.radius);
         self.game.unstick_player();
-        // Drop GPU buffers for chunks that are gone.
-        let world = &self.game.world;
-        self.sections
-            .retain(|(cx, cz, _), _| world.chunks.contains_key(&ChunkPos(*cx, *cz)));
+        // Drop GPU buffers for chunks that are gone. `retain` would drop the
+        // `SectionBuf` without returning its linear memory, so collect first.
+        let dead: Vec<(i32, i32, u8)> = {
+            let world = &self.game.world;
+            self.sections
+                .keys()
+                .filter(|(cx, cz, _)| !world.chunks.contains_key(&ChunkPos(*cx, *cz)))
+                .copied()
+                .collect()
+        };
+        for key in dead {
+            if let Some(buf) = self.sections.remove(&key) {
+                self.gfx.free_section(buf);
+            }
+            self.pending.remove(&(key.0, key.1, key.2 % TRANSPARENT_OFFSET));
+            self.queued_rev.remove(&(key.0, key.1));
+        }
     }
 
     fn player_chunk(&self) -> ChunkPos {
@@ -732,56 +782,99 @@ impl App {
     }
 
     /// Remesh dirty chunks, nearest first, inside a time budget.
+    ///
+    /// The unit of work is one 16^3 section, not one chunk: a whole chunk takes
+    /// far longer than a frame's budget, so treating it as the unit made every
+    /// frame overshoot by the length of a chunk build. Sections that are left
+    /// over stay in `pending` and are picked up next frame, so a chunk that
+    /// cannot finish in one frame still makes progress.
     fn upload_dirty_meshes(&mut self) {
         let started = gfx::ticks();
+        self.rebuilds = 0;
+        self.upload_fail = 0;
+        let mut rebuilds = 0u32;
+        let mut fails = 0u32;
         let elapsed_us = || gfx::ticks_to_us(gfx::ticks().saturating_sub(started));
         let center = self.player_chunk();
-        let mut dirty: Vec<(i32, ChunkPos)> = self
-            .game
-            .world
-            .chunks
+
+        // A dirty chunk contributes its sections to the pending set once per
+        // revision. Queueing them every frame would rebuild the same sections
+        // forever, because a chunk is only clean after all of them are done.
+        for (p, c) in self.game.world.chunks.iter() {
+            if !c.dirty || self.queued_rev.get(&(p.0, p.1)) == Some(&c.rev) {
+                continue;
+            }
+            for sy in 0..SECTIONS as u8 {
+                self.pending.insert((p.0, p.1, sy));
+            }
+            self.queued_rev.insert((p.0, p.1), c.rev);
+        }
+
+        let mut tasks: Vec<(i32, i32, i32, u8)> = self
+            .pending
             .iter()
-            .filter(|(_, c)| c.dirty)
-            .map(|(p, _)| ((p.0 - center.0).abs() + (p.1 - center.1).abs(), *p))
+            .map(|&(cx, cz, sy)| {
+                (
+                    (cx - center.0).abs() + (cz - center.1).abs(),
+                    cx,
+                    cz,
+                    sy,
+                )
+            })
             .collect();
-        dirty.sort_unstable_by_key(|(d, _)| *d);
+        tasks.sort_unstable();
 
         let daylight = self.game.daylight;
-        // Whole chunks per step: aborting half way through one would leave it
-        // dirty and it would be chosen again next frame, starving every other
-        // chunk for as long as the player stays put.
-        for (_, pos) in dirty {
+        for (_, cx, cz, sy) in tasks {
+            if elapsed_us() > 12000 {
+                break;
+            }
+            let pos = ChunkPos(cx, cz);
+            let (opaque, clear) = mesh::build_section(&self.game.world, pos, sy as usize, daylight);
             let mut complete = true;
-            for sy in 0..SECTIONS {
-                let (opaque, clear) = mesh::build_section(&self.game.world, pos, sy, daylight);
-                for (offset, data) in [(0u8, &opaque), (TRANSPARENT_OFFSET, &clear)] {
-                    let key = (pos.0, pos.1, sy as u8 + offset);
-                    if data.is_empty() {
-                        if let Some(old) = self.sections.remove(&key) {
+            for (offset, data) in [(0u8, &opaque), (TRANSPARENT_OFFSET, &clear)] {
+                let key = (cx, cz, sy + offset);
+                if data.is_empty() {
+                    if let Some(old) = self.sections.remove(&key) {
+                        self.gfx.free_section(old);
+                    }
+                    continue;
+                }
+                match gfx::upload_mesh(&mut self.gfx, &data.verts, &data.indices) {
+                    Some(buf) => {
+                        rebuilds += 1;
+                        if let Some(old) = self.sections.insert(key, buf) {
                             self.gfx.free_section(old);
                         }
-                        continue;
                     }
-                    match gfx::upload_mesh(&mut self.gfx, &data.verts, &data.indices) {
-                        Some(buf) => {
-                            if let Some(old) = self.sections.insert(key, buf) {
-                                self.gfx.free_section(old);
-                            }
-                        }
-                        None => complete = false,
+                    None => {
+                        complete = false;
+                        fails += 1;
                     }
                 }
             }
             if complete {
-                if let Some(c) = self.game.world.chunks.get_mut(&pos) {
+                self.pending.remove(&(cx, cz, sy));
+            }
+        }
+
+        // A chunk is clean once none of its sections are still pending, and
+        // only if it has not changed again in the meantime.
+        let queued: Vec<((i32, i32), u32)> = self.queued_rev.iter().map(|(k, v)| (*k, *v)).collect();
+        for (pos, rev) in queued {
+            if (0..SECTIONS as u8).any(|sy| self.pending.contains(&(pos.0, pos.1, sy))) {
+                continue;
+            }
+            self.queued_rev.remove(&pos);
+            if let Some(c) = self.game.world.chunks.get_mut(&ChunkPos(pos.0, pos.1)) {
+                if c.rev == rev {
                     c.dirty = false;
                 }
             }
-            if elapsed_us() > 12000 {
-                break;
-            }
         }
         self.mesh_ms = elapsed_us() / 1000;
+        self.rebuilds = rebuilds;
+        self.upload_fail = fails;
     }
 
     fn render(&mut self) {
@@ -826,7 +919,7 @@ impl App {
         let wview = look_at([eye.x, eye.y, eye.z], [dir.x, dir.y, dir.z], [0.0, 1.0, 0.0]);
         let wproj = perspective(fov, aspect, 0.05, far);
         let wpv = mat4_mul(&wproj, &wview);
-        self.gfx.world_begin(&wpv, [eye.x, eye.y, eye.z]);
+        self.gfx.world_begin(&wpv, [eye.x, eye.y, eye.z], [dir.x, dir.y, dir.z]);
 
         // Opaque pass: near to far so early depth rejection helps.
         let mut opaque: Vec<((i32, i32, u8), [f32; 3], f32)> = Vec::with_capacity(256);

@@ -1,7 +1,9 @@
-param([int]$TargetPid, [string]$Out)
+param([int]$TargetPid, [string]$Out, [int64]$Hwnd = 0)
 # Capture one window as it is drawn. PrintWindow first (no focus needed); if the
 # window is GPU-composited and comes back blank, grab its screen rectangle.
 Add-Type -AssemblyName System.Drawing
+Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();' -Name Dpi -Namespace Win
+[Win.Dpi]::SetProcessDPIAware() | Out-Null
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
@@ -12,7 +14,7 @@ public class Win32Capture {
 }
 "@
 $p = Get-Process -Id $TargetPid
-$h = $p.MainWindowHandle
+$h = if ($Hwnd -ne 0) { [IntPtr]$Hwnd } else { $p.MainWindowHandle }
 $r = New-Object Win32Capture+RECT
 [Win32Capture]::GetWindowRect($h, [ref]$r) | Out-Null
 $w = $r.Right - $r.Left

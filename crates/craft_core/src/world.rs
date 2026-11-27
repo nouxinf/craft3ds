@@ -57,6 +57,9 @@ pub struct Chunk {
     pub height: [u8; CHUNK_AREA],
     /// Set when the mesh must be rebuilt.
     pub dirty: bool,
+    /// Bumped whenever the chunk's contents or light change, so the renderer
+    /// can tell "already queued" apart from "changed again".
+    pub rev: u32,
     /// Set when the chunk has been modified since generation (for saving).
     pub modified: bool,
     pub generated: bool,
@@ -77,6 +80,7 @@ impl Chunk {
             block_light: vec![0; CHUNK_VOL / 2],
             height: [0; CHUNK_AREA],
             dirty: true,
+            rev: 1,
             modified: false,
             generated: false,
             non_air: 0,
@@ -136,6 +140,7 @@ impl Chunk {
             self.height[z * CHUNK_W + x] = y as u8;
         }
         self.dirty = true;
+        self.rev = self.rev.wrapping_add(1);
         self.modified = true;
     }
 
@@ -226,6 +231,7 @@ impl Chunk {
             block_light,
             height: [0; CHUNK_AREA],
             dirty: true,
+            rev: 1,
             modified: false,
             generated: true,
             non_air: 0,
@@ -250,15 +256,51 @@ impl ChunkPos {
     }
 }
 
+/// A cheap hash for chunk coordinates.
+///
+/// Meshing reads blocks through the chunk map tens of thousands of times per
+/// section, and the default SipHash over a two-field key dominated the frame
+/// time on this CPU. Chunk coordinates are already well distributed, so a
+/// multiply-xor mix is plenty and costs a few instructions.
+#[derive(Default)]
+pub struct ChunkHasher(u64);
+
+impl std::hash::Hasher for ChunkHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+
+    fn write_i32(&mut self, i: i32) {
+        self.0 = (self.0 ^ i as u32 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 ^= self.0 >> 29;
+    }
+
+    fn write_u8(&mut self, i: u8) {
+        self.write_i32(i as i32);
+    }
+
+    fn write_u32(&mut self, i: u32) {
+        self.write_i32(i as i32);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub type ChunkMap = HashMap<ChunkPos, Chunk, std::hash::BuildHasherDefault<ChunkHasher>>;
+
 pub struct World {
-    pub chunks: HashMap<ChunkPos, Chunk>,
+    pub chunks: ChunkMap,
     pub seed: u64,
 }
 
 impl World {
     pub fn new(seed: u64) -> World {
         World {
-            chunks: HashMap::new(),
+            chunks: ChunkMap::default(),
             seed,
         }
     }
@@ -351,12 +393,14 @@ impl World {
     pub fn mark_dirty(&mut self, cx: i32, cz: i32) {
         if let Some(c) = self.chunks.get_mut(&ChunkPos(cx, cz)) {
             c.dirty = true;
+            c.rev = c.rev.wrapping_add(1);
         }
     }
 
     pub fn mark_all_dirty(&mut self) {
         for c in self.chunks.values_mut() {
             c.dirty = true;
+            c.rev = c.rev.wrapping_add(1);
         }
     }
 

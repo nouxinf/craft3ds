@@ -304,6 +304,21 @@ pub struct Gfx {
     /// hand to the GPU.
     proj_buf: *mut u8,
     proj_cap: usize,
+    /// Rows of the matrix that turns a clip-space world vertex into the
+    /// tilted panel's clip space, and rows of the view matrix, both kept for
+    /// the GPU terrain pass.
+    world_mvp: [[f32; 4]; 4],
+    world_view: [[f32; 4]; 4],
+    /// Draw the world through the terrain shader instead of projecting every
+    /// vertex on the CPU. `cpuworld.txt` selects the old path for comparison.
+    pub gpu_world: bool,
+    /// Camera parameters for the GPU projection, set by the frame code.
+    pub world_fov: f32,
+    pub world_near: f32,
+    pub world_far: f32,
+    /// Depth testing for the GPU terrain pass; a probe switch while the
+    /// projection's depth convention is being pinned down.
+    pub world_depth: bool,
     /// Reused scratch for one section's projected triangles.
     scratch: Vec<FlatVertex>,
     /// projection * view, recomputed once per world pass.
@@ -329,6 +344,41 @@ pub fn fvec(x: f32, y: f32, z: f32, w: f32) -> c3d::C3D_FVec {
 }
 
 /// Row `i` of a matrix as `[x, y, z, w]`.
+/// Rows of a citro3d matrix, which is already row-major.
+fn c3d_rows(m: &c3d::C3D_Mtx) -> [[f32; 4]; 4] {
+    let mut r = [[0.0f32; 4]; 4];
+    for i in 0..4 {
+        r[i] = row(m, i);
+    }
+    r
+}
+
+/// Split a column-major 4x4 into rows, which is the form the shader's
+/// `dp4` uniforms take.
+fn rows_of(m: &[f32; 16]) -> [[f32; 4]; 4] {
+    let mut r = [[0.0f32; 4]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            r[i][j] = m[j * 4 + i];
+        }
+    }
+    r
+}
+
+fn mat_mul_rows(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let mut o = [[0.0f32; 4]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            let mut s = 0.0;
+            for k in 0..4 {
+                s += a[i][k] * b[k][j];
+            }
+            o[i][j] = s;
+        }
+    }
+    o
+}
+
 fn row(m: &c3d::C3D_Mtx, i: usize) -> [f32; 4] {
     unsafe {
         let v = m.r[i].__bindgen_anon_1;
@@ -585,6 +635,13 @@ impl Gfx {
                 textured: true,
                 proj_buf,
                 proj_cap,
+                world_mvp: [[0.0; 4]; 4],
+                world_view: [[0.0; 4]; 4],
+                gpu_world: !std::path::Path::new("sdmc:/3ds/craft3ds/cpuworld.txt").exists(),
+                world_fov: 70.0f32.to_radians(),
+                world_near: 0.05,
+                world_far: 80.0,
+                world_depth: !std::path::Path::new("sdmc:/3ds/craft3ds/nodepth.txt").exists(),
                 scratch: Vec::with_capacity(4096),
                 pv: c3d::C3D_Mtx { m: [0.0; 16] },
                 clear_top: 0,
@@ -779,12 +836,43 @@ impl Gfx {
     /// Begin the world pass. Terrain goes through the flat program — the one
     /// that provably produces pixels here — with vertices already projected on
     /// the CPU, so the shader is handed an identity matrix.
-    pub fn world_begin(&mut self, pv: &[f32; 16], eye: [f32; 3]) {
+    pub fn world_begin(&mut self, pv: &[f32; 16], eye: [f32; 3], dir: [f32; 3]) {
         self.world_eye = eye;
         unsafe {
             self.world_pv = *pv;
             let tilt = ui_ortho(TOP_W as f32, TOP_H as f32);
             self.world_tilt = [row(&tilt, 0), row(&tilt, 1)];
+            // Build both halves of the camera with citro3d's own matrix code:
+            // the game's matrices use the other storage convention, and mixing
+            // the two silently transposed the world.
+            let mut proj: c3d::C3D_Mtx = std::mem::zeroed();
+            c3d::Mtx_PerspTilt(
+                &mut proj,
+                self.world_fov,
+                TOP_W as f32 / TOP_H as f32,
+                self.world_near,
+                self.world_far,
+                false,
+            );
+            let mut view: c3d::C3D_Mtx = std::mem::zeroed();
+            let pos = fvec(eye[0], eye[1], eye[2], 1.0);
+            let target = fvec(eye[0] + dir[0], eye[1] + dir[1], eye[2] + dir[2], 1.0);
+            c3d::Mtx_LookAt(&mut view, pos, target, fvec(0.0, 1.0, 0.0, 0.0), false);
+            let mut mvp: c3d::C3D_Mtx = std::mem::zeroed();
+            c3d::Mtx_Multiply(&mut mvp, &proj, &view);
+            self.world_mvp = c3d_rows(&mvp);
+            self.world_view = c3d_rows(&view);
+            if self.gpu_world {
+                c3d::C3D_BindProgram(&mut self.terrain.sp);
+                self.apply_terrain_attrs();
+                self.ui_tev();
+                c3d::C3D_TexBind(0, &mut self.atlas.tex);
+                let span = (self.fog_end - self.fog_start).max(0.001);
+                let c = self.fog_color;
+                c3d::C3D_FVUnifSet(ctru::GPU_VERTEX_SHADER, self.locs.fog, self.fog_start, 1.0 / span, 0.0, 0.0);
+                c3d::C3D_FVUnifSet(ctru::GPU_VERTEX_SHADER, self.locs.fogcol, c[0], c[1], c[2], 1.0);
+                c3d::C3D_CullFace(ctru::GPU_CULL_NONE);
+            }
             c3d::C3D_BindProgram(&mut self.flat.sp);
             self.apply_flat_attrs();
             self.ui_tev();
@@ -866,6 +954,10 @@ impl Gfx {
 
     /// Project one section on the CPU, clip at the near plane, then draw.
     pub fn draw_section(&mut self, buf: &SectionBuf, origin: [f32; 3], transparent: bool) {
+        if self.gpu_world {
+            self.draw_section_gpu(buf, origin, transparent);
+            return;
+        }
         let icount = buf.icount;
         if icount == 0 {
             return;
@@ -960,6 +1052,44 @@ impl Gfx {
         let dist = (ex * ex + ey * ey + ez * ez).sqrt();
         self.draw_world(&out, (dist / 96.0).clamp(0.0, 1.0));
         self.scratch = out;
+    }
+
+    /// Draw one section straight from its uploaded buffer, letting the terrain
+    /// shader apply the transform the CPU path used to do per vertex.
+    fn draw_section_gpu(&mut self, buf: &SectionBuf, origin: [f32; 3], transparent: bool) {
+        if buf.icount == 0 {
+            return;
+        }
+        let mut m = self.world_mvp;
+        let mut v = self.world_view;
+        for i in 0..4 {
+            m[i][3] += m[i][0] * origin[0] + m[i][1] * origin[1] + m[i][2] * origin[2];
+            v[i][3] += v[i][0] * origin[0] + v[i][1] * origin[1] + v[i][2] * origin[2];
+        }
+        unsafe {
+            c3d::C3D_BindProgram(&mut self.terrain.sp);
+            self.apply_terrain_attrs();
+            for i in 0..4usize {
+                let r = m[i];
+                c3d::C3D_FVUnifSet(ctru::GPU_VERTEX_SHADER, self.locs.mvp + i as i32, r[0], r[1], r[2], r[3]);
+                let r = v[i];
+                c3d::C3D_FVUnifSet(ctru::GPU_VERTEX_SHADER, self.locs.view + i as i32, r[0], r[1], r[2], r[3]);
+            }
+            c3d::C3D_TexBind(0, &mut self.atlas.tex);
+            self.ui_tev();
+            c3d::C3D_AlphaTest(!transparent, ctru::GPU_GEQUAL, 8);
+            if transparent {
+                c3d::C3D_DepthTest(true, ctru::GPU_LEQUAL, ctru::GPU_WRITE_COLOR);
+            } else {
+                c3d::C3D_DepthTest(self.world_depth, ctru::GPU_LEQUAL, ctru::GPU_WRITE_ALL);
+            }
+            self.set_buffer(buf.pos as *const c_void, 24, 3, 0x210);
+            c3d::C3D_DrawArrays(ctru::GPU_TRIANGLES, 0, buf.icount as i32);
+            self.stats.draws += 1;
+            self.stats.triangles += (buf.icount / 3) as u32;
+            self.stats.sections += 1;
+            self.stats.proj_drawn += buf.icount as u32;
+        }
     }
 
     /// Project one world-space point all the way to a framebuffer pixel: the
@@ -1101,7 +1231,7 @@ impl Gfx {
         // Keep a reserve: a section that cannot be uploaded stays dirty and is
         // retried next frame rather than starving the rest of the game.
         let want = class_bytes(class) as u32;
-        if unsafe { ctru::linearSpaceFree() } < want + 1024 * 1024 {
+        if unsafe { ctru::linearSpaceFree() } < want + 256 * 1024 {
             return std::ptr::null_mut();
         }
         unsafe { ctru::linearAlloc(want as usize) as *mut u8 }
