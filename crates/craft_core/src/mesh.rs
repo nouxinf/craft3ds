@@ -157,6 +157,14 @@ fn ao_factor(side1: bool, side2: bool, corner: bool) -> u8 {
     }
 }
 
+/// Vertex positions inside a section are in whole blocks, but the shape tables
+/// for boxes, plants and liquids are in 1/16 block units. Mixing the two made a
+/// single plant 16 blocks tall and a water surface float 16 blocks up.
+#[inline]
+fn sub_block(l: usize, units: u8) -> f32 {
+    l as f32 + units as f32 / 16.0
+}
+
 #[inline]
 fn shade(light: u8, ao: u8) -> u8 {
     // ao 3 -> 100%, 2 -> 80%, 1 -> 62%, 0 -> 45%
@@ -280,10 +288,10 @@ fn emit_box(
             let uv = FACE_UV[face][c];
             let mut v = Vertex::default();
             v.pos = [
-                (((lx as u8) + if corner[0] == 1 { max[0] } else { min[0] }) as f32) as f32,
-                (((ly as u8) + if corner[1] == 1 { max[1] } else { min[1] }) as f32) as f32,
-                (((lz as u8) + if corner[2] == 1 { max[2] } else { min[2] }) as f32) as f32,
-                ];
+                sub_block(lx, if corner[0] == 1 { max[0] } else { min[0] }),
+                sub_block(ly, if corner[1] == 1 { max[1] } else { min[1] }),
+                sub_block(lz, if corner[2] == 1 { max[2] } else { min[2] }),
+            ];
             let t = tile_uv(tile, uv[0], uv[1]);
             v.uv = [t[0] as f32 / 255.0, t[1] as f32 / 255.0];
             let s = shade(light, 3);
@@ -324,10 +332,10 @@ fn emit_cross(
                 let uv = FACE_UV[4][if flip == 0 { i } else { 3 - i }];
                 let mut v = Vertex::default();
                 v.pos = [
-                    ((lx as u8) + p[0]) as f32,
-                    ((ly as u8) + if uv[1] == 0 { 16 } else { 0 }) as f32,
-                    ((lz as u8) + p[1]) as f32,
-                        ];
+                    sub_block(lx, p[0]),
+                    sub_block(ly, if uv[1] == 0 { 16 } else { 0 }),
+                    sub_block(lz, p[1]),
+                ];
                 let t = tile_uv(tile, uv[0], uv[1]);
                 v.uv = [t[0] as f32 / 255.0, t[1] as f32 / 255.0];
                 v.col = [s, s, s, 255];
@@ -406,9 +414,9 @@ fn emit_face_quad(
         let uv = FACE_UV[face][c];
         let mut v = Vertex::default();
         v.pos = [
-            ((lx as u8) + if corner[0] == 1 { max[0] } else { min[0] }) as f32,
-            ((ly as u8) + if corner[1] == 1 { max[1] } else { min[1] }) as f32,
-            ((lz as u8) + if corner[2] == 1 { max[2] } else { min[2] }) as f32,
+            sub_block(lx, if corner[0] == 1 { max[0] } else { min[0] }),
+            sub_block(ly, if corner[1] == 1 { max[1] } else { min[1] }),
+            sub_block(lz, if corner[2] == 1 { max[2] } else { min[2] }),
         ];
         let t = tile_uv(tile, uv[0], uv[1]);
         v.uv = [t[0] as f32 / 255.0, t[1] as f32 / 255.0];
@@ -525,6 +533,26 @@ mod tests {
         w.insert_chunk(Chunk::new(0, 0));
         let (opaque, trans) = build_section(&w, ChunkPos(0, 0), 3, 1.0);
         assert!(opaque.is_empty() && trans.is_empty());
+    }
+
+    #[test]
+    fn shaped_blocks_stay_within_the_section() {
+        let mut w = World::new(1);
+        let mut c = Chunk::new(0, 0);
+        c.set(5, 8, 5, b::TALL_GRASS);
+        c.set(7, 8, 7, b::WATER);
+        c.recalc_height();
+        w.insert_chunk(c);
+        let (_, trans) = build_section(&w, ChunkPos(0, 0), 0, 1.0);
+        assert!(!trans.verts.is_empty(), "no shaped geometry");
+        for v in &trans.verts {
+            for (axis, p) in v.pos.iter().enumerate() {
+                assert!(
+                    (0.0..=16.0).contains(p),
+                    "axis {axis} at {p} escapes the section"
+                );
+            }
+        }
     }
 
     #[test]
