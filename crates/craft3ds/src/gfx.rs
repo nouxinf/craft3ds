@@ -513,13 +513,18 @@ impl Gfx {
             let dyn_buf = ctru::linearAlloc(dyn_cap) as *mut u8;
             assert!(!dyn_buf.is_null(), "failed to allocate the UI vertex buffer");
             // Interface geometry gets its own arena so terrain can never crowd
-            // the HUD out of the shared one.
-            let ui_cap = 512 * 1024;
+            // the HUD out of the shared one. A busy bottom panel is a few tens of
+            // kilobytes, so 512 KB only starved the section cache: with the
+            // linear heap full, new sections failed to upload and left holes in
+            // the world (see-through patches where ground should be).
+            let ui_cap = 128 * 1024;
             let ui_buf = ctru::linearAlloc(ui_cap) as *mut u8;
             assert!(!ui_buf.is_null(), "failed to allocate the interface buffer");
             // CPU-projected terrain vertices land here; one megabyte holds about
-            // 43k vertices, and larger sections are drawn in chunks.
-            let proj_cap = 256 * 1024;
+            // 43k vertices, and larger sections are drawn in chunks. The same
+            // reserve applies as for the interface: 128 KB is several frames'
+            // worth of clipped terrain.
+            let proj_cap = 128 * 1024;
             let proj_buf = ctru::linearAlloc(proj_cap) as *mut u8;
             assert!(!proj_buf.is_null(), "failed to allocate the terrain buffer");
 

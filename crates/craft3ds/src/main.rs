@@ -41,6 +41,9 @@ enum ScriptCmd {
     At { frame: u32, x: f32, y: f32, z: f32 },
     Use { from: u32, to: u32 },
     Walk { from: u32, to: u32 },
+    /// Turn the camera for a frame range, the way the D-pad does, so a session
+    /// can look around by playing instead of being posed with `aim`.
+    Look { from: u32, to: u32, dx: f32, dy: f32 },
     Attack { from: u32, to: u32 },
     Give { frame: u32, item: u16, count: u8 },
     Mode { frame: u32, creative: bool },
@@ -92,6 +95,12 @@ fn load_script() -> Vec<ScriptCmd> {
             ("walk", Some(from), Some(to), _) => out.push(ScriptCmd::Walk {
                 from: from as u32,
                 to: to as u32,
+            }),
+            ("look", Some(from), Some(to), Some(dx)) => out.push(ScriptCmd::Look {
+                from: from as u32,
+                to: to as u32,
+                dx,
+                dy: it.next().and_then(|v| v.parse().ok()).unwrap_or(0.0),
             }),
             ("attack", Some(from), Some(to), _) => out.push(ScriptCmd::Attack {
                 from: from as u32,
@@ -209,6 +218,11 @@ struct App {
     frame_ms: u64,
     rebuilds: u32,
     upload_fail: u32,
+    /// Chunks marked dirty this frame, and sections waiting for a mesh: a
+    /// queue that never drains shows up here as a steady count and a permanent
+    /// mesh cost, with no block ever edited.
+    dirty_marks: u32,
+    dirty_marks_base: u32,
     test_mode: bool,
     /// Draw only the layout probe: corner markers at known coordinates.
     probe_mode: bool,
@@ -218,6 +232,8 @@ struct App {
     /// Hold forward on the circle pad. Selected by creating `walk.txt`, so a
     /// headless capture can prove that input actually moves the player.
     walk: bool,
+    /// Look input to add this frame, from a scripted `look` range.
+    script_look: (f32, f32),
     frames: u32,
     /// Seconds since boot, for the double-tap detector (creative flight).
     clock: f32,
@@ -304,6 +320,8 @@ impl App {
             frame_ms: 0,
             rebuilds: 0,
             upload_fail: 0,
+            dirty_marks: 0,
+            dirty_marks_base: 0,
             test_mode,
             probe_mode,
             capture,
@@ -314,6 +332,7 @@ impl App {
             script: load_script(),
             script_use: false,
             script_walk: false,
+            script_look: (0.0, 0.0),
             script_attack: false,
             script_use_frames: 0,
             retry_dump: None,
@@ -385,6 +404,7 @@ impl App {
         self.script_use = false;
         self.script_walk = false;
         self.script_attack = false;
+        self.script_look = (0.0, 0.0);
         for i in 0..self.script.len() {
             match self.script[i] {
                 ScriptCmd::Tap { frame, x, y } if frame == self.frames => {
@@ -405,6 +425,10 @@ impl App {
                     let body = &mut self.game.player.body;
                     body.pos = v3(x, y, z);
                     body.vel = v3(0.0, 0.0, 0.0);
+                }
+                ScriptCmd::Look { from, to, dx, dy } if self.frames >= from && self.frames <= to => {
+                    self.script_look.0 += dx;
+                    self.script_look.1 += dy;
                 }
                 ScriptCmd::Use { from, to } if self.frames >= from && self.frames <= to => {
                     self.script_use = true;
@@ -606,6 +630,34 @@ impl App {
                 self.game.player.body.vel.z,
                 self.gfx.info,
             );
+            // Which sections still want a mesh, and which chunks keep asking:
+            // a queue that never drains shows up here as a steady count and a
+            // permanent mesh cost, with no block ever edited.
+            // Sections still waiting for a mesh, and chunks marked dirty this
+            // frame: a queue that never drains shows up here as a steady count
+            // and a permanent mesh cost, with no block ever edited.
+            stats_line.push_str(&format!(
+                " pend {} marks {}",
+                self.pending.len(),
+                self.dirty_marks
+            ));
+            // Entities as kind@position: a mob drawn on top of the camera is
+            // the difference between "a squid is right here" and "the renderer
+            // is drawing something that is not in the world".
+            let mut by_dist: Vec<(f32, String)> = self
+                .game
+                .entities
+                .iter()
+                .map(|e| {
+                    let p = e.body.pos;
+                    let q = self.game.player.body.pos;
+                    let d = (p.x - q.x).powi(2) + (p.y - q.y).powi(2) + (p.z - q.z).powi(2);
+                    (d, format!("{:?}@{:.1},{:.1},{:.1}", e.kind, p.x, p.y, p.z))
+                })
+                .collect();
+            by_dist.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let ents: Vec<String> = by_dist.into_iter().take(3).map(|v| v.1).collect();
+            stats_line.push_str(&format!(" ents [{}]", ents.join(" ")));
             stats_line.push_str(&format!(
                 " | proj verts {} drawn {} w3 {:.3} {:.3} {:.3} {:.3}",
                 st.proj_verts, st.proj_drawn,
@@ -751,6 +803,9 @@ impl App {
         if let Some((x, y, z)) = self.game.last_target {
             line.push_str(&format!(" target {x} {y} {z}"));
         }
+        if let Some(why) = self.game.last_place_fail {
+            line.push_str(&format!(" place_fail {why}"));
+        }
         if let Some((x, y, z, id)) = self.game.last_broken {
             line.push_str(&format!(" broken_at {x} {y} {z} {id}"));
         }
@@ -808,6 +863,10 @@ impl App {
         }
         input.use_item |= self.script_use;
         input.attack |= self.script_attack;
+        // Scripted turning is the same channel the D-pad uses, so a scripted
+        // session reaches a view by playing rather than by being posed there.
+        input.look_dx += self.script_look.0;
+        input.look_dy += self.script_look.1;
         if self.script_walk {
             // Hop while walking so a one-block step does not stop the session.
             input.forward = 1.0;
@@ -866,8 +925,12 @@ impl App {
         let started = gfx::ticks();
         self.rebuilds = 0;
         self.upload_fail = 0;
+        let marks = craft_core::world::dirty_marks();
+        self.dirty_marks = marks.wrapping_sub(self.dirty_marks_base);
+        self.dirty_marks_base = marks;
         let mut rebuilds = 0u32;
         let mut fails = 0u32;
+
         let elapsed_us = || gfx::ticks_to_us(gfx::ticks().saturating_sub(started));
         let center = self.player_chunk();
 
@@ -935,17 +998,28 @@ impl App {
                                 }
                             }
                             None => {
-                                // Still no room: drop a cached section that is
-                                // not on screen this frame and try that one
-                                // space, instead of rebuilding this section
-                                // every single frame with no chance of fitting.
-                                let victim = self
-                                    .sections
-                                    .keys()
-                                    .find(|k| !self.drawn.contains(*k))
-                                    .copied();
+                                // Still no room: drop cached sections that are not
+                                // on screen, farthest first, and retry. One
+                                // eviction is not always enough: buffers come in
+                                // power-of-two classes, so the block that was
+                                // freed can be smaller than the one this mesh
+                                // needs, and a single-eviction retry then failed
+                                // every frame and left a see-through hole where
+                                // that ground should be.
+                                let eye = self.game.player.body.pos;
                                 let mut stored = false;
-                                if let Some(v) = victim {
+                                for _ in 0..8 {
+                                    let victim = self
+                                        .sections
+                                        .keys()
+                                        .filter(|k| !self.drawn.contains(*k))
+                                        .max_by_key(|k| {
+                                            let dx = (k.0 * 16) as f32 + 8.0 - eye.x;
+                                            let dz = (k.1 * 16) as f32 + 8.0 - eye.z;
+                                            ((dx * dx + dz * dz) * 4.0) as i64
+                                        })
+                                        .copied();
+                                    let Some(v) = victim else { break };
                                     if let Some(old) = self.sections.remove(&v) {
                                         self.gfx.free_section(old);
                                     }
@@ -958,6 +1032,7 @@ impl App {
                                             self.gfx.free_section(old);
                                         }
                                         stored = true;
+                                        break;
                                     }
                                 }
                                 if !stored {

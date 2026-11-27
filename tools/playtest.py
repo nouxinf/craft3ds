@@ -267,6 +267,10 @@ def main():
         with open(BACKUP, "wb") as f:
             f.write(open(WORLD, "rb").read())
         write(MARKER, "1")
+        # Start from a new world. Inheriting whatever the last session left
+        # behind made the run depend on its clock: a save at night turned the
+        # survival phase into a fight the test never asked for.
+        os.remove(WORLD)
 
     player = save_pos()
     text = launch(phase_one(player), "done 575")
@@ -359,9 +363,13 @@ def main():
         f"a session starts in daylight (tod {start['tod']})",
     )
     want(start["hp"] == 20.0, f"a session starts at full health ({start['hp']})")
+    # Creative cannot be damaged. Health may start below full (the first phase
+    # runs in survival) and creative tops it back up, so the rule is that it
+    # never drops while mobs are hitting.
+    hp_night = [p1[f]["hp"] for f in (300, 400, 500) if f in p1]
     want(
-        p1[500]["hp"] == p1[300]["hp"] and p1[500]["hp"] > 0,
-        f"hostiles at night do not hurt a creative player ({p1[300]['hp']} -> {p1[500]['hp']})",
+        all(b >= a for a, b in zip(hp_night, hp_night[1:])) and hp_night[-1] > 0,
+        f"hostiles at night do not hurt a creative player ({hp_night})",
     )
 
     orientation_checks(want)

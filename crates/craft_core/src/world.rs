@@ -10,6 +10,16 @@
 
 use crate::blocks::{self, b};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Count of chunk-dirty marks since boot. A mesh queue that never drains shows
+/// up here as a number that climbs while no block is edited, which is how the
+/// permanent-remesh case was found.
+static DIRTY_MARKS: AtomicU32 = AtomicU32::new(0);
+
+pub fn dirty_marks() -> u32 {
+    DIRTY_MARKS.load(Ordering::Relaxed)
+}
 
 pub const CHUNK_W: usize = 16;
 pub const CHUNK_H: usize = 128;
@@ -391,6 +401,7 @@ impl World {
     }
 
     pub fn mark_dirty(&mut self, cx: i32, cz: i32) {
+        DIRTY_MARKS.fetch_add(1, Ordering::Relaxed);
         if let Some(c) = self.chunks.get_mut(&ChunkPos(cx, cz)) {
             c.dirty = true;
             c.rev = c.rev.wrapping_add(1);

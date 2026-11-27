@@ -78,6 +78,8 @@ pub struct Game {
     pub last_broken: Option<(i32, i32, i32, u16)>,
     /// Where the last use action tried to put a block, even if it was refused.
     pub last_target: Option<(i32, i32, i32)>,
+    /// Why the last placement was refused, for the diagnostic proof line.
+    pub last_place_fail: Option<&'static str>,
     /// Seconds until the next swing or placement may fire. Without these,
     /// holding the button acts on every 1/20 s tick.
     attack_cooldown: f32,
@@ -114,6 +116,7 @@ impl Game {
             last_placed: None,
             last_broken: None,
             last_target: None,
+            last_place_fail: None,
             attack_cooldown: 0.0,
             use_cooldown: 0.0,
             next_entity_id: 1,
@@ -493,15 +496,58 @@ impl Game {
     /// Returns whether the block was actually placed, so the caller only
     /// consumes the held stack on success. A refused placement used to eat the
     /// block, which made the hotbar count lie.
+    /// Where a block goes when the crosshair is on `hit`.
+    ///
+    /// Normally that is the cell in front of the face that was hit. That cell can
+    /// be unusable — the ray can begin inside a block, which comes back with a
+    /// zero normal, or the face can be crowded — and the button then placed
+    /// nothing at all. In that case fall back to the nearest free neighbour of
+    /// the hit block, so pressing place always puts a block down.
+    fn placement_cell(&self, hit: sim::RayHit) -> (i32, i32, i32) {
+        let eye = self.player.eye();
+        let ec = (floor_i(eye.x), floor_i(eye.y), floor_i(eye.z));
+        let (x, y, z) = (hit.x, hit.y, hit.z);
+        let face = (x + hit.nx, y + hit.ny, z + hit.nz);
+        // The normal case: the cell in front of the face is free, place there.
+        if blocks::is_replaceable(self.world.get_block(face.0, face.1, face.2)) {
+            return face;
+        }
+        let mut best = face;
+        let mut best_d = i32::MAX;
+        for (cx, cy, cz) in [
+            (x + hit.nx, y + hit.ny, z + hit.nz),
+            (x, y, z),
+            (x, y + 1, z),
+            (x - 1, y, z),
+            (x + 1, y, z),
+            (x, y, z - 1),
+            (x, y, z + 1),
+        ] {
+            if !blocks::is_replaceable(self.world.get_block(cx, cy, cz)) {
+                continue;
+            }
+            let d = (cx - ec.0).abs() + (cy - ec.1).abs() + (cz - ec.2).abs();
+            if d < best_d {
+                best_d = d;
+                best = (cx, cy, cz);
+            }
+        }
+        best
+    }
+
     pub fn place_block(&mut self, x: i32, y: i32, z: i32, block: u16) -> bool {
+        self.last_place_fail = None;
         if !self.world.is_loaded(x, z) {
+            self.last_place_fail = Some("unloaded");
             return false;
         }
         if y < 1 || y >= CHUNK_H as i32 {
+            self.last_place_fail = Some("height");
             return false;
         }
         let target = self.world.get_block(x, y, z);
         if !blocks::is_replaceable(target) {
+            self.last_place_fail = Some("occupied");
             return false;
         }
         // Do not place inside the player.
@@ -511,6 +557,7 @@ impl Game {
             v3(x as f32 + 1.0, y as f32 + 1.0, z as f32 + 1.0),
         );
         if blocks::def(block).solid && block_aabb.intersects(aabb) {
+            self.last_place_fail = Some("player");
             return false;
         }
         if self.world.set_block(x, y, z, block) {
@@ -520,6 +567,7 @@ impl Game {
             self.dirty_save = true;
             true
         } else {
+            self.last_place_fail = Some("same");
             false
         }
     }
@@ -569,7 +617,7 @@ impl Game {
         let dir = self.player.look_dir();
         let hit = sim::raycast(&self.world, eye, dir, 5.0);
         let (x, y, z) = match hit {
-            Some(RayHit { x, y, z, nx, ny, nz }) => (x + nx, y + ny, z + nz),
+            Some(h) => self.placement_cell(h),
             None => {
                 self.stats.use_fail += 1;
                 // Place at the player's feet if nothing is in reach.
@@ -1222,6 +1270,36 @@ mod tests {
         );
         assert_eq!(g.last_placed.map(|v| v.3), Some(b::STONE));
         assert_eq!(g.inventory.held().count, 64, "creative must not consume");
+    }
+
+    #[test]
+    fn a_zero_normal_still_places_next_to_the_hit_block() {
+        let mut g = Game::new(11);
+        g.player.mode = GameMode::Creative;
+        // A ray that starts inside a solid block reports a zero normal, so the
+        // cell "in front of the face" is the block itself, which cannot be
+        // replaced: placement then did nothing at all on the console. The button
+        // has to put the block in a free neighbour instead.
+        let p = g.player.body.pos;
+        let (x, y, z) = (p.x as i32 + 2, p.y as i32, p.z as i32);
+        g.world.set_block(x, y, z, b::STONE);
+        let cell = g.placement_cell(sim::RayHit {
+            x,
+            y,
+            z,
+            nx: 0,
+            ny: 0,
+            nz: 0,
+        });
+        assert_ne!(cell, (x, y, z), "the solid block itself is not a placement cell");
+        let id = g.world.get_block(cell.0, cell.1, cell.2);
+        assert!(
+            blocks::is_replaceable(id),
+            "chosen cell {cell:?} already holds block {id}"
+        );
+        g.creative_give(b::STONE, 8);
+        assert!(g.place_block(cell.0, cell.1, cell.2, b::STONE));
+        assert_eq!(g.stats.blocks_placed, 1);
     }
 
     #[test]
