@@ -1346,7 +1346,7 @@ impl App {
     }
 
     fn draw_painter_bottom(&mut self, p: &ui::Painter) {
-        let m = ortho(gfx::BOTTOM_W as f32, gfx::BOTTOM_H as f32);
+        let m = gfx::ui_ortho_bottom(gfx::BOTTOM_W as f32, gfx::BOTTOM_H as f32);
         self.gfx.flat_begin(&m);
         self.gfx.draw_flat(&p.verts, 0, false);
         self.gfx.draw_flat(&p.tex_verts, 0, false);

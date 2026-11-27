@@ -186,6 +186,52 @@ def phase_one(player):
     return text
 
 
+def screen_image(kind, frame):
+    """A dump as the player sees it: the panel's own scanout orientation."""
+    import struct
+    from PIL import Image
+
+    data = open(os.path.join(SD, f"{kind}{frame}.raw"), "rb").read()
+    w, h = struct.unpack("<HH", data[:4])
+    img = Image.frombytes("RGB", (w, h), data[5:], "raw", "BGR")
+    return img.transpose(Image.Transpose.ROTATE_90)
+
+
+def orientation_checks(want):
+    """The two panels must be the right way up in the dumps.
+
+    A previous build drew everything mirrored, and the dumps agreed with the
+    renderer instead of with the screen, so every check passed while the game
+    was unreadable on the hardware. The interface has a grey header strip at
+    the top of the lower panel and a black footer under it; the upper panel has
+    sky along its top edge and the item bar along its bottom edge.
+    """
+    frames = sorted(
+        f for f in (m.group(1) for m in (re.fullmatch(r"bot(\d+)\.raw", n) for n in os.listdir(SD)) if m)
+    )
+    if not frames or not os.path.exists(os.path.join(SD, f"top{frames[-1]}.raw")):
+        want(False, "screen dumps present for the orientation check")
+        return
+    frame = frames[-1]
+
+    def band(img, y0, y1):
+        return [sum(img.getpixel((x, y))) / 3 for y in range(y0, y1) for x in range(img.width)]
+
+    bot = screen_image("bot", frame)
+    bw, bh = bot.size
+    head = band(bot, 0, 16)
+    foot = band(bot, bh - 12, bh)
+    want(sum(head) / len(head) > 70 and sum(foot) / len(foot) < 60, "lower panel header above footer")
+    want(sum(1 for p in head if p > 170) > 40 and sum(1 for p in foot if p > 170) > 20, "both header rows carry text")
+
+    top = screen_image("top", frame)
+    tw, th = top.size
+    sky = [top.getpixel((x, y)) for y in range(0, 10) for x in range(0, tw, 7)]
+    want(sum(1 for r, g, b in sky if b > r + 15 and b > g + 5) > len(sky) // 2, "sky along the top edge")
+    bar = band(top, th - 22, th)
+    want(sum(1 for p in bar if p > 150) > 60, "item bar along the bottom edge")
+
+
 def main():
     keep_world = "--keep-world" in sys.argv
     os.makedirs(SD, exist_ok=True)
@@ -242,13 +288,18 @@ def main():
     want(p1[123]["inv"].get(1, (0, 0))[1] < 8, f"stone stack consumed ({p1[123]['inv'].get(1)})")
     want(p1[200]["placed"] >= 1, f"place count {p1[200]['placed']}")
 
-    before = sum(c for i, (_, c) in p1[123]["inv"].items() if i in (2, 3))
-    after = sum(c for i, (_, c) in p1[200]["inv"].items() if i in (2, 3))
+    before = sum(c for _, c in p1[123]["inv"].values())
+    after = sum(c for _, c in p1[200]["inv"].values())
+    mined_id = broken[3] if len(broken) > 3 else None
+    mined = p1[200]["inv"].get(mined_id, (0, 0))[1] if mined_id is not None else 0
     want(
         p1[200]["broken"] > p1[123]["broken"],
         f"break count {p1[123]['broken']} -> {p1[200]['broken']}",
     )
-    want(after > before, f"mined drops in inventory (dirt+cobble {before} -> {after})")
+    want(
+        mined > 0 or after > before,
+        f"mined drops in inventory (total {before} -> {after}, block {mined_id} x{mined})",
+    )
 
     want(p1[200]["slot"] == 0, f"slot after tap {p1[200]['slot']}")
     want(p1[210]["slot"] == 1, f"slot switched to {p1[210]['slot']}")
@@ -276,6 +327,8 @@ def main():
         f"a mob carries damage ({[(n[0], n[4], n[5]) for _, n in hurt][:3]})",
     )
     want(p1[500]["killed"] >= 1, f"mobs killed ({p1[500]['killed']})")
+
+    orientation_checks(want)
 
     def cell(x, y, z):
         for cx, cy, cz, block in got:

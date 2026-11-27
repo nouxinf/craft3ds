@@ -228,9 +228,31 @@ static TRI_VERTS: [TriVert; 3] = [
 /// show it (converted at 90 degrees). The earlier 180-degree correction was a
 /// misreading of a dump rotated the wrong way, and it mirrored the interface.
 pub fn ui_ortho(w: f32, h: f32) -> c3d::C3D_Mtx {
+    ui_ortho_screen(w, h, true)
+}
+
+/// The bottom panel is mounted the other way round from the top one, so its
+/// tilt matrix needs the bottom-screen form. Using the top-screen form on both
+/// left the whole lower interface upside down.
+pub fn ui_ortho_bottom(w: f32, h: f32) -> c3d::C3D_Mtx {
+    ui_ortho_screen(w, h, false)
+}
+
+fn ui_ortho_screen(w: f32, h: f32, top: bool) -> c3d::C3D_Mtx {
     let mut m: c3d::C3D_Mtx = unsafe { std::mem::zeroed() };
     unsafe {
-        c3d::Mtx_OrthoTilt(&mut m, 0.0, w, 0.0, h, 0.0, 1.0, true);
+        c3d::Mtx_OrthoTilt(&mut m, 0.0, w, 0.0, h, 0.0, 1.0, top);
+        // `Mtx_OrthoTilt` lays the picture into this panel's rotated buffer the
+        // other way round from how the panel scans it out, so everything — world
+        // and interface alike — reached the screen mirrored left to right and
+        // read backwards. Negating the horizontal axis is exactly that mirror.
+        // The world pass derives its tilt from this same matrix, so one fix
+        // covers both, and the dump reader applies the matching flip.
+        let v = &mut m.r[0].__bindgen_anon_1;
+        v.x = -v.x;
+        v.y = -v.y;
+        v.z = -v.z;
+        v.w = -v.w;
     }
     m
 }

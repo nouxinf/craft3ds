@@ -1,9 +1,11 @@
 """Convert a framebuffer dump written by craft3ds (`capture.txt`) into a PNG.
 
 The dump is `u16 width, u16 height, u8 format, pixels` in the LCD's native
-24-bit BGR order, stored rotated the way the GPU writes it: the panel's row 0
-sits along its bottom edge, so transposing the buffer is exactly the picture
-the player sees. Rotating it instead mirrors one axis.
+24-bit BGR order, stored rotated the way the GPU writes it. Turning it 90
+degrees counter-clockwise reproduces exactly what the panel shows; this mapping
+was pinned by capturing the emulator window (tools/winshot.ps1) and comparing
+the two, after a plain transpose had looked plausible while the screen was
+mirrored.
 
 usage: raw2png.py <in.raw> <out.png> [transpose|rotation-degrees]
 """
@@ -34,7 +36,7 @@ def main():
         return 1
     img = Image.frombytes("RGB", (w, h), pixels, "raw", "BGR")
     if rot in ("t", "transpose"):
-        img = img.transpose(Image.Transpose.TRANSPOSE)
+        img = img.transpose(Image.Transpose.ROTATE_90)
     elif int(rot) % 360:
         img = img.rotate(int(rot), expand=True)
     img.save(dst)
