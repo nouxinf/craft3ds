@@ -1213,10 +1213,24 @@ impl Gfx {
         if ptr.is_null() {
             return;
         }
-        if class < CLASSES {
+        // Recycle a couple of buffers per size class, but do not let the pool
+        // hoard memory: a section that changes size would strand its old
+        // buffer forever and starve later uploads.
+        if class < CLASSES && self.pool[class].len() < 2 {
             self.pool[class].push(ptr);
-        } else {
-            unsafe { ctru::linearFree(ptr as *mut c_void) };
+            return;
+        }
+        unsafe { ctru::linearFree(ptr as *mut c_void) }
+    }
+
+    /// Return every recycled buffer to the system, for when an upload ran out
+    /// of linear memory and the pooled buffers are the cheapest memory to get
+    /// back.
+    pub fn compact_pools(&mut self) {
+        for class in 0..CLASSES {
+            while let Some(p) = self.pool[class].pop() {
+                unsafe { ctru::linearFree(p as *mut c_void) }
+            }
         }
     }
 

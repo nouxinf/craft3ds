@@ -158,6 +158,9 @@ struct App {
     /// Sections of dirty chunks still waiting to be rebuilt, so a chunk that
     /// does not fit in one frame's budget resumes where it stopped.
     pending: HashSet<(i32, i32, u8)>,
+    /// Section keys drawn by the last frame, so memory pressure can evict
+    /// buffers that are not on screen.
+    drawn: HashSet<(i32, i32, u8)>,
     /// Chunk revision whose sections are already queued in `pending`.
     queued_rev: HashMap<(i32, i32), u32>,
     screen: Screen,
@@ -238,6 +241,7 @@ impl App {
             game,
             sections: HashMap::new(),
             pending: HashSet::new(),
+            drawn: HashSet::new(),
             queued_rev: HashMap::new(),
             screen: if creative_start {
                 Screen::Creative
@@ -848,8 +852,50 @@ impl App {
                         }
                     }
                     None => {
-                        complete = false;
-                        fails += 1;
+                        // Free the recycled buffers and try once more; if it still
+                        // does not fit, give up on this section for this revision
+                        // rather than rebuilding and failing it every frame, which
+                        // costs a whole section build per frame.
+                        self.gfx.compact_pools();
+                        match gfx::upload_mesh(&mut self.gfx, &data.verts, &data.indices) {
+                            Some(buf) => {
+                                rebuilds += 1;
+                                if let Some(old) = self.sections.insert(key, buf) {
+                                    self.gfx.free_section(old);
+                                }
+                            }
+                            None => {
+                                // Still no room: drop a cached section that is
+                                // not on screen this frame and try that one
+                                // space, instead of rebuilding this section
+                                // every single frame with no chance of fitting.
+                                let victim = self
+                                    .sections
+                                    .keys()
+                                    .find(|k| !self.drawn.contains(*k))
+                                    .copied();
+                                let mut stored = false;
+                                if let Some(v) = victim {
+                                    if let Some(old) = self.sections.remove(&v) {
+                                        self.gfx.free_section(old);
+                                    }
+                                    self.game.world.mark_dirty(v.0, v.1);
+                                    if let Some(buf) =
+                                        gfx::upload_mesh(&mut self.gfx, &data.verts, &data.indices)
+                                    {
+                                        rebuilds += 1;
+                                        if let Some(old) = self.sections.insert(key, buf) {
+                                            self.gfx.free_section(old);
+                                        }
+                                        stored = true;
+                                    }
+                                }
+                                if !stored {
+                                    complete = false;
+                                    fails += 1;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -878,6 +924,7 @@ impl App {
     }
 
     fn render(&mut self) {
+        self.drawn.clear();
         if self.probe_mode {
             self.gfx.begin_frame(0x000000ff, 0x000000ff);
             self.gfx.force_viewport(gfx::TOP_H as u32, gfx::TOP_W as u32);
@@ -958,6 +1005,7 @@ impl App {
         opaque.sort_unstable_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
         for (key, origin, _) in &opaque {
             if let Some(buf) = self.sections.get(key) {
+                self.drawn.insert(*key);
                 self.gfx.draw_section(buf, *origin, false);
             }
         }
@@ -992,6 +1040,7 @@ impl App {
         clear.sort_unstable_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
         for (key, origin, _) in &clear {
             if let Some(buf) = self.sections.get(key) {
+                self.drawn.insert(*key);
                 self.gfx.draw_section(buf, *origin, true);
             }
         }
