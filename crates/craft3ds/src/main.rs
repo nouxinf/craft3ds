@@ -617,21 +617,6 @@ impl App {
         let fov = 70.0f32.to_radians();
         let aspect = gfx::TOP_W as f32 / gfx::TOP_H as f32;
         let far = self.radius as f32 * 16.0 + 24.0;
-        let mut proj: c3d::C3D_Mtx = unsafe { std::mem::zeroed() };
-        let mut view: c3d::C3D_Mtx = unsafe { std::mem::zeroed() };
-        let mut pv: c3d::C3D_Mtx = unsafe { std::mem::zeroed() };
-        unsafe {
-            c3d::Mtx_PerspTilt(&mut proj, fov, aspect, 0.05, far, false);
-            c3d::Mtx_LookAt(
-                &mut view,
-                gfx::fvec(eye.x, eye.y, eye.z, 1.0),
-                gfx::fvec(eye.x + dir.x, eye.y + dir.y, eye.z + dir.z, 1.0),
-                gfx::fvec(0.0, 1.0, 0.0, 0.0),
-                false,
-            );
-            c3d::Mtx_Multiply(&mut pv, &view, &proj);
-        }
-
         self.gfx.fog_start = far * 0.60;
         self.gfx.fog_end = far * 0.92;
         let [sr, sg, sb] = self.sky_rgb();
@@ -722,14 +707,10 @@ impl App {
             }
         }
 
-        // Entities and the block highlight share one flat batch in world space.
-        let mut world_ui: Vec<FlatVertex> = Vec::with_capacity(512);
-        self.build_entities(&mut world_ui);
-        self.build_highlight(&mut world_ui);
-        if !world_ui.is_empty() {
-            self.gfx.flat_begin(&pv);
-            self.gfx.draw_flat(&world_ui, 0, true);
-        }
+        // Entities and the block highlight: projected on the CPU, like the
+        // terrain, because the flat program has no z coordinate of its own.
+        self.draw_entities();
+        self.draw_highlight();
 
         // Top screen interface.
         let mut top = ui::Painter::new();
@@ -766,52 +747,91 @@ impl App {
         [r.min(255) as u8, g.min(255) as u8, b.min(255) as u8]
     }
 
-    fn build_entities(&self, out: &mut Vec<FlatVertex>) {
+    /// Draw every mob as three projected boxes, each with its own depth so the
+    /// sections in front of it keep winning the depth test.
+    fn draw_entities(&mut self) {
+        let eye = self.game.player.eye();
+        let mut list: Vec<([f32; 3], f32, f32, MobKind, bool)> = Vec::new();
         for e in &self.game.entities {
-            if !e.alive {
-                continue;
+            if e.alive {
+                let p = e.body.pos;
+                list.push((
+                    [p.x, p.y, p.z],
+                    e.body.width.max(0.2),
+                    e.body.height.max(0.2),
+                    e.kind,
+                    e.hurt_time > 0.0,
+                ));
             }
-            let (body, head, legs) = mob_colours(e.kind);
-            let hurt = e.hurt_time > 0.0;
+        }
+        // Far to near, so a mob drawn later is the one nearer the camera.
+        list.sort_unstable_by(|a, b| {
+            let d = |v: &([f32; 3], f32, f32, MobKind, bool)| {
+                let (dx, dy, dz) = (v.0[0] - eye.x, v.0[1] - eye.y, v.0[2] - eye.z);
+                dx * dx + dy * dy + dz * dz
+            };
+            d(b).partial_cmp(&d(a)).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut buf: Vec<FlatVertex> = Vec::with_capacity(256);
+        for (pos, w, h, kind, hurt) in list {
+            let (body, head, legs) = mob_colours(kind);
             let body = if hurt { [255, 130, 130, 255] } else { body };
             let head = if hurt { [255, 150, 150, 255] } else { head };
-            let p = e.body.pos;
-            let w = e.body.width.max(0.2);
-            let h = e.body.height.max(0.2);
-            push_box(
-                out,
-                [p.x - w * 0.45, p.y, p.z - w * 0.28],
-                [p.x + w * 0.45, p.y + h * 0.42, p.z + w * 0.28],
+            let (x, y, z) = (pos[0], pos[1], pos[2]);
+            buf.clear();
+            let legs_ok = push_box(
+                &mut buf,
+                &self.gfx,
+                [x - w * 0.45, y, z - w * 0.28],
+                [x + w * 0.45, y + h * 0.42, z + w * 0.28],
                 legs,
             );
-            push_box(
-                out,
-                [p.x - w * 0.5, p.y + h * 0.40, p.z - w * 0.3],
-                [p.x + w * 0.5, p.y + h * 0.78, p.z + w * 0.3],
-                body,
-            );
             let hw = w * 0.6;
-            push_box(
-                out,
-                [p.x - hw, p.y + h * 0.78, p.z - hw],
-                [p.x + hw, p.y + h, p.z + hw],
-                head,
-            );
+            let body_ok = legs_ok
+                && push_box(
+                    &mut buf,
+                    &self.gfx,
+                    [x - w * 0.5, y + h * 0.40, z - w * 0.3],
+                    [x + w * 0.5, y + h * 0.78, z + w * 0.3],
+                    body,
+                );
+            let head_ok = body_ok
+                && push_box(
+                    &mut buf,
+                    &self.gfx,
+                    [x - hw, y + h * 0.78, z - hw],
+                    [x + hw, y + h, z + hw],
+                    head,
+                );
+            if head_ok {
+                let (dx, dy, dz) = (x - eye.x, y - eye.y, z - eye.z);
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                self.gfx.draw_world(&buf, (dist / 96.0).clamp(0.0, 1.0));
+            }
         }
     }
 
-    fn build_highlight(&self, out: &mut Vec<FlatVertex>) {
+    /// The aimed block's outline, projected like the terrain rather than handed
+    /// to the shader as a world position.
+    fn draw_highlight(&mut self) {
         let eye = self.game.player.eye();
         let dir = self.game.player.look_dir();
-        if let Some(hit) = sim::raycast(&self.game.world, eye, dir, 5.0) {
-            let (x, y, z) = (hit.x as f32, hit.y as f32, hit.z as f32);
-            let e = 0.004;
-            push_box(
-                out,
-                [x - e, y - e, z - e],
-                [x + 1.0 + e, y + 1.0 + e, z + 1.0 + e],
-                [0, 0, 0, 70],
-            );
+        let Some(hit) = sim::raycast(&self.game.world, eye, dir, 5.0) else {
+            return;
+        };
+        let (x, y, z) = (hit.x as f32, hit.y as f32, hit.z as f32);
+        let e = 0.004;
+        let mut buf: Vec<FlatVertex> = Vec::with_capacity(36);
+        if push_box(
+            &mut buf,
+            &self.gfx,
+            [x - e, y - e, z - e],
+            [x + 1.0 + e, y + 1.0 + e, z + 1.0 + e],
+            [0, 0, 0, 70],
+        ) {
+            let (dx, dy, dz) = (x + 0.5 - eye.x, y + 0.5 - eye.y, z + 0.5 - eye.z);
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            self.gfx.draw_world(&buf, (dist / 96.0).clamp(0.0, 1.0));
         }
     }
 
@@ -1273,7 +1293,16 @@ fn mob_colours(kind: MobKind) -> (Color, Color, Color) {
 }
 
 /// Six faces of an axis-aligned box, flat shaded so edges stay readable.
-fn push_box(out: &mut Vec<FlatVertex>, min: [f32; 3], max: [f32; 3], color: Color) {
+/// Push one world-space box as projected screen-space triangles. Returns false
+/// (and leaves nothing to draw) when a corner is behind the near plane, which
+/// is what previously turned a mob into a screen-wide smear.
+fn push_box(
+    out: &mut Vec<FlatVertex>,
+    gfx: &Gfx,
+    min: [f32; 3],
+    max: [f32; 3],
+    color: Color,
+) -> bool {
     let faces: [([[f32; 3]; 4], f32); 6] = [
         (
             [
@@ -1338,14 +1367,22 @@ fn push_box(out: &mut Vec<FlatVertex>, min: [f32; 3], max: [f32; 3], color: Colo
             (color[2] as f32 * f) as u8,
             color[3],
         ];
-        let v = |p: [f32; 3]| FlatVertex::new(p[0], p[1], uv.0, uv.1, col);
-        out.push(v(quad[0]));
-        out.push(v(quad[1]));
-        out.push(v(quad[2]));
-        out.push(v(quad[0]));
-        out.push(v(quad[2]));
-        out.push(v(quad[3]));
+        let mut pts = [[0.0f32; 2]; 4];
+        for i in 0..4 {
+            match gfx.project_world(quad[i]) {
+                Some(p) => pts[i] = p,
+                None => return false,
+            }
+        }
+        let v = |p: [f32; 2]| FlatVertex::new(p[0], p[1], uv.0, uv.1, col);
+        out.push(v(pts[0]));
+        out.push(v(pts[1]));
+        out.push(v(pts[2]));
+        out.push(v(pts[0]));
+        out.push(v(pts[2]));
+        out.push(v(pts[3]));
     }
+    true
 }
 
 fn save_game(game: &Game) {

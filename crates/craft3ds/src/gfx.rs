@@ -264,6 +264,10 @@ pub struct Gfx {
     world_pv: [f32; 16],
     /// Camera position for the frame, used to depth-sort sections.
     world_eye: [f32; 3],
+    /// Rows 0 and 1 of the interface's ortho-tilt matrix. The world is projected
+    /// on the CPU, so it needs the same LCD rotation as the interface; without
+    /// it the world is drawn 90 degrees out of step with the UI.
+    world_tilt: [[f32; 4]; 2],
     /// Whether the current flat batch samples a texture.
     textured: bool,
     /// Clip-space vertex buffer in linear memory, the only kind citro3d can
@@ -539,6 +543,7 @@ impl Gfx {
                 fog_color: [0.62, 0.76, 1.0],
                 world_pv: [0.0; 16],
                 world_eye: [0.0; 3],
+                world_tilt: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
                 textured: true,
                 proj_buf,
                 proj_cap,
@@ -739,6 +744,8 @@ impl Gfx {
         self.world_eye = eye;
         unsafe {
             self.world_pv = *pv;
+            let tilt = ui_ortho(TOP_W as f32, TOP_H as f32);
+            self.world_tilt = [row(&tilt, 0), row(&tilt, 1)];
             c3d::C3D_BindProgram(&mut self.flat.sp);
             self.apply_flat_attrs();
             self.ui_tev();
@@ -883,8 +890,19 @@ impl Gfx {
                         // away from what the display shows, so both axes flip.
                         let x = v.x * iw;
                         let y = v.y * iw;
+                        // The interface reaches the framebuffer through
+                        // Mtx_OrthoTilt, which is what turns 400x240 into the
+                        // panel's 240x400. The world is projected on the CPU,
+                        // so put it through the same matrix: NDC to a 400x240
+                        // pixel, then that rotation.
+                        let px = (x * 0.5 + 0.5) * TOP_W as f32;
+                        let py = (0.5 - y * 0.5) * TOP_H as f32;
+                        let t = self.world_tilt;
                         out.push(FlatVertex {
-                            pos: [x, y],
+                            pos: [
+                                t[0][0] * px + t[0][1] * py + t[0][3],
+                                t[1][0] * px + t[1][1] * py + t[1][3],
+                            ],
                             uv: [v.u, v.v],
                             color: v.c,
                         });
@@ -903,6 +921,32 @@ impl Gfx {
         let dist = (ex * ex + ey * ey + ez * ez).sqrt();
         self.draw_world(&out, (dist / 96.0).clamp(0.0, 1.0));
         self.scratch = out;
+    }
+
+    /// Project one world-space point all the way to a framebuffer pixel: the
+    /// same NDC -> 400x240 pixel -> LCD tilt path the chunk mesher uses.
+    /// Batches built outside the mesher (entity boxes, the block highlight)
+    /// need this; the flat program only has room for two coordinates, so
+    /// handing it a world position would drop z and smear the box over the
+    /// screen.
+    pub fn project_world(&self, p: [f32; 3]) -> Option<[f32; 2]> {
+        let m = self.world_pv;
+        let cx = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12];
+        let cy = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
+        let cw = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+        if cw < NEAR_PLANE {
+            return None;
+        }
+        let iw = 1.0 / cw;
+        let x = cx * iw;
+        let y = cy * iw;
+        let px = (x * 0.5 + 0.5) * TOP_W as f32;
+        let py = (0.5 - y * 0.5) * TOP_H as f32;
+        let t = self.world_tilt;
+        Some([
+            t[0][0] * px + t[0][1] * py + t[0][3],
+            t[1][0] * px + t[1][1] * py + t[1][3],
+        ])
     }
 
     /// Begin the flat (float vertex) pass with a projection matrix.
