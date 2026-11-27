@@ -722,6 +722,12 @@ impl Gfx {
     }
 
     /// Point citro3d at one vertex buffer for the next draw.
+    /// One interleaved buffer holding position, uv and colour.
+    ///
+    /// The buffer number and permutation are the pair this renderer has always
+    /// needed: registering the buffer as 3 and permuting the three attributes
+    /// onto 0..2 draws, while making the two agree (buffer 0, permutation 0)
+    /// leaves the screen with nothing but sky. Leave it alone.
     unsafe fn set_buffer(&mut self, data: *const c_void, stride: isize, count: i32, perm: u64) {
         c3d::BufInfo_Init(&mut self.buf);
         c3d::BufInfo_Add(&mut self.buf, data, stride, count, perm);
