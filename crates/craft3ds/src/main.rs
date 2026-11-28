@@ -273,7 +273,16 @@ struct App {
 impl App {
     fn new() -> App {
         let seed = unsafe { (sys::osGetTime() as u64) ^ 0x5DEECE66D };
-        let mut game = load_game().unwrap_or_else(|| Game::new(seed));
+        // A hidden check can boot a world by its seed instead of the save, so a
+        // run can happen in the player's world without touching their save.
+        // Pair it with `nosave.txt`, which `save_game` honours.
+        let seed_override = std::fs::read_to_string(format!("{SAVE_DIR}/seed.txt"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let mut game = match seed_override {
+            Some(s) => Game::new(s),
+            None => load_game().unwrap_or_else(|| Game::new(seed)),
+        };
         if game.player.dead {
             // A world saved at the moment of death must not load into a corpse:
             // the player would spawn unable to mine or place, with no obvious
@@ -2337,6 +2346,10 @@ fn push_box_batches(
 }
 
 fn save_game(game: &Game) {
+    // Verification runs must never overwrite the player's world.
+    if std::path::Path::new("sdmc:/3ds/craft3ds/nosave.txt").exists() {
+        return;
+    }
     let data = game.to_bytes();
     if let Err(e) = std::fs::create_dir_all(SAVE_DIR) {
         println!("save: cannot create directory: {e}");
