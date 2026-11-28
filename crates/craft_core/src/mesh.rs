@@ -104,7 +104,18 @@ pub fn build_section(
                     continue;
                 }
                 let def = blocks::def(id);
-                let target = if def.liquid || (def.cutout && id != b::LEAVES_OAK && id != b::LEAVES_BIRCH && id != b::LEAVES_SPRUCE && id != b::GLASS && id != b::GLASS_PANE) {
+                // Water is not blended. Its tile is only 60% opaque, so the
+                // blend pass let the sand and stone of the pond bed through and
+                // a lake read as a hole with a lid. Drawn alpha-tested in the
+                // opaque pass with depth written, it covers what is under it and
+                // looks like water.
+                let target = if def.cutout
+                    && id != b::LEAVES_OAK
+                    && id != b::LEAVES_BIRCH
+                    && id != b::LEAVES_SPRUCE
+                    && id != b::GLASS
+                    && id != b::GLASS_PANE
+                {
                     &mut transparent
                 } else {
                     &mut opaque
@@ -367,8 +378,16 @@ fn emit_liquid(
     } else {
         14
     };
-    let sky = world.sky_light(wx, wy, wz);
-    let blk = world.block_light(wx, wy, wz);
+    // Light the surface from the air above it, not from the water itself: sky
+    // light does not pass through water, so a pool lit by its own cell was a
+    // black slab with black sides.
+    let (lx_, ly_, lz_) = if above == b::AIR {
+        (wx, wy + 1, wz)
+    } else {
+        (wx, wy, wz)
+    };
+    let sky = world.sky_light(lx_, ly_, lz_);
+    let blk = world.block_light(lx_, ly_, lz_);
     let light = combined_brightness(sky, blk, daylight);
     // Top face.
     if above != id {
@@ -520,11 +539,13 @@ mod tests {
     }
 
     #[test]
-    fn water_goes_to_the_transparent_mesh() {
+    fn water_draws_solid_in_the_opaque_mesh() {
+        // See-through water showed the pond bed, which read as a hole in the
+        // ground, so water is opaque geometry now.
         let w = flat_world(b::WATER);
         let (opaque, trans) = build_section(&w, ChunkPos(0, 0), 0, 1.0);
-        assert!(opaque.is_empty());
-        assert!(!trans.is_empty());
+        assert!(!opaque.is_empty());
+        assert!(trans.is_empty());
     }
 
     #[test]
