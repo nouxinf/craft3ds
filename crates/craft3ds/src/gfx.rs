@@ -230,7 +230,6 @@ static TRI_VERTS: [TriVert; 3] = [
 pub fn ui_ortho(w: f32, h: f32) -> c3d::C3D_Mtx {
     ui_ortho_screen(w, h, true)
 }
-
 /// The bottom panel is mounted the other way round from the top one, so its
 /// tilt matrix needs the bottom-screen form. Using the top-screen form on both
 /// left the whole lower interface upside down.
@@ -297,7 +296,6 @@ pub struct Gfx {
     /// Rows 0 and 1 of the interface's ortho-tilt matrix. The world is projected
     /// on the CPU, so it needs the same LCD rotation as the interface; without
     /// it the world is drawn 90 degrees out of step with the UI.
-    world_tilt: [[f32; 4]; 2],
     /// Whether the current flat batch samples a texture.
     textured: bool,
     /// Colour for the plain pass to emit from the combiner constant, if any.
@@ -660,7 +658,6 @@ impl Gfx {
                 fog_color: [0.62, 0.76, 1.0],
                 world_pv: [0.0; 16],
                 world_eye: [0.0; 3],
-                world_tilt: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
                 textured: true,
                 plain_const: None,
                 tev_key: 0,
@@ -920,8 +917,6 @@ impl Gfx {
         self.world_eye = eye;
         unsafe {
             self.world_pv = *pv;
-            let tilt = ui_ortho(TOP_W as f32, TOP_H as f32);
-            self.world_tilt = [row(&tilt, 0), row(&tilt, 1)];
             // Build both halves of the camera with citro3d's own matrix code:
             // the game's matrices use the other storage convention, and mixing
             // the two silently transposed the world.
@@ -954,24 +949,42 @@ impl Gfx {
                 c3d::C3D_FVUnifSet(ctru::GPU_VERTEX_SHADER, self.locs.fogcol, c[0], c[1], c[2], 1.0);
                 c3d::C3D_CullFace(ctru::GPU_CULL_NONE);
             }
+        }
+        // Entity boxes and the block highlight are pixel-projected, so leave
+        // that pass ready. Terrain draws rebind the terrain program, hence the
+        // reset: it has to be set up again before the first such batch.
+        self.flat_world_begin();
+        self.flat_active = false;
+    }
+
+    /// The flat pass for already-projected world geometry: pixel coordinates
+    /// with the interface projection, the atlas, alpha blending and depth.
+    /// Entity boxes and the block highlight come through here; liquids and
+    /// plants instead use the terrain shader, whose depth they share with the
+    /// land.
+    pub fn flat_world_begin(&mut self) {
+        self.flat_active = true;
+        self.bound_prog = 2;
+        unsafe {
             c3d::C3D_BindProgram(&mut self.flat.sp);
             self.apply_flat_attrs();
             self.ui_tev();
             c3d::C3D_TexBind(0, &mut self.atlas.tex);
-            self.bound_prog = 2;
-            let ident = [
-                1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
-                1.0,
-            ];
+            // Pixel coordinates, with the same interface matrix the HUD uses.
+            // Feeding pixel coordinates through `world_tilt` instead collapsed
+            // every box and liquid triangle onto a single point, because that
+            // matrix is already a projection.
+            let pm = ui_ortho(TOP_W as f32, TOP_H as f32);
             let base = self.locs.proj;
             for i in 0..4usize {
+                let r = row(&pm, i);
                 c3d::C3D_FVUnifSet(
                     ctru::GPU_VERTEX_SHADER,
                     base + i as i32,
-                    ident[i * 4],
-                    ident[i * 4 + 1],
-                    ident[i * 4 + 2],
-                    ident[i * 4 + 3],
+                    r[0],
+                    r[1],
+                    r[2],
+                    r[3],
                 );
             }
             c3d::C3D_FVUnifSet(ctru::GPU_VERTEX_SHADER, self.locs.texscale, 1.0, 1.0, 1.0, 1.0);
@@ -1000,8 +1013,12 @@ impl Gfx {
     /// mob and highlight boxes project to pixels with one texel of the atlas
     /// smeared over every face, which painted them as featureless grey slabs
     /// lying on the ground; they carry their own colour and do not need it.
-    pub fn draw_world_plain(&mut self, verts: &[FlatVertex], depth: f32) {
-        self.draw_world_impl(verts, depth, true);
+    pub fn draw_world_plain(&mut self, verts: &[FlatVertex], _depth: f32) {
+        // Entity boxes carry a CPU-computed depth, which cannot be made to match
+        // the terrain shader's own depth buffer, so they are placed at the near
+        // end instead: they always draw over the land rather than vanishing
+        // into it. Mobs are drawn far to near, so the nearest one still wins.
+        self.draw_world_impl(verts, 0.0, true);
     }
 
     fn draw_world_impl(&mut self, verts: &[FlatVertex], depth: f32, plain: bool) {
@@ -1143,20 +1160,18 @@ impl Gfx {
                 while j + 1 < pn {
                     for k in [0usize, j, j + 1] {
                         let v = &poly[k];
-                        let iw = 1.0 / v.w;
-                        // The LCD framebuffer the transfer writes is 180 degrees
-                        // away from what the display shows, so both axes flip.
-                        let x = v.x * iw;
-                        let y = v.y * iw;
                         // 400x240 pixels: the flat pass puts them through
                         // Mtx_OrthoTilt, which is what rotates them onto the
                         // panel. Tilting them here as well put every liquid
                         // section off screen.
+                        // Same pixel placement as `project_world`: the tilt
+                        // matrix that entity boxes and the block highlight go
+                        // through. Building a separate ortho here put liquids on
+                        // the opposite side of the frame from their own shore,
+                        // so water painted the sky and the beach stayed dry.
+                        let pos = self.pixel_from_clip(v.x, v.y, v.w);
                         out.push(FlatVertex {
-                            pos: [
-                                (x * 0.5 + 0.5) * TOP_W as f32,
-                                (y * 0.5 + 0.5) * TOP_H as f32,
-                            ],
+                            pos,
                             uv: [v.u, v.v],
                             color: v.c,
                         });
@@ -1196,16 +1211,12 @@ impl Gfx {
             );
             ((ex * ex + ey * ey + ez * ez).sqrt() / 96.0).clamp(0.0, 1.0)
         };
-        // Plain screen projection: the interface matrix also mirrors x, which
-        // put this batch entirely off the left edge.
-        let mut proj: c3d::C3D_Mtx = unsafe { std::mem::zeroed() };
-        unsafe {
-            c3d::Mtx_OrthoTilt(&mut proj, 0.0, TOP_W as f32, 0.0, TOP_H as f32, 0.0, 1.0, true);
-        }
-        // The projection is the same for every liquid batch, so the flat pass
-        // is begun once per frame; only the buffer and the depth uniform change.
+        // Vertices already carry the tilt, exactly like the entity boxes, so the
+        // pass draws with the identity matrix `world_begin` installed. Beginning
+        // a fresh projection here used to leave the boxes that follow sharing it,
+        // which placed every mob somewhere other than its body.
         if !self.flat_active {
-            self.flat_begin(&proj);
+            self.flat_world_begin();
         }
         self.draw_world(&out, depth);
         self.scratch = out;
@@ -1241,7 +1252,7 @@ impl Gfx {
         self.flat_active = false;
     }
 
-    fn draw_section_gpu(&mut self, buf: &SectionBuf, origin: [f32; 3], _transparent: bool) {
+    pub fn draw_section_gpu(&mut self, buf: &SectionBuf, origin: [f32; 3], _transparent: bool) {
         if buf.icount == 0 {
             return;
         }
@@ -1289,15 +1300,39 @@ impl Gfx {
     /// with a single depth per draw need this: a made-up depth let mobs jump in
     /// front of terrain they were standing behind.
     pub fn project_world_depth(&self, p: [f32; 3]) -> Option<([f32; 2], f32)> {
-        let m = self.world_pv;
-        let cw = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+        let (cz, cw) = self.clip_z_w(p);
         if cw < NEAR_PLANE {
             return None;
         }
-        let cz = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14];
-        let depth = (cz / cw * 0.5 + 0.5).clamp(0.0, 1.0);
+        // citro3d's projection already writes clip z in 0..1, the range the
+        // depth buffer stores. The -1..1 form put every box a whole near-plane
+        // behind where it stands, so mobs lost the depth test against ground
+        // they were visibly in front of.
+        let depth = (cz / cw).clamp(0.0, 1.0);
         let px = self.project_world(p)?;
         Some((px, depth))
+    }
+
+    /// Clip-space z and w for a world point, from the camera matrix the same
+    /// projection puts on screen.
+    fn clip_z_w(&self, p: [f32; 3]) -> (f32, f32) {
+        let m = self.world_pv;
+        (
+            m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+            m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15],
+        )
+    }
+
+    /// Turn clip-space x/y/w into the pixel coordinates a flat batch expects.
+    /// One function for terrain-projected liquids, entity boxes and the block
+    /// highlight, so they cannot drift apart again.
+    fn pixel_from_clip(&self, cx: f32, cy: f32, cw: f32) -> [f32; 2] {
+        let iw = 1.0 / cw;
+        let x = cx * iw;
+        let y = cy * iw;
+        let px = (x * 0.5 + 0.5) * TOP_W as f32;
+        let py = (0.5 - y * 0.5) * TOP_H as f32;
+        [px, py]
     }
 
     /// Project one world-space point all the way to a framebuffer pixel: the
@@ -1314,16 +1349,7 @@ impl Gfx {
         if cw < NEAR_PLANE {
             return None;
         }
-        let iw = 1.0 / cw;
-        let x = cx * iw;
-        let y = cy * iw;
-        let px = (x * 0.5 + 0.5) * TOP_W as f32;
-        let py = (0.5 - y * 0.5) * TOP_H as f32;
-        let t = self.world_tilt;
-        Some([
-            t[0][0] * px + t[0][1] * py + t[0][3],
-            t[1][0] * px + t[1][1] * py + t[1][3],
-        ])
+        Some(self.pixel_from_clip(cx, cy, cw))
     }
 
     /// Begin the flat (float vertex) pass with a projection matrix.

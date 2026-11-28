@@ -1459,7 +1459,7 @@ impl App {
             if let Some(buf) = self.sections.get(key) {
                 if !buf.liquid {
                     self.drawn.insert(*key);
-                    self.gfx.draw_section(buf, *origin, true);
+                    self.gfx.draw_section_gpu(buf, *origin, true);
                 }
             }
         }
@@ -1467,7 +1467,9 @@ impl App {
             if let Some(buf) = self.sections.get(key) {
                 if buf.liquid {
                     self.drawn.insert(*key);
-                    self.gfx.draw_section_flat(buf, *origin, true);
+                    // Liquids go through the terrain shader, the only path whose
+                    // depth is the one the land around them was drawn with.
+                    self.gfx.draw_section_gpu(buf, *origin, true);
                 }
             }
         }
@@ -1539,6 +1541,11 @@ impl App {
     /// sections in front of it keep winning the depth test.
     fn draw_entities(&mut self) {
         let eye = self.game.player.eye();
+        // Entity boxes are pixel-projected through the same tilt every other
+        // flat world draw uses, so make sure that pass is the one bound: after
+        // the terrain pass it holds the terrain program, and after the liquid
+        // pass it holds the flat setup already.
+        self.gfx.flat_world_begin();
         // Diagnostic: one solid box three blocks ahead in pure red, through the
         // same draw path the mobs use.
         if std::path::Path::new("sdmc:/3ds/craft3ds/boxred.txt").exists() {
@@ -1553,7 +1560,7 @@ impl App {
                 &mut red,
             );
             for (b, d) in &red {
-                self.gfx.draw_world(b, *d);
+                self.gfx.draw_world_plain(b, *d);
             }
         }
         let mut list: Vec<([f32; 3], f32, f32, MobKind, bool)> = Vec::new();
@@ -1610,7 +1617,7 @@ impl App {
             );
             if ok {
                 for (b, d) in &batches {
-                    self.gfx.draw_world(b, *d);
+                    self.gfx.draw_world_plain(b, *d);
                 }
             }
         }
