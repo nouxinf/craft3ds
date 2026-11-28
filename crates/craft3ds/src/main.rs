@@ -1276,7 +1276,9 @@ impl App {
         // avoid evicting a section that is on screen. It is cleared just before
         // this frame's list is built.
         if self.probe_mode {
-            self.gfx.begin_frame(0x000000ff, 0x000000ff);
+            if !self.gfx.begin_frame(0x000000ff, 0x000000ff) {
+                return;
+            }
             self.gfx.force_viewport(gfx::TOP_H as u32, gfx::TOP_W as u32);
             self.gfx
                 .layout_probe(gfx::TOP_W as f32, gfx::TOP_H as f32, [255, 255, 255, 255]);
@@ -1290,7 +1292,9 @@ impl App {
         }
         if self.test_mode {
             // Isolation mode: clear, then draw the minimal triangle.
-            self.gfx.begin_frame(0x202020ff, 0x202020ff);
+            if !self.gfx.begin_frame(0x202020ff, 0x202020ff) {
+                return;
+            }
             self.gfx.minimal_triangle();
             self.gfx.end_frame();
             return;
@@ -1308,7 +1312,9 @@ impl App {
         } else {
             self.sky_color()
         };
-        self.gfx.begin_frame(sky, 0x0a0a10ff);
+        if !self.gfx.begin_frame(sky, 0x0a0a10ff) {
+            return;
+        }
         // Only now is the GPU done with the previous frame: C3D_FrameBegin with
         // SYNCDRAW waits for it. Uploading and recycling section buffers before
         // that point rewrote vertex memory the GPU was still drawing from, which
@@ -1392,6 +1398,7 @@ impl App {
         // Far to near: with CPU projection every fragment sits at the same
         // depth, so the near section has to be drawn last to win.
         opaque.sort_unstable_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        self.gfx.terrain_pass_begin();
         for (key, origin, _) in &opaque {
             if let Some(buf) = self.sections.get(key) {
                 self.drawn.insert(*key);
@@ -1443,13 +1450,25 @@ impl App {
         // That is why the pass is no longer dropped while submerged: dropping
         // it hid every lake and left the shore looking like a cross-section of
         // the world.
+        // Both halves of this pass are drawn solid, so plants and liquids can
+        // be separated: the terrain program and its state are then set up once
+        // for all the plants and once for all the liquids, instead of per
+        // section. That per-section setup is what ran a heavy view out of GPU
+        // command buffer space.
+        self.gfx.terrain_pass_begin();
         for (key, origin, _) in &clear {
             if let Some(buf) = self.sections.get(key) {
-                self.drawn.insert(*key);
-                if buf.liquid {
-                    self.gfx.draw_section_flat(buf, *origin, true);
-                } else {
+                if !buf.liquid {
+                    self.drawn.insert(*key);
                     self.gfx.draw_section(buf, *origin, true);
+                }
+            }
+        }
+        for (key, origin, _) in &clear {
+            if let Some(buf) = self.sections.get(key) {
+                if buf.liquid {
+                    self.drawn.insert(*key);
+                    self.gfx.draw_section_flat(buf, *origin, true);
                 }
             }
         }

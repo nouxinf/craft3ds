@@ -33,6 +33,12 @@ extern "C" {
 /// Depth clear value: 1.0 in 24-bit fixed point, i.e. "as far as possible".
 pub const DEPTH_FAR: u32 = 0x00FF_FFFF;
 
+/// Hard ceiling on world draw calls per frame. The GPU command buffer is
+/// 0x40000 bytes and libctru aborts the app when a frame runs past it, so a
+/// view that somehow outruns the culling loses its farthest sections instead
+/// of crashing.
+pub const MAX_WORLD_DRAWS: u32 = 1200;
+
 /// Colour buffer format and display-transfer format used for both LCDs.
 ///
 /// The LCDs hold 24-bit BGR8 pixels, so the transfer must read 32-bit RGBA8 and
@@ -305,6 +311,22 @@ pub struct Gfx {
     /// build (every MODULATE samples the atlas at full white), so an exact
     /// overlay colour has to come from the constant instead.
     plain_const: Option<u32>,
+    /// What the command list already has set up: 1 = interface TEV, 2 = plain
+    /// TEV (with `tev_const`), 3 = neither. Re-sending a TEV setup costs more
+    /// commands than the draw itself, and a frame looking down at the ground
+    /// draws hundreds of sections; the 0x40000-byte command buffer ran out and
+    /// libctru's GPUCMD_AddInternal svcBreak'd the whole app. Rebuilt per frame.
+    tev_key: u8,
+    tev_const: u32,
+    /// 1 = terrain, 2 = flat, 3 = the minimal-triangle program.
+    bound_prog: u8,
+    /// The flat program's screen projection is the same for every liquid batch,
+    /// so the pass is begun once per frame instead of once per section.
+    flat_active: bool,
+    /// True between a successful C3D_FrameBegin and C3D_FrameEnd. FrameEnd sets
+    /// the GPU command buffer to NULL, so issuing a draw after a failed begin
+    /// or a second end would hit libctru's `!gpuCmdBuf` svcBreak.
+    frame_open: bool,
     /// Clip-space vertex buffer in linear memory, the only kind citro3d can
     /// hand to the GPU.
     proj_buf: *mut u8,
@@ -648,6 +670,11 @@ impl Gfx {
                 world_tilt: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
                 textured: true,
                 plain_const: None,
+                tev_key: 0,
+                tev_const: 0,
+                bound_prog: 0,
+                flat_active: false,
+                frame_open: false,
                 proj_buf,
                 proj_cap,
                 world_mvp: [[0.0; 4]; 4],
@@ -668,8 +695,15 @@ impl Gfx {
         }
     }
 
-    pub fn begin_frame(&mut self, clear_top: u32, clear_bottom: u32) {
+    /// Returns false when the GPU refused a new frame. The caller must not
+    /// draw anything in that case: there is no command buffer to draw into.
+    pub fn begin_frame(&mut self, clear_top: u32, clear_bottom: u32) -> bool {
         self.stats = FrameStats::default();
+        // The command list is rebuilt from scratch every frame, so the cached
+        // pipeline state describes a list that no longer exists.
+        self.tev_key = 0;
+        self.bound_prog = 0;
+        self.flat_active = false;
         // One allocation arena per frame. The GPU executes the whole frame's
         // command list at C3D_FrameEnd, not during the build, so a batch may
         // never reuse the memory of an earlier one: it would overwrite the
@@ -679,7 +713,12 @@ impl Gfx {
         unsafe {
             self.clear_top = clear_top;
             self.clear_bottom = clear_bottom;
-            self.stats.frame_ok =            c3d::C3D_FrameBegin(c3d::C3D_FRAME_SYNCDRAW);
+            let started = c3d::C3D_FrameBegin(c3d::C3D_FRAME_SYNCDRAW);
+            self.stats.frame_ok = started;
+            self.frame_open = started;
+            if !started {
+                return false;
+            }
             // Clear right before selecting the target, exactly as the citro3d
             // examples do: the clear applies to the target being drawn into.
             // The depth value is 24-bit fixed point: passing 0 clears depth to
@@ -688,9 +727,14 @@ impl Gfx {
             c3d::C3D_RenderTargetClear(self.top, c3d::C3D_CLEAR_ALL, clear_top, DEPTH_FAR);
             self.stats.target_ok = c3d::C3D_FrameDrawOn(self.top);
         }
+        true
     }
 
     pub fn end_frame(&mut self) {
+        if !self.frame_open {
+            return;
+        }
+        self.frame_open = false;
         unsafe {
             c3d::C3D_FrameEnd(0);
         }
@@ -767,6 +811,7 @@ impl Gfx {
     pub fn minimal_triangle(&mut self) {
         unsafe {
             c3d::C3D_BindProgram(&mut self.tri.sp);
+            self.bound_prog = 3;
             c3d::C3D_SetAttrInfo(&mut self.attr_tri);
 
             let mut m: c3d::C3D_Mtx = std::mem::zeroed();
@@ -830,6 +875,10 @@ impl Gfx {
     /// the stage, which is why the textured pass ignored the vertex colour and
     /// every fill took the atlas tile's own colour.
     fn ui_tev(&mut self) {
+        if self.tev_key == 1 {
+            return;
+        }
+        self.tev_key = 1;
         unsafe {
             let env = c3d::C3D_GetTexEnv(0);
             c3d::C3D_TexEnvInit(env);
@@ -846,6 +895,12 @@ impl Gfx {
 
     /// Vertex colour only, for batches that must not sample a texture.
     fn plain_tev(&mut self) {
+        let key = self.plain_const.unwrap_or(0);
+        if self.tev_key == 2 && self.tev_const == key {
+            return;
+        }
+        self.tev_key = 2;
+        self.tev_const = key;
         unsafe {
             let env = c3d::C3D_GetTexEnv(0);
             c3d::C3D_TexEnvInit(env);
@@ -899,6 +954,7 @@ impl Gfx {
                 self.apply_terrain_attrs();
                 self.ui_tev();
                 c3d::C3D_TexBind(0, &mut self.atlas.tex);
+                self.bound_prog = 1;
                 let span = (self.fog_end - self.fog_start).max(0.001);
                 let c = self.fog_color;
                 c3d::C3D_FVUnifSet(ctru::GPU_VERTEX_SHADER, self.locs.fog, self.fog_start, 1.0 / span, 0.0, 0.0);
@@ -909,6 +965,7 @@ impl Gfx {
             self.apply_flat_attrs();
             self.ui_tev();
             c3d::C3D_TexBind(0, &mut self.atlas.tex);
+            self.bound_prog = 2;
             let ident = [
                 1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
                 1.0,
@@ -1034,7 +1091,7 @@ impl Gfx {
     /// its surface sits on; other callers fall back to the section distance.
     pub fn draw_section_flat(&mut self, buf: &SectionBuf, origin: [f32; 3], surface: bool) {
         let icount = buf.icount;
-        if icount == 0 {
+        if icount == 0 || self.stats.draws >= MAX_WORLD_DRAWS {
             return;
         }
         // The citro3d MVP, in the same row layout the terrain shader gets. The
@@ -1152,32 +1209,25 @@ impl Gfx {
         unsafe {
             c3d::Mtx_OrthoTilt(&mut proj, 0.0, TOP_W as f32, 0.0, TOP_H as f32, 0.0, 1.0, true);
         }
-        self.flat_begin(&proj);
+        // The projection is the same for every liquid batch, so the flat pass
+        // is begun once per frame; only the buffer and the depth uniform change.
+        if !self.flat_active {
+            self.flat_begin(&proj);
+        }
         self.draw_world(&out, depth);
         self.scratch = out;
     }
 
     /// Draw one section straight from its uploaded buffer, letting the terrain
     /// shader apply the transform the CPU path used to do per vertex.
-    fn draw_section_gpu(&mut self, buf: &SectionBuf, origin: [f32; 3], _transparent: bool) {
-        if buf.icount == 0 {
-            return;
-        }
-        let mut m = self.world_mvp;
-        let mut v = self.world_view;
-        for i in 0..4 {
-            m[i][3] += m[i][0] * origin[0] + m[i][1] * origin[1] + m[i][2] * origin[2];
-            v[i][3] += v[i][0] * origin[0] + v[i][1] * origin[1] + v[i][2] * origin[2];
-        }
+    /// Begin a terrain pass: everything a section draw needs that does not
+    /// change between sections. `draw_section_gpu` used to repeat all of it for
+    /// every section, which is what overflowed the GPU command buffer when the
+    /// view held a lot of ground.
+    pub fn terrain_pass_begin(&mut self) {
         unsafe {
             c3d::C3D_BindProgram(&mut self.terrain.sp);
             self.apply_terrain_attrs();
-            for i in 0..4usize {
-                let r = m[i];
-                c3d::C3D_FVUnifSet(ctru::GPU_VERTEX_SHADER, self.locs.mvp + i as i32, r[0], r[1], r[2], r[3]);
-                let r = v[i];
-                c3d::C3D_FVUnifSet(ctru::GPU_VERTEX_SHADER, self.locs.view + i as i32, r[0], r[1], r[2], r[3]);
-            }
             c3d::C3D_TexBind(0, &mut self.atlas.tex);
             self.ui_tev();
             // The second pass is liquids and plants, and it is drawn solid:
@@ -1194,6 +1244,45 @@ impl Gfx {
                 ctru::GPU_ZERO,
             );
             c3d::C3D_DepthTest(self.world_depth, ctru::GPU_LEQUAL, ctru::GPU_WRITE_ALL);
+        }
+        self.bound_prog = 1;
+        self.flat_active = false;
+    }
+
+    fn draw_section_gpu(&mut self, buf: &SectionBuf, origin: [f32; 3], _transparent: bool) {
+        if buf.icount == 0 || self.stats.draws >= MAX_WORLD_DRAWS {
+            return;
+        }
+        let mut m = self.world_mvp;
+        let mut v = self.world_view;
+        for i in 0..4 {
+            m[i][3] += m[i][0] * origin[0] + m[i][1] * origin[1] + m[i][2] * origin[2];
+            v[i][3] += v[i][0] * origin[0] + v[i][1] * origin[1] + v[i][2] * origin[2];
+        }
+        unsafe {
+            if self.bound_prog != 1 {
+                c3d::C3D_BindProgram(&mut self.terrain.sp);
+                self.apply_terrain_attrs();
+                c3d::C3D_TexBind(0, &mut self.atlas.tex);
+                self.ui_tev();
+                c3d::C3D_AlphaTest(true, ctru::GPU_GEQUAL, 8);
+                c3d::C3D_AlphaBlend(
+                    ctru::GPU_BLEND_ADD,
+                    ctru::GPU_BLEND_ADD,
+                    ctru::GPU_ONE,
+                    ctru::GPU_ZERO,
+                    ctru::GPU_ONE,
+                    ctru::GPU_ZERO,
+                );
+                c3d::C3D_DepthTest(self.world_depth, ctru::GPU_LEQUAL, ctru::GPU_WRITE_ALL);
+                self.bound_prog = 1;
+            }
+            for i in 0..4usize {
+                let r = m[i];
+                c3d::C3D_FVUnifSet(ctru::GPU_VERTEX_SHADER, self.locs.mvp + i as i32, r[0], r[1], r[2], r[3]);
+                let r = v[i];
+                c3d::C3D_FVUnifSet(ctru::GPU_VERTEX_SHADER, self.locs.view + i as i32, r[0], r[1], r[2], r[3]);
+            }
             self.set_buffer(buf.pos as *const c_void, 24, 3, 0x210);
             c3d::C3D_DrawArrays(ctru::GPU_TRIANGLES, 0, buf.icount as i32);
             self.stats.draws += 1;
@@ -1273,6 +1362,8 @@ impl Gfx {
     }
 
     fn flat_begin_impl(&mut self, projection: &c3d::C3D_Mtx, textured: bool) {
+        self.bound_prog = 2;
+        self.flat_active = true;
         unsafe {
             c3d::C3D_BindProgram(&mut self.flat.sp);
             self.apply_flat_attrs();
