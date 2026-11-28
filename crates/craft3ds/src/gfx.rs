@@ -33,12 +33,6 @@ extern "C" {
 /// Depth clear value: 1.0 in 24-bit fixed point, i.e. "as far as possible".
 pub const DEPTH_FAR: u32 = 0x00FF_FFFF;
 
-/// Hard ceiling on world draw calls per frame. The GPU command buffer is
-/// 0x40000 bytes and libctru aborts the app when a frame runs past it, so a
-/// view that somehow outruns the culling loses its farthest sections instead
-/// of crashing.
-pub const MAX_WORLD_DRAWS: u32 = 1200;
-
 /// Colour buffer format and display-transfer format used for both LCDs.
 ///
 /// The LCDs hold 24-bit BGR8 pixels, so the transfer must read 32-bit RGBA8 and
@@ -312,10 +306,9 @@ pub struct Gfx {
     /// overlay colour has to come from the constant instead.
     plain_const: Option<u32>,
     /// What the command list already has set up: 1 = interface TEV, 2 = plain
-    /// TEV (with `tev_const`), 3 = neither. Re-sending a TEV setup costs more
-    /// commands than the draw itself, and a frame looking down at the ground
-    /// draws hundreds of sections; the 0x40000-byte command buffer ran out and
-    /// libctru's GPUCMD_AddInternal svcBreak'd the whole app. Rebuilt per frame.
+    /// TEV (with `tev_const`), 3 = neither. Re-sending a TEV setup costs several
+    /// GPU commands, more than the draw itself, and the same configuration is
+    /// used by hundreds of draws in a row. Rebuilt per frame.
     tev_key: u8,
     tev_const: u32,
     /// 1 = terrain, 2 = flat, 3 = the minimal-triangle program.
@@ -1091,7 +1084,7 @@ impl Gfx {
     /// its surface sits on; other callers fall back to the section distance.
     pub fn draw_section_flat(&mut self, buf: &SectionBuf, origin: [f32; 3], surface: bool) {
         let icount = buf.icount;
-        if icount == 0 || self.stats.draws >= MAX_WORLD_DRAWS {
+        if icount == 0 {
             return;
         }
         // The citro3d MVP, in the same row layout the terrain shader gets. The
@@ -1222,8 +1215,7 @@ impl Gfx {
     /// shader apply the transform the CPU path used to do per vertex.
     /// Begin a terrain pass: everything a section draw needs that does not
     /// change between sections. `draw_section_gpu` used to repeat all of it for
-    /// every section, which is what overflowed the GPU command buffer when the
-    /// view held a lot of ground.
+    /// every section, though none of it varies from one section to the next.
     pub fn terrain_pass_begin(&mut self) {
         unsafe {
             c3d::C3D_BindProgram(&mut self.terrain.sp);
@@ -1250,7 +1242,7 @@ impl Gfx {
     }
 
     fn draw_section_gpu(&mut self, buf: &SectionBuf, origin: [f32; 3], _transparent: bool) {
-        if buf.icount == 0 || self.stats.draws >= MAX_WORLD_DRAWS {
+        if buf.icount == 0 {
             return;
         }
         let mut m = self.world_mvp;

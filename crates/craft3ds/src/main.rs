@@ -1453,8 +1453,7 @@ impl App {
         // Both halves of this pass are drawn solid, so plants and liquids can
         // be separated: the terrain program and its state are then set up once
         // for all the plants and once for all the liquids, instead of per
-        // section. That per-section setup is what ran a heavy view out of GPU
-        // command buffer space.
+        // section, where none of it varies.
         self.gfx.terrain_pass_begin();
         for (key, origin, _) in &clear {
             if let Some(buf) = self.sections.get(key) {
