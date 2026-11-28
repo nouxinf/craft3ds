@@ -300,6 +300,11 @@ pub struct Gfx {
     world_tilt: [[f32; 4]; 2],
     /// Whether the current flat batch samples a texture.
     textured: bool,
+    /// Colour for the plain pass to emit from the combiner constant, if any.
+    /// The flat program's vertex colour output does not reach the TEV on this
+    /// build (every MODULATE samples the atlas at full white), so an exact
+    /// overlay colour has to come from the constant instead.
+    plain_const: Option<u32>,
     /// Clip-space vertex buffer in linear memory, the only kind citro3d can
     /// hand to the GPU.
     proj_buf: *mut u8,
@@ -642,6 +647,7 @@ impl Gfx {
                 world_eye: [0.0; 3],
                 world_tilt: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
                 textured: true,
+                plain_const: None,
                 proj_buf,
                 proj_cap,
                 world_mvp: [[0.0; 4]; 4],
@@ -843,7 +849,18 @@ impl Gfx {
         unsafe {
             let env = c3d::C3D_GetTexEnv(0);
             c3d::C3D_TexEnvInit(env);
-            c3d::C3D_TexEnvSrc(env, 3, ctru::GPU_PRIMARY_COLOR, 0, 0);
+            if let Some(color) = self.plain_const {
+                c3d::C3D_TexEnvSrc(
+                    env,
+                    3,
+                    ctru::GPU_CONSTANT,
+                    ctru::GPU_CONSTANT,
+                    ctru::GPU_CONSTANT,
+                );
+                c3d::C3D_TexEnvColor(env, color);
+            } else {
+                c3d::C3D_TexEnvSrc(env, 3, ctru::GPU_PRIMARY_COLOR, 0, 0);
+            }
             c3d::C3D_TexEnvFunc(env, 3, ctru::GPU_REPLACE);
         }
     }
@@ -1192,12 +1209,28 @@ impl Gfx {
 
     /// Begin the flat (float vertex) pass with a projection matrix.
     pub fn flat_begin(&mut self, projection: &c3d::C3D_Mtx) {
+        self.plain_const = None;
         self.flat_begin_impl(projection, true);
     }
 
     /// Same pass, but ignoring the texture entirely: v0 * colour only. Used for
     /// solid geometry such as entity boxes, which must not depend on the atlas.
     pub fn flat_plain_begin(&mut self, projection: &c3d::C3D_Mtx) {
+        self.plain_const = None;
+        self.flat_begin_impl(projection, false);
+    }
+
+    /// Plain pass that emits one exact colour from the combiner constant rather
+    /// than the vertex colour. See `plain_const`. `rgba` is in ordinary byte
+    /// order; the constant register itself is packed 0xAABBGGRR, so passing the
+    /// word straight through would swap red and blue and put the alpha in red.
+    pub fn flat_plain_begin_const(&mut self, projection: &c3d::C3D_Mtx, rgba: [u8; 4]) {
+        self.plain_const = Some(
+            (rgba[3] as u32) << 24
+                | (rgba[2] as u32) << 16
+                | (rgba[1] as u32) << 8
+                | rgba[0] as u32,
+        );
         self.flat_begin_impl(projection, false);
     }
 

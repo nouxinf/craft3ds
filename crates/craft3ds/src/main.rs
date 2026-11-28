@@ -1431,6 +1431,14 @@ impl App {
         self.draw_entities();
         self.draw_highlight();
 
+        // Blue tint over the whole view while the eye is under water. The
+        // clear colour and fog already turn the distance blue, but nearby
+        // ground fills most of the screen and barely fogs, so without this the
+        // player can be swimming and still see what looks like dry terrain.
+        if submerged {
+            self.draw_water_tint();
+        }
+
         // Top screen interface.
         let mut top = ui::Painter::new();
         self.build_top_hud(&mut top);
@@ -1961,6 +1969,29 @@ impl App {
             1.0,
             [160, 160, 180, 255],
         );
+    }
+
+    /// Full-screen translucent blue drawn over the world, not the interface:
+    /// the top HUD is painted after it and stays at its own colours.
+    fn draw_water_tint(&mut self) {
+        let m = ortho(gfx::TOP_W as f32, gfx::TOP_H as f32);
+        let w = gfx::TOP_W as f32;
+        let h = gfx::TOP_H as f32;
+        // The colour comes from the combiner constant: this build's flat pass
+        // never delivers the vertex colour to the TEV, so REPLACE of the
+        // primary colour paints white. Alpha blending (and so the 0x60 alpha
+        // here) is already set by the pass begin.
+        let p = |x: f32, y: f32| gfx::FlatVertex::new(x, y, 0.0, 0.0, [255, 255, 255, 255]);
+        let verts = [
+            p(0.0, 0.0),
+            p(w, 0.0),
+            p(w, h),
+            p(0.0, 0.0),
+            p(w, h),
+            p(0.0, h),
+        ];
+        self.gfx.flat_plain_begin_const(&m, [0x28, 0x5a, 0xb4, 0x60]);
+        self.gfx.draw_flat(&verts, 0, false);
     }
 
     fn draw_painter_top(&mut self, p: &ui::Painter) {
