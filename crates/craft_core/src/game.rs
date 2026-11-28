@@ -171,10 +171,10 @@ impl Game {
                     if self.world.sky_light(x, y, z) < 15 {
                         continue;
                     }
-                    if (1..=4).any(|dy| {
-                        let above = self.world.get_block(x, y + dy, z);
-                        above != b::AIR && blocks::is_opaque(above)
-                    }) {
+                    // Nothing in six blocks overhead, leaves included: a canopy
+                    // above the camera paints the top half of the first frame
+                    // green and reads as a broken sky.
+                    if (1..=6).any(|dy| self.world.get_block(x, y + dy, z) != b::AIR) {
                         continue;
                     }
                     let dry = (-12..=12).all(|ox| {

@@ -163,6 +163,22 @@ fn move_axis(world: &World, body: &mut Body, amount: f32, axis: usize) {
     }
 }
 
+/// Is this point inside a liquid? The renderer uses it on the camera to decide
+/// whether the liquid pass can be drawn at all: solid water with no back-face
+/// culling would otherwise paint the block around the camera over everything.
+pub fn liquid_at_point(world: &World, x: f32, y: f32, z: f32) -> Option<u16> {
+    let id = world.get_block(
+        floor_i(x),
+        floor_i(y),
+        floor_i(z),
+    );
+    if blocks::is_liquid(id) {
+        Some(id)
+    } else {
+        None
+    }
+}
+
 /// Is the body standing in a liquid (water or lava)?
 pub fn liquid_at(world: &World, body: &Body) -> Option<u16> {
     let a = body.aabb();
@@ -777,6 +793,23 @@ mod tests {
         c.recalc_height();
         w.insert_chunk(c);
         w
+    }
+
+    #[test]
+    fn liquid_is_found_at_the_eye_and_nowhere_else() {
+        // The renderer drops the whole liquid pass when this answers Some for
+        // the camera position, so it has to be exact.
+        let mut w = flat_world(10, b::STONE);
+        for y in 11..14 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    w.set_block(x, y, z, b::WATER);
+                }
+            }
+        }
+        assert_eq!(liquid_at_point(&w, 8.5, 12.5, 8.5), Some(b::WATER));
+        assert_eq!(liquid_at_point(&w, 8.5, 10.5, 8.5), None, "inside the floor");
+        assert_eq!(liquid_at_point(&w, 8.5, 14.5, 8.5), None, "in the air above");
     }
 
     #[test]

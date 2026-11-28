@@ -1385,12 +1385,9 @@ impl App {
         // faces of the block around the camera would be painted over the whole
         // screen. Drop the pass while submerged: the world in front stays
         // visible, and the surface comes back the moment the eye is out of it.
-        let eye_id = self.game.world.get_block(
-            eye.x.floor() as i32,
-            eye.y.floor() as i32,
-            eye.z.floor() as i32,
-        );
-        if !craft_core::blocks::is_liquid(eye_id) {
+        let submerged =
+            craft_core::sim::liquid_at_point(&self.game.world, eye.x, eye.y, eye.z).is_some();
+        if !submerged {
             for (key, origin, _) in &clear {
                 if let Some(buf) = self.sections.get(key) {
                     self.drawn.insert(*key);

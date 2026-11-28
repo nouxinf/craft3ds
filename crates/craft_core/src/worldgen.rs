@@ -166,7 +166,11 @@ impl WorldGen {
             Biome::Desert => h = h * 0.75 + 66.0 * 0.25,
             Biome::Swamp => h = h.min(64.0),
             Biome::ExtremeHills => h += 6.0,
-            Biome::Ocean => h = h.min(SEA_LEVEL as f32 - 3.0),
+            // Water you cannot get under is not water: rivers and oceans both
+            // need a bed deep enough to swim in, or the sea is a puddle one
+            // block deep and the camera never goes below the surface.
+            Biome::Ocean => h = h.min(SEA_LEVEL as f32 - 5.0),
+            Biome::River => h = h.min(SEA_LEVEL as f32 - 3.0),
             _ => {}
         }
         h = h.clamp(3.0, (CHUNK_H - 8) as f32);
@@ -276,9 +280,11 @@ impl WorldGen {
         for z in 0..CHUNK_W {
             for x in 0..CHUNK_W {
                 let h = surf[z * CHUNK_W + x];
-                // Keep the surface intact; Beta 1.8 caves do not open everywhere.
+                // Keep four blocks of rock under every surface cell. Two was not
+                // enough: caves broke through hillsides as black mouths that look
+                // like holes in the world.
                 let mut y = 4;
-                while y < (h - 2).min(CHUNK_H as i32 - 1) {
+                while y < (h - 4).min(CHUNK_H as i32 - 1) {
                     let v = cave_at(x, y as usize, z);
                     if v < 0.085 {
                         let blk = chunk.get(x, y as usize, z);
