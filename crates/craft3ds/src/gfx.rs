@@ -1117,7 +1117,16 @@ impl Gfx {
         }
         self.stats.proj_verts += out.len() as u32;
         let depth = if surface {
-            let c = [origin[0] + 8.0, origin[1] + 15.0, origin[2] + 8.0];
+            // The batch gets one depth, so anchor it to the highest vertex:
+            // that is the liquid's own surface. Using the section's top instead
+            // put lava, which fills only the bottom of its section, up to 13
+            // blocks in front of the terrain and painted it over the ground.
+            let mut surface_y = 0.0f32;
+            for i in 0..buf.icount {
+                let y = unsafe { *(buf.pos as *const f32).add(i * 6 + 1) };
+                surface_y = surface_y.max(y);
+            }
+            let c = [origin[0] + 8.0, origin[1] + surface_y, origin[2] + 8.0];
             let m = self.world_mvp;
             let cw = m[3][0] * c[0] + m[3][1] * c[1] + m[3][2] * c[2] + m[3][3];
             let cz = m[2][0] * c[0] + m[2][1] * c[1] + m[2][2] * c[2] + m[2][3];
