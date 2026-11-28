@@ -276,15 +276,33 @@ impl WorldGen {
             }
         }
 
+        // A cave must stay under the *lowest* ground nearby, not just under its
+        // own column: on a slope the surface height of the column is well above
+        // the ground a few blocks downhill, so carving to `h - 4` opened mouths
+        // in the hillside that read as black holes in the world.
+        let mut sealed = vec![0i32; CHUNK_W * CHUNK_W];
+        for z in 0..CHUNK_W {
+            for x in 0..CHUNK_W {
+                let mut low = i32::MAX;
+                for dz in -2i32..=2 {
+                    for dx in -2i32..=2 {
+                        let nx = (x as i32 + dx).clamp(0, CHUNK_W as i32 - 1) as usize;
+                        let nz = (z as i32 + dz).clamp(0, CHUNK_W as i32 - 1) as usize;
+                        low = low.min(surf[nz * CHUNK_W + nx]);
+                    }
+                }
+                sealed[z * CHUNK_W + x] = low - 5;
+            }
+        }
+
         // --- caves --------------------------------------------------------
         for z in 0..CHUNK_W {
             for x in 0..CHUNK_W {
-                let h = surf[z * CHUNK_W + x];
-                // Keep four blocks of rock under every surface cell. Two was not
-                // enough: caves broke through hillsides as black mouths that look
-                // like holes in the world.
+                let h = sealed[z * CHUNK_W + x];
+                // Five blocks of rock under the lowest nearby ground, so an
+                // entrance cannot open out of a hillside.
                 let mut y = 4;
-                while y < (h - 4).min(CHUNK_H as i32 - 1) {
+                while y < h.min(CHUNK_H as i32 - 1) {
                     let v = cave_at(x, y as usize, z);
                     if v < 0.085 {
                         let blk = chunk.get(x, y as usize, z);
@@ -435,16 +453,34 @@ impl WorldGen {
         // Trees: consider columns slightly outside this chunk so canopies and
         // trunks that cross the border are generated exactly once, by the chunk
         // that owns each block.
-        for tz in -2i32..(CHUNK_W as i32 + 2) {
-            for tx in -2i32..(CHUNK_W as i32 + 2) {
-                let wx = base_x + tx;
-                let wz = base_z + tz;
+        // One tree per jittered grid cell rather than one per column: at ten
+        // percent per column a forest packed its canopies edge to edge, so a new
+        // world opened with a solid leaf ceiling at head height and no sky. The
+        // grid keeps trunks at least TREE_CELL - 2 * TREE_INSET apart, which
+        // leaves real gaps whatever the biome.
+        const TREE_CELL: i32 = 9;
+        const TREE_INSET: i32 = 2;
+        let cell_x0 = (base_x - 2).div_euclid(TREE_CELL);
+        let cell_x1 = (base_x + CHUNK_W as i32 + 1).div_euclid(TREE_CELL);
+        let cell_z0 = (base_z - 2).div_euclid(TREE_CELL);
+        let cell_z1 = (base_z + CHUNK_W as i32 + 1).div_euclid(TREE_CELL);
+        for cell_z in cell_z0..=cell_z1 {
+            for cell_x in cell_x0..=cell_x1 {
+                let mut rng = Rng::from_pos(self.seed ^ 0x7E7E, cell_x, 0, cell_z);
+                let ox = rng.range_i(TREE_INSET, TREE_CELL - TREE_INSET - 1);
+                let oz = rng.range_i(TREE_INSET, TREE_CELL - TREE_INSET - 1);
+                let wx = cell_x * TREE_CELL + ox;
+                let wz = cell_z * TREE_CELL + oz;
+                let tx = wx - base_x;
+                let tz = wz - base_z;
+                if tx < -2 || tx > CHUNK_W as i32 + 1 || tz < -2 || tz > CHUNK_W as i32 + 1 {
+                    continue;
+                }
                 let biome = self.biome_at(wx, wz);
                 let density = tree_density(biome);
                 if density <= 0.0 {
                     continue;
                 }
-                let mut rng = Rng::from_pos(self.seed ^ 0x7E7E, wx, 0, wz);
                 if !rng.chance(density) {
                     continue;
                 }
@@ -539,11 +575,12 @@ fn surface_materials(biome: Biome) -> (u16, u16) {
 
 fn tree_density(biome: Biome) -> f32 {
     match biome {
-        Biome::Forest => 0.10,
-        Biome::Taiga => 0.08,
-        Biome::Plains => 0.008,
-        Biome::Swamp => 0.03,
-        Biome::ExtremeHills => 0.02,
+        // Per 9x9 cell: a forest is still mostly trees, but with gaps.
+        Biome::Forest => 0.65,
+        Biome::Taiga => 0.55,
+        Biome::Plains => 0.06,
+        Biome::Swamp => 0.20,
+        Biome::ExtremeHills => 0.12,
         _ => 0.0,
     }
 }
@@ -746,5 +783,86 @@ mod tests {
         }
         let count = seen.iter().filter(|s| **s).count();
         assert!(count >= 5, "only {count} biomes generated");
+    }
+
+    /// Trunks must stand apart, so canopies cannot close into a leaf ceiling.
+    #[test]
+    fn trees_keep_their_distance() {
+        let gen = WorldGen::new(7);
+        let mut trunks: Vec<(i32, i32)> = Vec::new();
+        for cx in -2..3 {
+            for cz in -2..3 {
+                let chunk = gen.generate(cx, cz);
+                for z in 0..CHUNK_W {
+                    for x in 0..CHUNK_W {
+                        let ground = gen.surface_height(
+                            cx * CHUNK_W as i32 + x as i32,
+                            cz * CHUNK_W as i32 + z as i32,
+                        );
+                        if ground < 4 || ground >= CHUNK_H as i32 - 8 {
+                            continue;
+                        }
+                        let id = chunk.get(x, ground as usize + 1, z);
+                        if id == blocks::b::LOG_OAK
+                            || id == blocks::b::LOG_BIRCH
+                            || id == blocks::b::LOG_SPRUCE
+                        {
+                            let wx = cx * CHUNK_W as i32 + x as i32;
+                            let wz = cz * CHUNK_W as i32 + z as i32;
+                            if !trunks.iter().any(|&(px, pz)| px == wx && pz == wz) {
+                                trunks.push((wx, wz));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(trunks.len() > 10, "only {} trees in 25 chunks", trunks.len());
+        for (i, &(ax, az)) in trunks.iter().enumerate() {
+            for &(bx, bz) in trunks.iter().skip(i + 1) {
+                let gap = (ax - bx).abs().max((az - bz).abs());
+                assert!(
+                    gap >= 4,
+                    "two trees only {gap} blocks apart at {ax},{az} and {bx},{bz}"
+                );
+            }
+        }
+    }
+
+    /// No cave air may sit within five blocks of the ground, or an entrance
+    /// opens on a hillside as a black hole in the world.
+    #[test]
+    fn caves_stay_under_the_hill() {
+        let gen = WorldGen::new(11);
+        for cx in -1..2 {
+            for cz in -1..2 {
+                let chunk = gen.generate(cx, cz);
+                for z in 0..CHUNK_W {
+                    for x in 0..CHUNK_W {
+                        let surf = gen.surface_height(
+                            cx * CHUNK_W as i32 + x as i32,
+                            cz * CHUNK_W as i32 + z as i32,
+                        );
+                        let mut highest_air = None;
+                        for y in (1..surf).rev() {
+                            if chunk.get(x, y as usize, z) == blocks::b::AIR {
+                                highest_air = Some(y);
+                                break;
+                            }
+                        }
+                        if let Some(y) = highest_air {
+                            assert!(
+                                surf - y >= 5,
+                                "cave air at {},{},{} only {} below the surface",
+                                cx * CHUNK_W as i32 + x as i32,
+                                y,
+                                cz * CHUNK_W as i32 + z as i32,
+                                surf - y
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

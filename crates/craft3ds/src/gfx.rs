@@ -1350,6 +1350,14 @@ pub fn upload_mesh(gfx: &mut Gfx, verts: &[Vertex], indices: &[u16]) -> Option<S
     // where they are not the same memory.
     const LEAD_IN: usize = 32;
     let total = (vbytes + LEAD_IN + 31) & !31;
+    let class = size_class(total);
+    // A mesh bigger than the largest class would be copied past the end of its
+    // allocation and corrupt whatever linear memory follows it, which is usually
+    // another section's vertices: the screen then shows that section's geometry
+    // stretched into stray triangles over the view. Never exceed the class.
+    if total > class_bytes(class) {
+        return None;
+    }
     let base = gfx.alloc_section_buffer(total);
     if base.is_null() {
         return None;
@@ -1375,7 +1383,7 @@ pub fn upload_mesh(gfx: &mut Gfx, verts: &[Vertex], indices: &[u16]) -> Option<S
             uv: p.add(LEAD_IN + 12),
             col: p.add(LEAD_IN + 20),
             icount: indices.len().max(verts.len()),
-            class: size_class(total),
+            class,
         })
     }
 }

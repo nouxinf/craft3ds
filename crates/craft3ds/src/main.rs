@@ -873,10 +873,26 @@ impl App {
             eye.y.floor() as i32,
             eye.z.floor() as i32,
         );
+        // How far the sky is above the eye: 0 means nothing within 40 blocks.
+        // This is what separates "a tree really is over your head" from "leaves
+        // are being drawn where there is no block at all".
+        let mut overhead = 0u32;
+        for dy in 1..=40 {
+            let id = self.game.world.get_block(
+                eye.x.floor() as i32,
+                eye.y.floor() as i32 + dy,
+                eye.z.floor() as i32,
+            );
+            if id != craft_core::blocks::b::AIR {
+                overhead = dy as u32;
+                break;
+            }
+        }
         line.push_str(&format!(
-            " feet {} eye {}",
+            " feet {} eye {} overhead {}",
             craft_core::blocks::def(feet).name,
-            craft_core::blocks::def(eye_id).name
+            craft_core::blocks::def(eye_id).name,
+            overhead
         ));
         line.push('\n');
         self.proof_append(&line);
