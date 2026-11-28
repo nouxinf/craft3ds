@@ -2371,7 +2371,20 @@ fn load_game() -> Option<Game> {
     match std::fs::read(SAVE_FILE) {
         Ok(data) => {
             println!("load: {} bytes", data.len());
-            Game::from_bytes(&data)
+            let mut game = Game::from_bytes(&data)?;
+            // The save carries modified chunks only; the ground under the
+            // player is generated on demand. Build the block of chunks around
+            // them now, so a body saved inside a hillside is lifted out before
+            // the first frame instead of after it.
+            let p = game.player.body.pos;
+            let center = ChunkPos::from_block(p.x.floor() as i32, p.z.floor() as i32);
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    game.generate_chunk(ChunkPos(center.0 + dx, center.1 + dz));
+                }
+            }
+            game.unstick_player();
+            Some(game)
         }
         Err(_) => None,
     }

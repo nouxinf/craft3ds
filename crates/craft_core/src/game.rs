@@ -53,6 +53,16 @@ pub struct Stats {
     pub use_fail: u32,
 }
 
+/// Mid-morning, as a fraction of the 24-hour clock. A fresh world and a resumed
+/// one both start here when the save was left in the dark.
+const MORNING: f32 = 0.32;
+
+/// How far up or down a resumed camera may look. A save that quit staring at
+/// its feet reopened on a screenful of near ground, which reads as a broken
+/// renderer; this only settles the first frame after loading, live look input
+/// keeps its full range.
+const RESUME_PITCH_LIMIT: f32 = 0.18;
+
 pub struct Game {
     pub world: World,
     pub gen: WorldGen,
@@ -103,7 +113,7 @@ impl Game {
             seed,
             // Mid-morning: the first thing a player sees is the landscape in
             // daylight, not a dark screen that could be anything.
-            time_of_day: 0.32,
+            time_of_day: MORNING,
             daylight: 1.0,
             breaking: None,
             spawn: v3(8.0, 80.0, 8.0),
@@ -408,7 +418,10 @@ impl Game {
         // made an idle player rise and fall forever).
         let step = 1.0 / 16.0;
         let mut y = p.y;
-        let ceiling = (p.y + 3.0).min(CHUNK_H as f32);
+        // A save can be inside a hillside, and a body can be buried by falling
+        // sand, so scan further than the few blocks a walking player needs:
+        // giving up three blocks up left the camera embedded in solid rock.
+        let ceiling = (p.y + 24.0).min(CHUNK_H as f32);
         while y < ceiling {
             y += step;
             if self.body_fits_at(p.x, y, p.z) {
@@ -417,6 +430,26 @@ impl Game {
                 return;
             }
         }
+    }
+
+    /// Make the first frame after loading a save one a player can orient in.
+    ///
+    /// Saves record the camera and the world clock as they were. Quitting at
+    /// midnight with the view pointed at your feet reopened the game on a dark
+    /// screen of near ground, which reads as a rendering fault rather than as
+    /// night or as saved state. Only the resume state is settled here: the
+    /// clock really does advance to morning, and live look input keeps its full
+    /// pitch range.
+    fn settle_resume_view(&mut self) {
+        if self.is_night() {
+            self.time_of_day = MORNING;
+            self.update_daylight();
+        }
+        // Look at the horizon instead of at the block under your feet.
+        self.player.pitch = self
+            .player
+            .pitch
+            .clamp(-RESUME_PITCH_LIMIT, RESUME_PITCH_LIMIT);
     }
 
     /// Whether the player's feet-to-head box at `p` is free of solid blocks.
@@ -1050,22 +1083,8 @@ impl Game {
                 c.dirty = true;
             }
         }
-        // A save can outlive the terrain it was made in (or the world may have
-        // been regenerated): never leave the player embedded in solid blocks,
-        // which would render the inside of the ground and leave them stuck.
-        let p = game.player.body.pos;
-        let (fx, fy, fz) = (
-            p.x.floor() as i32,
-            p.y.floor() as i32,
-            p.z.floor() as i32,
-        );
-        if blocks::def(game.world.get_block(fx, fy, fz)).solid {
-            if let Some(y) = game.world.spawn_y(fx, fz) {
-                game.player.body.pos.y = y as f32;
-                game.player.body.vel.y = 0.0;
-            }
-        }
         game.update_daylight();
+        game.settle_resume_view();
         Some(game)
     }
 }
@@ -1121,6 +1140,47 @@ mod tests {
             g.update_daylight();
             assert!(g.is_night(), "{hour}:00 was not night: {}", g.daylight);
         }
+    }
+
+    #[test]
+    fn a_save_left_at_night_and_facing_down_resumes_readable() {
+        // The save that produced the reported "grey noise" first frame: a clock
+        // stopped at midnight and the camera aimed at the ground. Loading it put
+        // the player in the dark, staring at near dirt, which reads as a broken
+        // renderer rather than as saved state.
+        let mut g = Game::new(7);
+        g.time_of_day = 0.02; // half past midnight
+        g.player.pitch = -1.4; // looking at the block under the player's feet
+        g.update_daylight();
+        assert!(g.is_night());
+        let loaded = Game::from_bytes(&g.to_bytes()).expect("night save reloads");
+        assert!(
+            !loaded.is_night(),
+            "resumed into the dark: daylight {}",
+            loaded.daylight
+        );
+        assert!(
+            loaded.player.pitch.abs() <= RESUME_PITCH_LIMIT + 1e-6,
+            "resumed staring at the ground: pitch {}",
+            loaded.player.pitch
+        );
+
+        // A save made in daylight with a gentle camera is left exactly as it was.
+        let mut day = Game::new(7);
+        day.time_of_day = 0.5;
+        day.player.pitch = 0.1;
+        day.update_daylight();
+        let loaded = Game::from_bytes(&day.to_bytes()).expect("day save reloads");
+        assert!(
+            (loaded.time_of_day - 0.5).abs() < 1e-4,
+            "the day clock moved: {}",
+            loaded.time_of_day
+        );
+        assert!(
+            (loaded.player.pitch - 0.1).abs() < 1e-4,
+            "a gentle pitch was changed: {}",
+            loaded.player.pitch
+        );
     }
 
     #[test]
