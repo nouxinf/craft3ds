@@ -1409,6 +1409,23 @@ impl App {
     /// sections in front of it keep winning the depth test.
     fn draw_entities(&mut self) {
         let eye = self.game.player.eye();
+        // Diagnostic: one solid box three blocks ahead in pure red, through the
+        // same draw path the mobs use.
+        if std::path::Path::new("sdmc:/3ds/craft3ds/boxred.txt").exists() {
+            let d = self.game.player.look_dir();
+            let p = self.game.player.body.pos.add(d.mul(3.0));
+            let mut red: Vec<(Vec<FlatVertex>, f32)> = Vec::new();
+            push_box_batches(
+                &self.gfx,
+                [p.x - 0.5, p.y, p.z - 0.5],
+                [p.x + 0.5, p.y + 2.0, p.z + 0.5],
+                [255, 0, 0, 255],
+                &mut red,
+            );
+            for (b, d) in &red {
+                self.gfx.draw_world(b, *d);
+            }
+        }
         let mut list: Vec<([f32; 3], f32, f32, MobKind, bool)> = Vec::new();
         for e in &self.game.entities {
             if e.alive {
@@ -1463,7 +1480,7 @@ impl App {
             );
             if ok {
                 for (b, d) in &batches {
-                    self.gfx.draw_world_plain(b, *d);
+                    self.gfx.draw_world(b, *d);
                 }
             }
         }
@@ -2156,9 +2173,15 @@ fn push_box_batches(
             0.7,
         ),
     ];
-    // No texture: the vertices carry the colour, and sampling the atlas would
-    // put one texel over every face.
-    let uv = (0.5f32, 0.5f32);
+    // One texel for every face, but a *white* one: the colour is carried by the
+    // vertex, and switching the texture stage off for these batches does not
+    // take effect on this renderer, so whatever texel is sampled multiplies the
+    // colour. Sampling the middle of the atlas turned every sheep blue.
+    let wt = craft_core::blocks::tile::WOOL_WHITE as u32;
+    let uv = (
+        ((wt % 16) * 16 + 8) as f32 / 255.0,
+        1.0 - (((wt / 16) * 16 + 8) as f32 / 255.0),
+    );
     for (quad, f) in faces {
         let col: Color = [
             (color[0] as f32 * f) as u8,

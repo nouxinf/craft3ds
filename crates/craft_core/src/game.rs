@@ -141,6 +141,11 @@ impl Game {
     /// Search outwards from the origin for a column of dry land with room to
     /// stand. Returns the position of the feet.
     fn find_spawn(&mut self) -> Option<(i32, i32, i32)> {
+        // Prefer grass with dry ground around it. Taking the first dry column
+        // from the origin put the player on a cliff over the water, so the
+        // opening view of every new world was a wall of water two blocks away.
+        // Grass with open ground around it opens on trees, sand and hills.
+        let mut fallback: Option<(i32, i32, i32)> = None;
         for r in 0..48i32 {
             for dx in -r..=r {
                 for dz in -r..=r {
@@ -149,15 +154,31 @@ impl Game {
                     }
                     let x = 8 + dx;
                     let z = 8 + dz;
-                    if let Some(y) = self.world.spawn_y(x, z) {
-                        if y > SEA_LEVEL {
-                            return Some((x, y, z));
-                        }
+                    let Some(y) = self.world.spawn_y(x, z) else {
+                        continue;
+                    };
+                    if y <= SEA_LEVEL {
+                        continue;
+                    }
+                    if fallback.is_none() {
+                        fallback = Some((x, y, z));
+                    }
+                    if self.world.get_block(x, y - 1, z) != b::GRASS {
+                        continue;
+                    }
+                    let dry = (-6..=6).all(|ox| {
+                        (-6..=6).all(|oz| match self.world.surface_y(x + ox, z + oz) {
+                            Some(h) => !blocks::is_liquid(self.world.get_block(x + ox, h, z + oz)),
+                            None => false,
+                        })
+                    });
+                    if dry {
+                        return Some((x, y, z));
                     }
                 }
             }
         }
-        None
+        fallback
     }
 
     pub fn generate_chunk(&mut self, pos: ChunkPos) {
@@ -290,8 +311,16 @@ impl Game {
         // Entities.
         let player_pos = self.player.body.pos;
         let mut stepped = 0u64;
+        // In creative nothing hunts you. Without this a zombie that spawned
+        // twenty blocks out walks straight into the camera within seconds, and
+        // the first thing a new world shows is a hostile filling the screen.
+        let hunted = self.player.mode != GameMode::Creative;
         for e in self.entities.iter_mut() {
-            let target = if e.is_hostile() { Some(player_pos) } else { None };
+            let target = if e.is_hostile() && hunted {
+                Some(player_pos)
+            } else {
+                None
+            };
             let was = e.body.pos;
             e.tick(&self.world, target, dt, &mut self.rng);
             if (e.body.pos.x - was.x).abs() + (e.body.pos.z - was.z).abs() > 0.01 {
@@ -550,7 +579,13 @@ impl Game {
         if best_d != i32::MAX {
             return best;
         }
-        // Nothing around the hit is free either. Placing beside yourself is the
+        self.place_near_player()
+    }
+
+    /// Nearest free cell beside the player that has something to stand on. This
+    /// is what placing at your own feet means, and it is the first thing a
+    /// player tries: it must not depend on the ray hitting anything.
+    fn place_near_player(&self) -> (i32, i32, i32) {        // Nothing around the hit is free either. Placing beside yourself is the
         // one case that must always work (aim straight down on your own feet):
         // walk out from the player's cell and take the nearest free one.
         let feet = (floor_i(self.player.body.pos.x), floor_i(self.player.body.pos.y), floor_i(self.player.body.pos.z));
@@ -670,12 +705,7 @@ impl Game {
         let hit = sim::raycast(&self.world, eye, dir, 5.0);
         let (x, y, z) = match hit {
             Some(h) => self.placement_cell(h),
-            None => {
-                self.stats.use_fail += 1;
-                // Place at the player's feet if nothing is in reach.
-                let p = self.player.body.pos.add(dir.mul(2.0));
-                (floor_i(p.x), floor_i(p.y), floor_i(p.z))
-            }
+            None => self.place_near_player(),
         };
         self.last_target = Some((x, y, z));
         let target = self.world.get_block(x, y, z);
