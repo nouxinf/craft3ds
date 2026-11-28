@@ -959,6 +959,24 @@ impl App {
         }
     }
 
+    /// True when solid ground covers every column of the section's footprint,
+    /// so nothing in it can be seen from outside. Drawing those costs fill rate
+    /// for nothing, and one wrong face in a buried section shows up on the
+    /// surface as a patch of stone where grass should be.
+    fn section_buried(&self, cx: i32, cz: i32, sy: u8) -> bool {
+        let top = (sy as i32 + 1) * 16;
+        let mut low = i32::MAX;
+        for x in 0..16 {
+            for z in 0..16 {
+                match self.game.world.surface_y(cx * 16 + x, cz * 16 + z) {
+                    Some(h) => low = low.min(h),
+                    None => return false,
+                }
+            }
+        }
+        low > top
+    }
+
     fn player_chunk(&self) -> ChunkPos {
         let p = self.game.player.body.pos;
         ChunkPos::from_block(p.x.floor() as i32, p.z.floor() as i32)
@@ -1101,7 +1119,9 @@ impl App {
                 continue;
             }
             for sy in 0..SECTIONS as u8 {
-                self.pending.insert((p.0, p.1, sy));
+                if !self.section_buried(p.0, p.1, sy) {
+                    self.pending.insert((p.0, p.1, sy));
+                }
             }
             self.queued_rev.insert((p.0, p.1), c.rev);
         }
@@ -1289,6 +1309,9 @@ impl App {
         let mut opaque: Vec<((i32, i32, u8), [f32; 3], f32)> = Vec::with_capacity(256);
         for (&(cx, cz, sy), _) in self.sections.iter() {
             if sy >= TRANSPARENT_OFFSET {
+                continue;
+            }
+            if self.section_buried(cx, cz, sy) {
                 continue;
             }
             let origin = [
