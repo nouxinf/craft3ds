@@ -1319,8 +1319,16 @@ impl App {
             self.gfx.fog_start = 1.5;
             self.gfx.fog_end = (far * 0.45).min(24.0);
         } else {
-            self.gfx.fog_start = far * 0.60;
-            self.gfx.fog_end = far * 0.92;
+            // No fog above water. The terrain shader applies fog by mixing the
+            // fog colour into the vertex colour, and the TEV then multiplies
+            // that by the atlas texture. Fully fogged ground therefore came out
+            // as stone tinted with the sky: from the air, every distant patch
+            // of terrain looked like a dark blue cave mouth, and the real
+            // ground was only visible near the camera. Fog has to be a
+            // fragment-level mix to look right here, so until the terrain has
+            // one, the distance simply ends at the far plane.
+            self.gfx.fog_start = 1.0e6;
+            self.gfx.fog_end = 1.0e6 + 1.0;
         }
         let [sr, sg, sb] = if submerged { self.water_rgb() } else { self.sky_rgb() };
         self.gfx.fog_color = [
