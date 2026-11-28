@@ -166,13 +166,38 @@ impl Game {
                     if self.world.get_block(x, y - 1, z) != b::GRASS {
                         continue;
                     }
+                    // Open sky above your head: spawning under a canopy fills
+                    // the first view with leaves and hides the landscape.
+                    if self.world.sky_light(x, y, z) < 15 {
+                        continue;
+                    }
+                    if (1..=4).any(|dy| {
+                        let above = self.world.get_block(x, y + dy, z);
+                        above != b::AIR && blocks::is_opaque(above)
+                    }) {
+                        continue;
+                    }
                     let dry = (-6..=6).all(|ox| {
                         (-6..=6).all(|oz| match self.world.surface_y(x + ox, z + oz) {
                             Some(h) => !blocks::is_liquid(self.world.get_block(x + ox, h, z + oz)),
                             None => false,
                         })
                     });
-                    if dry {
+                    if !dry {
+                        continue;
+                    }
+                    // Do not open on a bare stone flat: the ground around the
+                    // player should read as a landscape, not a quarry.
+                    let soft = (-3..=3).all(|ox| {
+                        (-3..=3).all(|oz| match self.world.surface_y(x + ox, z + oz) {
+                            Some(h) => matches!(
+                                self.world.get_block(x + ox, h, z + oz),
+                                b::GRASS | b::SAND | b::DIRT
+                            ),
+                            None => false,
+                        })
+                    });
+                    if soft {
                         return Some((x, y, z));
                     }
                 }
