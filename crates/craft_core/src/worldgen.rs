@@ -521,7 +521,9 @@ impl WorldGen {
 fn surface_materials(biome: Biome) -> (u16, u16) {
     match biome {
         Biome::Desert => (b::SAND, b::SAND),
-        Biome::Ocean | Biome::River => (b::SAND, b::GRAVEL),
+        // Sand, not gravel: a gravel bed reads as a sheet of bare stone lying
+        // on the surface, which looks like the world has holes into the ground.
+        Biome::Ocean | Biome::River => (b::SAND, b::SAND),
         Biome::Swamp => (b::GRASS, b::DIRT),
         Biome::ExtremeHills => (b::GRASS, b::DIRT),
         Biome::Taiga => (b::GRASS, b::DIRT),

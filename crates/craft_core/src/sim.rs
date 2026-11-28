@@ -780,6 +780,31 @@ mod tests {
     }
 
     #[test]
+    fn body_sinks_into_water() {
+        // Water must not be a floor: walking into a pond has to put you in it,
+        // chest deep, instead of letting you walk across the top.
+        let mut w = flat_world(10, b::STONE);
+        for y in 11..14 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    w.set_block(x, y, z, b::WATER);
+                }
+            }
+        }
+        let mut body = Body::new(v3(8.0, 14.0, 8.0), 0.6, 1.8);
+        for _ in 0..200 {
+            body.vel.y -= GRAVITY * 0.05;
+            body.on_ground = false;
+            move_body(&w, &mut body, 0.05);
+        }
+        assert!(
+            body.pos.y < 11.5,
+            "body floated on the water at {} instead of sinking to the bed",
+            body.pos.y
+        );
+    }
+
+    #[test]
     fn body_falls_and_lands() {
         let w = flat_world(10, b::STONE);
         let mut body = Body::new(v3(8.0, 14.0, 8.0), 0.6, 1.8);
