@@ -989,6 +989,19 @@ impl Gfx {
 
     /// Project one section on the CPU, clip at the near plane, then draw.
     pub fn draw_section(&mut self, buf: &SectionBuf, origin: [f32; 3], transparent: bool) {
+        // Liquids and plants: outward faces only. Plants are emitted front and
+        // back by the mesher, so culling costs them nothing, and water is a
+        // closed volume whose inside faces are exactly what used to paint the
+        // six faces of the camera's own block across the screen when the eye
+        // went under. Culling them is what lets the lake stay drawn while you
+        // swim, instead of the pass being dropped altogether.
+        unsafe {
+            c3d::C3D_CullFace(if transparent {
+                ctru::GPU_CULL_BACK_CCW
+            } else {
+                ctru::GPU_CULL_NONE
+            });
+        }
         if self.gpu_world {
             self.draw_section_gpu(buf, origin, transparent);
             return;

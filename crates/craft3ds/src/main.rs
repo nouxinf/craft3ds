@@ -1288,7 +1288,17 @@ impl App {
         }
         let eye = self.game.player.eye();
         let dir = self.game.player.look_dir();
-        let sky = self.sky_color();
+        // A submerged eye is surrounded by water, so the frame clears to the
+        // water colour and the fog closes in to it. Without this the lake is
+        // simply not in the picture and the shore reads as a dry cut-away of
+        // the terrain, exactly as if the player had fallen under the world.
+        let submerged =
+            craft_core::sim::liquid_at_point(&self.game.world, eye.x, eye.y, eye.z).is_some();
+        let sky = if submerged {
+            self.water_color()
+        } else {
+            self.sky_color()
+        };
         self.gfx.begin_frame(sky, 0x0a0a10ff);
         // Only now is the GPU done with the previous frame: C3D_FrameBegin with
         // SYNCDRAW waits for it. Uploading and recycling section buffers before
@@ -1303,9 +1313,16 @@ impl App {
         // Keep the near plane fixed. Hanging it on "is the eye in water" made the
         // whole projection flip between two values while swimming at the
         // surface, and the scene jumped every time it did.
-        self.gfx.fog_start = far * 0.60;
-        self.gfx.fog_end = far * 0.92;
-        let [sr, sg, sb] = self.sky_rgb();
+        if submerged {
+            // Water is its own fog: short range, water colour, so anything at a
+            // distance fades into blue instead of showing bare rock.
+            self.gfx.fog_start = 1.5;
+            self.gfx.fog_end = (far * 0.45).min(24.0);
+        } else {
+            self.gfx.fog_start = far * 0.60;
+            self.gfx.fog_end = far * 0.92;
+        }
+        let [sr, sg, sb] = if submerged { self.water_rgb() } else { self.sky_rgb() };
         self.gfx.fog_color = [
             sr as f32 / 255.0,
             sg as f32 / 255.0,
@@ -1396,19 +1413,16 @@ impl App {
             clear.push(((cx, cz, sy), origin, dx * dx + dy * dy + dz * dz));
         }
         clear.sort_unstable_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
-        // This pass is liquids (drawn solid) and plants. Water is solid and
-        // nothing is back-face culled, so with the eye inside a liquid the six
-        // faces of the block around the camera would be painted over the whole
-        // screen. Drop the pass while submerged: the world in front stays
-        // visible, and the surface comes back the moment the eye is out of it.
-        let submerged =
-            craft_core::sim::liquid_at_point(&self.game.world, eye.x, eye.y, eye.z).is_some();
-        if !submerged {
-            for (key, origin, _) in &clear {
-                if let Some(buf) = self.sections.get(key) {
-                    self.drawn.insert(*key);
-                    self.gfx.draw_section(buf, *origin, true);
-                }
+        // This pass is liquids (drawn solid) and plants, both drawn with
+        // back-face culling (see draw_section), so a camera inside water no
+        // longer gets the faces of its own water block over the whole screen.
+        // That is why the pass is no longer dropped while submerged: dropping
+        // it hid every lake and left the shore looking like a cross-section of
+        // the world.
+        for (key, origin, _) in &clear {
+            if let Some(buf) = self.sections.get(key) {
+                self.drawn.insert(*key);
+                self.gfx.draw_section(buf, *origin, true);
             }
         }
 
@@ -1440,6 +1454,21 @@ impl App {
     /// citro3d takes clear colours as 0xRRGGBBAA.
     fn sky_color(&self) -> u32 {
         let [r, g, b] = self.sky_rgb();
+        ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | 0xFF
+    }
+
+    /// Colour of the water a submerged eye is looking through.
+    fn water_rgb(&self) -> [u8; 3] {
+        let d = self.game.daylight.clamp(0.0, 1.0);
+        let lift = 0.25;
+        let r = (0x33 as f32 * (d + lift)) as u32;
+        let g = (0x55 as f32 * (d + lift)) as u32;
+        let b = (0xcc as f32 * (d + lift)) as u32;
+        [r.min(255) as u8, g.min(255) as u8, b.min(255) as u8]
+    }
+
+    fn water_color(&self) -> u32 {
+        let [r, g, b] = self.water_rgb();
         ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | 0xFF
     }
 
