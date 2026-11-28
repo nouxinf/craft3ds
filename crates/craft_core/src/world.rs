@@ -8,7 +8,7 @@
 //! Index order is `y * 256 + z * 16 + x`, so a horizontal slice is contiguous
 //! and the vertical column walk used by lighting stays in one cache line group.
 
-use crate::blocks::{self, b};
+use crate::blocks::{self, b, Shape};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -426,7 +426,15 @@ impl World {
     pub fn spawn_y(&self, x: i32, z: i32) -> Option<i32> {
         let h = self.surface_y(x, z)?;
         let below = self.get_block(x, h, z);
-        if below == b::AIR || blocks::is_liquid(below) {
+        // Leaves and plants are not "ground": accepting them put the player
+        // inside a tree canopy, where the first view is the inside of a leaf.
+        let d = blocks::def(below);
+        if below == b::AIR || blocks::is_liquid(below) || !d.solid {
+            return None;
+        }
+        if d.shape == Shape::Cross
+            || matches!(below, b::LEAVES_OAK | b::LEAVES_BIRCH | b::LEAVES_SPRUCE)
+        {
             return None;
         }
         if self.get_block(x, h + 1, z) != b::AIR || self.get_block(x, h + 2, z) != b::AIR {

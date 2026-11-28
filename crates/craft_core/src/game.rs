@@ -177,8 +177,8 @@ impl Game {
                     }) {
                         continue;
                     }
-                    let dry = (-6..=6).all(|ox| {
-                        (-6..=6).all(|oz| match self.world.surface_y(x + ox, z + oz) {
+                    let dry = (-12..=12).all(|ox| {
+                        (-12..=12).all(|oz| match self.world.surface_y(x + ox, z + oz) {
                             Some(h) => !blocks::is_liquid(self.world.get_block(x + ox, h, z + oz)),
                             None => false,
                         })
@@ -192,7 +192,12 @@ impl Game {
                         (-3..=3).all(|oz| match self.world.surface_y(x + ox, z + oz) {
                             Some(h) => matches!(
                                 self.world.get_block(x + ox, h, z + oz),
-                                b::GRASS | b::SAND | b::DIRT
+                                b::GRASS
+                                    | b::SAND
+                                    | b::DIRT
+                                    | b::STONE
+                                    | b::GRAVEL
+                                    | b::COBBLESTONE
                             ),
                             None => false,
                         })
