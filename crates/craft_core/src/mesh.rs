@@ -104,17 +104,18 @@ pub fn build_section(
                     continue;
                 }
                 let def = blocks::def(id);
-                // Water is not blended. Its tile is only 60% opaque, so the
-                // blend pass let the sand and stone of the pond bed through and
-                // a lake read as a hole with a lid. Drawn alpha-tested in the
-                // opaque pass with depth written, it covers what is under it and
-                // looks like water.
-                let target = if def.cutout
-                    && id != b::LEAVES_OAK
+                // Liquids keep their own mesh, separate from the rock, so the
+                // renderer can drop that pass in one go when the camera is
+                // inside a liquid. It is drawn solid (alpha-tested, depth
+                // written, no blending), which is what makes it cover the bed
+                // instead of showing it through.
+                let target = if def.liquid
+                    || (def.cutout
+                        && id != b::LEAVES_OAK
                     && id != b::LEAVES_BIRCH
                     && id != b::LEAVES_SPRUCE
-                    && id != b::GLASS
-                    && id != b::GLASS_PANE
+                        && id != b::GLASS
+                        && id != b::GLASS_PANE)
                 {
                     &mut transparent
                 } else {
@@ -539,13 +540,14 @@ mod tests {
     }
 
     #[test]
-    fn water_draws_solid_in_the_opaque_mesh() {
-        // See-through water showed the pond bed, which read as a hole in the
-        // ground, so water is opaque geometry now.
+    fn water_keeps_its_own_mesh_so_it_can_be_skipped() {
+        // Water has to be separable from the rock: the renderer skips this mesh
+        // while the camera is inside a liquid, so a solid water block can never
+        // paint over the world.
         let w = flat_world(b::WATER);
         let (opaque, trans) = build_section(&w, ChunkPos(0, 0), 0, 1.0);
-        assert!(!opaque.is_empty());
-        assert!(trans.is_empty());
+        assert!(opaque.is_empty());
+        assert!(!trans.is_empty());
     }
 
     #[test]

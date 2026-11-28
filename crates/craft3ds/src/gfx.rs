@@ -1112,12 +1112,20 @@ impl Gfx {
             }
             c3d::C3D_TexBind(0, &mut self.atlas.tex);
             self.ui_tev();
-            c3d::C3D_AlphaTest(!transparent, ctru::GPU_GEQUAL, 8);
-            if transparent {
-                c3d::C3D_DepthTest(true, ctru::GPU_LEQUAL, ctru::GPU_WRITE_COLOR);
-            } else {
-                c3d::C3D_DepthTest(self.world_depth, ctru::GPU_LEQUAL, ctru::GPU_WRITE_ALL);
-            }
+            // The second pass is liquids and plants, and it is drawn solid:
+            // no blending, depth written. A water tile is only 60% opaque, so
+            // blending it let the pond bed show through and a lake read as a
+            // hole with a lid. Plants survive on the alpha test alone.
+            c3d::C3D_AlphaTest(true, ctru::GPU_GEQUAL, 8);
+            c3d::C3D_AlphaBlend(
+                ctru::GPU_BLEND_ADD,
+                ctru::GPU_BLEND_ADD,
+                ctru::GPU_ONE,
+                ctru::GPU_ZERO,
+                ctru::GPU_ONE,
+                ctru::GPU_ZERO,
+            );
+            c3d::C3D_DepthTest(self.world_depth, ctru::GPU_LEQUAL, ctru::GPU_WRITE_ALL);
             self.set_buffer(buf.pos as *const c_void, 24, 3, 0x210);
             c3d::C3D_DrawArrays(ctru::GPU_TRIANGLES, 0, buf.icount as i32);
             self.stats.draws += 1;

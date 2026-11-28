@@ -1380,10 +1380,22 @@ impl App {
             clear.push(((cx, cz, sy), origin, dx * dx + dy * dy + dz * dz));
         }
         clear.sort_unstable_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
-        for (key, origin, _) in &clear {
-            if let Some(buf) = self.sections.get(key) {
-                self.drawn.insert(*key);
-                self.gfx.draw_section(buf, *origin, true);
+        // This pass is liquids (drawn solid) and plants. Water is solid and
+        // nothing is back-face culled, so with the eye inside a liquid the six
+        // faces of the block around the camera would be painted over the whole
+        // screen. Drop the pass while submerged: the world in front stays
+        // visible, and the surface comes back the moment the eye is out of it.
+        let eye_id = self.game.world.get_block(
+            eye.x.floor() as i32,
+            eye.y.floor() as i32,
+            eye.z.floor() as i32,
+        );
+        if !craft_core::blocks::is_liquid(eye_id) {
+            for (key, origin, _) in &clear {
+                if let Some(buf) = self.sections.get(key) {
+                    self.drawn.insert(*key);
+                    self.gfx.draw_section(buf, *origin, true);
+                }
             }
         }
 
