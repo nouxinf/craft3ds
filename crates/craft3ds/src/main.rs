@@ -20,11 +20,11 @@ use craft_core::math::{v3, Frustum};
 use craft_core::blocks;
 use craft_core::game::{Game, Input, TICK};
 use craft_core::items;
-use craft_core::mesh;
+use craft_core::mesh::{self, Vertex};
 use craft_core::sim::{self, GameMode, MobKind};
 use craft_core::world::{ChunkPos, SECTIONS};
 
-use gfx::{FlatVertex, Gfx, SectionBuf};
+use gfx::{Gfx, SectionBuf};
 use ui::{Color, GREEN, PANEL, PANEL_LIGHT, RED, WHITE, YELLOW};
 
 const SAVE_DIR: &str = "sdmc:/3ds/craft3ds";
@@ -1328,29 +1328,6 @@ impl App {
         // Keep the near plane fixed. Hanging it on "is the eye in water" made the
         // whole projection flip between two values while swimming at the
         // surface, and the scene jumped every time it did.
-        if submerged {
-            // Water is its own fog: short range, water colour, so anything at a
-            // distance fades into blue instead of showing bare rock.
-            self.gfx.fog_start = 1.5;
-            self.gfx.fog_end = (far * 0.45).min(24.0);
-        } else {
-            // No fog above water. The terrain shader applies fog by mixing the
-            // fog colour into the vertex colour, and the TEV then multiplies
-            // that by the atlas texture. Fully fogged ground therefore came out
-            // as stone tinted with the sky: from the air, every distant patch
-            // of terrain looked like a dark blue cave mouth, and the real
-            // ground was only visible near the camera. Fog has to be a
-            // fragment-level mix to look right here, so until the terrain has
-            // one, the distance simply ends at the far plane.
-            self.gfx.fog_start = 1.0e6;
-            self.gfx.fog_end = 1.0e6 + 1.0;
-        }
-        let [sr, sg, sb] = if submerged { self.water_rgb() } else { self.sky_rgb() };
-        self.gfx.fog_color = [
-            sr as f32 / 255.0,
-            sg as f32 / 255.0,
-            sb as f32 / 255.0,
-        ];
         // Column-major matrices for the world pass; draw_section projects with
         // these on the CPU.
         let wview = look_at([eye.x, eye.y, eye.z], [dir.x, dir.y, dir.z], [0.0, 1.0, 0.0]);
@@ -1463,12 +1440,15 @@ impl App {
                 }
             }
         }
+        // Liquids go through the terrain shader, the only path whose depth is
+        // the one the land around them was drawn with. Their own pass makes them
+        // translucent and stops them writing depth, so the bed and the shoreline
+        // stay visible through the surface.
+        self.gfx.terrain_liquid_pass_begin();
         for (key, origin, _) in &clear {
             if let Some(buf) = self.sections.get(key) {
                 if buf.liquid {
                     self.drawn.insert(*key);
-                    // Liquids go through the terrain shader, the only path whose
-                    // depth is the one the land around them was drawn with.
                     self.gfx.draw_section_gpu(buf, *origin, true);
                 }
             }
@@ -1485,6 +1465,11 @@ impl App {
         // player can be swimming and still see what looks like dry terrain.
         if submerged {
             self.draw_water_tint();
+        }
+
+        // Horizon haze, drawn over the world but under the interface.
+        if !submerged {
+            self.draw_horizon_haze(far, [dir.x, dir.y, dir.z]);
         }
 
         // Top screen interface.
@@ -1523,6 +1508,55 @@ impl App {
         [r.min(255) as u8, g.min(255) as u8, b.min(255) as u8]
     }
 
+    /// Haze across the horizon, drawn over the world as a stack of fading
+    /// strips in the sky colour. The terrain stops at the draw distance and
+    /// used to end on a straight line against the sky; sky-coloured haze that
+    /// is opaque at the horizon and fades out below it covers that cut and
+    /// reads as distance. It is screen-space because the cut has no depth of
+    /// its own to sort with the world, and each strip is a constant-colour
+    /// draw because the interface pass ignores per-vertex colour.
+    fn draw_horizon_haze(&mut self, far: f32, dir: [f32; 3]) {
+        let w = gfx::TOP_W as f32;
+        let h = gfx::TOP_H as f32;
+        let fov = 70.0f32.to_radians();
+        // Screen row of the true horizon for this view pitch.
+        let half = h * 0.5;
+        let scale = half / (fov * 0.5).tan();
+        let horizon = half + dir[1].clamp(-1.0, 1.0).asin().tan() * scale;
+        // How far below the horizon the far edge of the ground sits: that is
+        // where the world runs out.
+        let feet = self.game.player.body.pos.y;
+        let eye_h = (self.game.player.eye().y - feet).max(0.5);
+        let drop = scale * ((eye_h + 5.0) / far.max(8.0));
+        let y0 = horizon - 3.0;
+        let y1 = (horizon + drop.max(8.0)).min(h);
+        if y1 <= 1.0 || y0 >= h {
+            return;
+        }
+        let y0 = y0.max(0.0);
+        let sky = self.sky_rgb();
+        let m = ortho(w, h);
+        // Eight strips from fully sky at the top to clear at the bottom.
+        let strips = 8.0f32;
+        let step = (y1 - y0) / strips;
+        for k in 0..8u32 {
+            let a = 255u32.saturating_sub(k * 255 / 7);
+            let (ta, ba) = (y0 + k as f32 * step, y0 + (k + 1) as f32 * step);
+            let q = [
+                gfx::FlatVertex::new(0.0, ta, 0.0, 0.0, [0, 0, 0, 0]),
+                gfx::FlatVertex::new(w, ta, 0.0, 0.0, [0, 0, 0, 0]),
+                gfx::FlatVertex::new(w, ba, 0.0, 0.0, [0, 0, 0, 0]),
+                gfx::FlatVertex::new(0.0, ba, 0.0, 0.0, [0, 0, 0, 0]),
+            ];
+            let mut verts: Vec<gfx::FlatVertex> = Vec::with_capacity(6);
+            for i in [0usize, 1, 2, 0, 2, 3] {
+                verts.push(q[i]);
+            }
+            self.gfx.flat_plain_begin_const(&m, [sky[0], sky[1], sky[2], a as u8]);
+            self.gfx.draw_flat(&verts, 0, false);
+        }
+    }
+
     fn water_color(&self) -> u32 {
         let [r, g, b] = self.water_rgb();
         ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | 0xFF
@@ -1541,28 +1575,6 @@ impl App {
     /// sections in front of it keep winning the depth test.
     fn draw_entities(&mut self) {
         let eye = self.game.player.eye();
-        // Entity boxes are pixel-projected through the same tilt every other
-        // flat world draw uses, so make sure that pass is the one bound: after
-        // the terrain pass it holds the terrain program, and after the liquid
-        // pass it holds the flat setup already.
-        self.gfx.flat_world_begin();
-        // Diagnostic: one solid box three blocks ahead in pure red, through the
-        // same draw path the mobs use.
-        if std::path::Path::new("sdmc:/3ds/craft3ds/boxred.txt").exists() {
-            let d = self.game.player.look_dir();
-            let p = self.game.player.body.pos.add(d.mul(3.0));
-            let mut red: Vec<(Vec<FlatVertex>, f32)> = Vec::new();
-            push_box_batches(
-                &self.gfx,
-                [p.x - 0.5, p.y, p.z - 0.5],
-                [p.x + 0.5, p.y + 2.0, p.z + 0.5],
-                [255, 0, 0, 255],
-                &mut red,
-            );
-            for (b, d) in &red {
-                self.gfx.draw_world_plain(b, *d);
-            }
-        }
         let mut list: Vec<([f32; 3], f32, f32, MobKind, bool)> = Vec::new();
         for e in &self.game.entities {
             if e.alive {
@@ -1584,43 +1596,36 @@ impl App {
             };
             d(b).partial_cmp(&d(a)).unwrap_or(std::cmp::Ordering::Equal)
         });
-        // Each face of each box is its own draw with its own depth. Sharing one
-        // depth across a whole mob made the last face painted win everywhere, so
-        // a cow or a sheep showed up as a flat brown or white patch lying on the
-        // grass instead of a body standing on it.
-        let mut batches: Vec<(Vec<FlatVertex>, f32)> = Vec::with_capacity(18);
+        // One terrain-format batch for every mob: the same vertex layout and
+        // the same program as the land, so the depth buffer decides what hides
+        // what and a mob behind a hill is genuinely behind it.
+        let mut verts: Vec<Vertex> = Vec::with_capacity(list.len() * 108);
         for (pos, w, h, kind, hurt) in list {
             let (body, head, legs) = mob_colours(kind);
             let body = if hurt { [255, 130, 130, 255] } else { body };
             let head = if hurt { [255, 150, 150, 255] } else { head };
             let (x, y, z) = (pos[0], pos[1], pos[2]);
             let hw = w * 0.6;
-            batches.clear();
-            let ok = push_box_batches(
-                &self.gfx,
+            push_box_verts(
+                &mut verts,
                 [x - w * 0.45, y, z - w * 0.28],
                 [x + w * 0.45, y + h * 0.42, z + w * 0.28],
                 legs,
-                &mut batches,
-            ) && push_box_batches(
-                &self.gfx,
+            );
+            push_box_verts(
+                &mut verts,
                 [x - w * 0.5, y + h * 0.40, z - w * 0.3],
                 [x + w * 0.5, y + h * 0.78, z + w * 0.3],
                 body,
-                &mut batches,
-            ) && push_box_batches(
-                &self.gfx,
+            );
+            push_box_verts(
+                &mut verts,
                 [x - hw, y + h * 0.78, z - hw],
                 [x + hw, y + h, z + hw],
                 head,
-                &mut batches,
             );
-            if ok {
-                for (b, d) in &batches {
-                    self.gfx.draw_world_plain(b, *d);
-                }
-            }
         }
+        self.gfx.draw_terrain_verts(&verts, [0.0, 0.0, 0.0], false);
     }
 
     /// The aimed block's outline, projected like the terrain rather than handed
@@ -1655,21 +1660,14 @@ impl App {
             (4, 5), (5, 6), (6, 7), (7, 4),
             (0, 4), (1, 5), (2, 6), (3, 7),
         ];
-        let mut buf: Vec<FlatVertex> = Vec::with_capacity(72);
-        let mut nearest = f32::MAX;
-        let mut ok = true;
+        // A thin box per edge, in the same vertex format as the land: the
+        // outline then takes part in the depth test and disappears behind the
+        // hillside it is drawn into, instead of floating over the world.
+        let mut verts: Vec<Vertex> = Vec::with_capacity(EDGES.len() * 36);
         for (a, b) in EDGES {
-            match push_line(&mut buf, &self.gfx, corners[a], corners[b], 2.0, [0, 0, 0, 200]) {
-                Some(depth) => nearest = nearest.min(depth),
-                None => {
-                    ok = false;
-                    break;
-                }
-            }
+            push_edge_box(&mut verts, corners[a], corners[b], 0.012, [0, 0, 0, 255]);
         }
-        if ok && !buf.is_empty() {
-            self.gfx.draw_world_plain(&buf, nearest);
-        }
+        self.gfx.draw_terrain_verts(&verts, [0.0, 0.0, 0.0], false);
     }
 
     fn build_top_hud(&self, p: &mut ui::Painter) {
@@ -2244,39 +2242,9 @@ fn mob_colours(kind: MobKind) -> (Color, Color, Color) {
 /// One screen-space line: both ends are projected, and the quad is built by
 /// offsetting perpendicular to the segment on screen, so it keeps a constant
 /// visible width whatever the angle.
-fn push_line(
-    out: &mut Vec<FlatVertex>,
-    gfx: &Gfx,
-    a: [f32; 3],
-    b: [f32; 3],
-    width: f32,
-    color: Color,
-) -> Option<f32> {
-    let (pa, da) = gfx.project_world_depth(a)?;
-    let (pb, db) = gfx.project_world_depth(b)?;
-    let (dx, dy) = (pb[0] - pa[0], pb[1] - pa[1]);
-    let len = (dx * dx + dy * dy).sqrt();
-    if len < 0.001 {
-        return None;
-    }
-    let (nx, ny) = (-dy / len * width * 0.5, dx / len * width * 0.5);
-    let v = |x: f32, y: f32| FlatVertex::new(x, y, 0.5, 0.5, color);
-    out.push(v(pa[0] - nx, pa[1] - ny));
-    out.push(v(pb[0] - nx, pb[1] - ny));
-    out.push(v(pb[0] + nx, pb[1] + ny));
-    out.push(v(pa[0] - nx, pa[1] - ny));
-    out.push(v(pb[0] + nx, pb[1] + ny));
-    out.push(v(pa[0] + nx, pa[1] + ny));
-    Some(da.min(db))
-}
-
-fn push_box_batches(
-    gfx: &Gfx,
-    min: [f32; 3],
-    max: [f32; 3],
-    color: Color,
-    out: &mut Vec<(Vec<FlatVertex>, f32)>,
-) -> bool {
+/// Push one axis-aligned box as terrain-format triangles. The face brightness
+/// factors keep a flat colour reading as a box rather than a silhouette.
+fn push_box_verts(out: &mut Vec<Vertex>, min: [f32; 3], max: [f32; 3], color: Color) {
     let faces: [([[f32; 3]; 4], f32); 6] = [
         (
             [
@@ -2333,15 +2301,13 @@ fn push_box_batches(
             0.7,
         ),
     ];
-    // One texel for every face, but a *white* one: the colour is carried by the
-    // vertex, and switching the texture stage off for these batches does not
-    // take effect on this renderer, so whatever texel is sampled multiplies the
-    // colour. Sampling the middle of the atlas turned every sheep blue.
+    // One texel for every face, and a white one: the colour is carried by the
+    // vertex and the texture stage multiplies whatever it samples.
     let wt = craft_core::blocks::tile::WOOL_WHITE as u32;
-    let uv = (
+    let uv = [
         ((wt % 16) * 16 + 8) as f32 / 255.0,
         1.0 - (((wt / 16) * 16 + 8) as f32 / 255.0),
-    );
+    ];
     for (quad, f) in faces {
         let col: Color = [
             (color[0] as f32 * f) as u8,
@@ -2349,25 +2315,33 @@ fn push_box_batches(
             (color[2] as f32 * f) as u8,
             color[3],
         ];
-        let mut pts = [[0.0f32; 2]; 4];
-        let mut nearest = f32::MAX;
-        for i in 0..4 {
-            match gfx.project_world_depth(quad[i]) {
-                Some((p, d)) => {
-                    pts[i] = p;
-                    nearest = nearest.min(d);
-                }
-                None => return false,
-            }
-        }
-        let v = |p: [f32; 2]| FlatVertex::new(p[0], p[1], uv.0, uv.1, col);
-        let mut batch: Vec<FlatVertex> = Vec::with_capacity(6);
         for k in [0usize, 1, 2, 0, 2, 3] {
-            batch.push(v(pts[k]));
+            out.push(Vertex {
+                pos: quad[k],
+                uv,
+                col,
+            });
         }
-        out.push((batch, nearest));
     }
-    true
+}
+
+/// Push one block-outline edge as a thin box, so the outline is real geometry
+/// and takes part in the depth test instead of floating over the world.
+fn push_edge_box(out: &mut Vec<Vertex>, a: [f32; 3], b: [f32; 3], r: f32, color: Color) {
+    push_box_verts(
+        out,
+        [
+            a[0].min(b[0]) - r,
+            a[1].min(b[1]) - r,
+            a[2].min(b[2]) - r,
+        ],
+        [
+            a[0].max(b[0]) + r,
+            a[1].max(b[1]) + r,
+            a[2].max(b[2]) + r,
+        ],
+        color,
+    );
 }
 
 fn save_game(game: &Game) {

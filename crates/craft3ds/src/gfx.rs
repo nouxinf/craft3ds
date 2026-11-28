@@ -286,9 +286,6 @@ pub struct Gfx {
     ui_cap: usize,
     ui_used: usize,
     pub stats: FrameStats,
-    pub fog_start: f32,
-    pub fog_end: f32,
-    pub fog_color: [f32; 3],
     /// Column-major projection * view, used to project sections on the CPU.
     world_pv: [f32; 16],
     /// Camera position for the frame, used to depth-sort sections.
@@ -653,9 +650,6 @@ impl Gfx {
                 ui_cap,
                 ui_used: 0,
                 stats: FrameStats::default(),
-                fog_start: 56.0,
-                fog_end: 84.0,
-                fog_color: [0.62, 0.76, 1.0],
                 world_pv: [0.0; 16],
                 world_eye: [0.0; 3],
                 textured: true,
@@ -943,10 +937,13 @@ impl Gfx {
                 self.ui_tev();
                 c3d::C3D_TexBind(0, &mut self.atlas.tex);
                 self.bound_prog = 1;
-                let span = (self.fog_end - self.fog_start).max(0.001);
-                let c = self.fog_color;
-                c3d::C3D_FVUnifSet(ctru::GPU_VERTEX_SHADER, self.locs.fog, self.fog_start, 1.0 / span, 0.0, 0.0);
-                c3d::C3D_FVUnifSet(ctru::GPU_VERTEX_SHADER, self.locs.fogcol, c[0], c[1], c[2], 1.0);
+                // Vertex fog stays off: the shader mixes it into the vertex
+                // colour and the TEV then multiplies by the texture, so fogged
+                // ground was stone tinted with the sky rather than the sky
+                // itself. The horizon is hazed in screen space instead (see
+                // `draw_horizon_haze`).
+                c3d::C3D_FVUnifSet(ctru::GPU_VERTEX_SHADER, self.locs.fog, 1.0e6, 1.0, 0.0, 0.0);
+                c3d::C3D_FVUnifSet(ctru::GPU_VERTEX_SHADER, self.locs.fogcol, 1.0, 1.0, 1.0, 1.0);
                 c3d::C3D_CullFace(ctru::GPU_CULL_NONE);
             }
         }
@@ -1007,18 +1004,6 @@ impl Gfx {
     /// from overwriting another's vertices before C3D_FrameEnd submits them.
     pub fn draw_world(&mut self, verts: &[FlatVertex], depth: f32) {
         self.draw_world_impl(verts, depth, false);
-    }
-
-    /// Same, but flat vertex colour instead of atlas times vertex colour. The
-    /// mob and highlight boxes project to pixels with one texel of the atlas
-    /// smeared over every face, which painted them as featureless grey slabs
-    /// lying on the ground; they carry their own colour and do not need it.
-    pub fn draw_world_plain(&mut self, verts: &[FlatVertex], _depth: f32) {
-        // Entity boxes carry a CPU-computed depth, which cannot be made to match
-        // the terrain shader's own depth buffer, so they are placed at the near
-        // end instead: they always draw over the land rather than vanishing
-        // into it. Mobs are drawn far to near, so the nearest one still wins.
-        self.draw_world_impl(verts, 0.0, true);
     }
 
     fn draw_world_impl(&mut self, verts: &[FlatVertex], depth: f32, plain: bool) {
@@ -1295,32 +1280,114 @@ impl Gfx {
         }
     }
 
-    /// Project a world point to a framebuffer pixel and report the depth the
-    /// same projection gives it, normalised to 0..1. Batches that are drawn
-    /// with a single depth per draw need this: a made-up depth let mobs jump in
-    /// front of terrain they were standing behind.
-    pub fn project_world_depth(&self, p: [f32; 3]) -> Option<([f32; 2], f32)> {
-        let (cz, cw) = self.clip_z_w(p);
-        if cw < NEAR_PLANE {
-            return None;
+    /// Choose solid or translucent terrain state and bind the program.
+    unsafe fn terrain_state(&mut self, blended: bool) {
+        c3d::C3D_BindProgram(&mut self.terrain.sp);
+        self.apply_terrain_attrs();
+        c3d::C3D_TexBind(0, &mut self.atlas.tex);
+        self.ui_tev();
+        c3d::C3D_AlphaTest(true, ctru::GPU_GEQUAL, 8);
+        if blended {
+            // Liquids: the pass gives every fragment the water alpha, so the
+            // lake bed and the shoreline stay visible through it, and nothing
+            // translucent writes depth (the pass is already sorted far to near).
+            c3d::C3D_AlphaBlend(
+                ctru::GPU_BLEND_ADD,
+                ctru::GPU_BLEND_ADD,
+                ctru::GPU_SRC_ALPHA,
+                ctru::GPU_ONE_MINUS_SRC_ALPHA,
+                ctru::GPU_ONE,
+                ctru::GPU_ONE_MINUS_SRC_ALPHA,
+            );
+            // Colour only: a depth write mask of 0 is not "none", it makes the
+            // whole draw vanish, which is what kept every liquid and the
+            // horizon haze off the screen.
+            c3d::C3D_DepthTest(self.world_depth, ctru::GPU_LEQUAL, ctru::GPU_WRITE_COLOR);
+        } else {
+            c3d::C3D_AlphaBlend(
+                ctru::GPU_BLEND_ADD,
+                ctru::GPU_BLEND_ADD,
+                ctru::GPU_ONE,
+                ctru::GPU_ZERO,
+                ctru::GPU_ONE,
+                ctru::GPU_ZERO,
+            );
+            c3d::C3D_DepthTest(self.world_depth, ctru::GPU_LEQUAL, ctru::GPU_WRITE_ALL);
         }
-        // citro3d's projection already writes clip z in 0..1, the range the
-        // depth buffer stores. The -1..1 form put every box a whole near-plane
-        // behind where it stands, so mobs lost the depth test against ground
-        // they were visibly in front of.
-        let depth = (cz / cw).clamp(0.0, 1.0);
-        let px = self.project_world(p)?;
-        Some((px, depth))
+        self.bound_prog = 1;
+        self.flat_active = false;
     }
 
-    /// Clip-space z and w for a world point, from the camera matrix the same
-    /// projection puts on screen.
-    fn clip_z_w(&self, p: [f32; 3]) -> (f32, f32) {
-        let m = self.world_pv;
-        (
-            m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
-            m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15],
-        )
+    /// Begin the liquid pass: the land's own program and depth, translucent.
+    ///
+    /// The atlas water tile is opaque, so the translucency has to come from the
+    /// combiner: the texture is modulated by white at 60% alpha, which leaves
+    /// the colour alone and gives every water fragment an alpha the blend can
+    /// use. Without it a lake is a solid blue lid over its own bed.
+    pub fn terrain_liquid_pass_begin(&mut self) {
+        unsafe {
+            self.terrain_state(true);
+            let env = c3d::C3D_GetTexEnv(0);
+            c3d::C3D_TexEnvInit(env);
+            c3d::C3D_TexEnvSrc(env, 3, ctru::GPU_TEXTURE0, ctru::GPU_CONSTANT, ctru::GPU_CONSTANT);
+            c3d::C3D_TexEnvFunc(env, 3, ctru::GPU_MODULATE);
+            c3d::C3D_TexEnvColor(env, (0x99u32 << 24) | 0x00FF_FFFF);
+            // Not the interface combiner any more: the next terrain draw has to
+            // put its own TEV back, so mark the cache as something else.
+            self.tev_key = 3;
+        }
+    }
+
+    /// Draw terrain-format vertices (the section vertex layout) with the
+    /// terrain program. Entities and the block highlight come through here so
+    /// their depth is the depth the land wrote, and a hillside hides them.
+    pub fn draw_terrain_verts(&mut self, verts: &[Vertex], origin: [f32; 3], blended: bool) {
+        if verts.is_empty() {
+            return;
+        }
+        let bytes = verts.len() * std::mem::size_of::<Vertex>();
+        let start = (self.dyn_used + 31) & !31;
+        let flush = (bytes + 31) & !31;
+        if start + flush > self.dyn_cap {
+            return;
+        }
+        let mut m = self.world_mvp;
+        let mut v = self.world_view;
+        for i in 0..4 {
+            m[i][3] += m[i][0] * origin[0] + m[i][1] * origin[1] + m[i][2] * origin[2];
+            v[i][3] += v[i][0] * origin[0] + v[i][1] * origin[1] + v[i][2] * origin[2];
+        }
+        unsafe {
+            let dst = self.dyn_buf.add(start);
+            std::ptr::copy_nonoverlapping(verts.as_ptr() as *const u8, dst, bytes);
+            let _ = ctru::GSPGPU_FlushDataCache(dst as *const c_void, flush as u32);
+            self.set_buffer(dst as *const c_void, 24, 3, 0x210);
+            self.terrain_state(blended);
+            for i in 0..4usize {
+                let r = m[i];
+                c3d::C3D_FVUnifSet(
+                    ctru::GPU_VERTEX_SHADER,
+                    self.locs.mvp + i as i32,
+                    r[0],
+                    r[1],
+                    r[2],
+                    r[3],
+                );
+                let r = v[i];
+                c3d::C3D_FVUnifSet(
+                    ctru::GPU_VERTEX_SHADER,
+                    self.locs.view + i as i32,
+                    r[0],
+                    r[1],
+                    r[2],
+                    r[3],
+                );
+            }
+            c3d::C3D_DrawArrays(ctru::GPU_TRIANGLES, 0, verts.len() as i32);
+            self.stats.draws += 1;
+            self.stats.triangles += (verts.len() / 3) as u32;
+            self.dyn_used = start + flush;
+        }
     }
 
     /// Turn clip-space x/y/w into the pixel coordinates a flat batch expects.
@@ -1383,6 +1450,9 @@ impl Gfx {
         self.bound_prog = 2;
         self.flat_active = true;
         unsafe {
+            // Interface and entity draws are not part of the world: fogging
+            // them by depth would tint the hotbar and the boxes.
+            c3d::C3D_FogGasMode(ctru::GPU_NO_FOG, ctru::GPU_PLAIN_DENSITY, false);
             c3d::C3D_BindProgram(&mut self.flat.sp);
             self.apply_flat_attrs();
             self.textured = textured;
