@@ -991,7 +991,7 @@ impl Gfx {
                 0.0,
                 0.0,
                 0.0,
-                depth * 2.0 - 1.0,
+                depth,
             );
             c3d::C3D_DepthTest(true, ctru::GPU_LEQUAL, ctru::GPU_WRITE_ALL);
             c3d::C3D_AlphaTest(true, ctru::GPU_GEQUAL, 8);
@@ -1019,18 +1019,30 @@ impl Gfx {
                 ctru::GPU_CULL_NONE
             });
         }
-        if self.gpu_world {
+        if self.gpu_world && !transparent {
             self.draw_section_gpu(buf, origin, transparent);
             return;
         }
+        self.draw_section_flat(buf, origin, false);
+    }
+
+    /// Project one section on the CPU, clip at the near plane, and hand the
+    /// batch to the flat pass. Liquids go through here: the flat program, the
+    /// same one that draws plants, boxes and the interface, renders their
+    /// horizontal quads where the terrain shader drops them. The flat shader
+    /// carries one depth per draw, so a liquid section is placed on the plane
+    /// its surface sits on; other callers fall back to the section distance.
+    pub fn draw_section_flat(&mut self, buf: &SectionBuf, origin: [f32; 3], surface: bool) {
         let icount = buf.icount;
         if icount == 0 {
             return;
         }
-        let mut mv = self.world_pv;
+        // The citro3d MVP, in the same row layout the terrain shader gets. The
+        // game's own matrix uses the other storage convention; feeding that to
+        // this path threw every vertex thousands of pixels off screen.
+        let mut mv = self.world_mvp;
         for r in 0..4usize {
-            let t = mv[r] * origin[0] + mv[4 + r] * origin[1] + mv[8 + r] * origin[2];
-            mv[12 + r] += t;
+            mv[r][3] += mv[r][0] * origin[0] + mv[r][1] * origin[1] + mv[r][2] * origin[2];
         }
         let mut out = std::mem::take(&mut self.scratch);
         out.clear();
@@ -1046,10 +1058,10 @@ impl Gfx {
                 let mut c = [0u8; 4];
                 std::ptr::copy_nonoverlapping(v.add(20), c.as_mut_ptr(), 4);
                 ClipVert {
-                    x: mv[0] * px + mv[4] * py + mv[8] * pz + mv[12],
-                    y: mv[1] * px + mv[5] * py + mv[9] * pz + mv[13],
-                    z: mv[2] * px + mv[6] * py + mv[10] * pz + mv[14],
-                    w: mv[3] * px + mv[7] * py + mv[11] * pz + mv[15],
+                    x: mv[0][0] * px + mv[0][1] * py + mv[0][2] * pz + mv[0][3],
+                    y: mv[1][0] * px + mv[1][1] * py + mv[1][2] * pz + mv[1][3],
+                    z: mv[2][0] * px + mv[2][1] * py + mv[2][2] * pz + mv[2][3],
+                    w: mv[3][0] * px + mv[3][1] * py + mv[3][2] * pz + mv[3][3],
                     u,
                     v: vv,
                     c,
@@ -1086,18 +1098,14 @@ impl Gfx {
                         // away from what the display shows, so both axes flip.
                         let x = v.x * iw;
                         let y = v.y * iw;
-                        // The interface reaches the framebuffer through
-                        // Mtx_OrthoTilt, which is what turns 400x240 into the
-                        // panel's 240x400. The world is projected on the CPU,
-                        // so put it through the same matrix: NDC to a 400x240
-                        // pixel, then that rotation.
-                        let px = (x * 0.5 + 0.5) * TOP_W as f32;
-                        let py = (0.5 - y * 0.5) * TOP_H as f32;
-                        let t = self.world_tilt;
+                        // 400x240 pixels: the flat pass puts them through
+                        // Mtx_OrthoTilt, which is what rotates them onto the
+                        // panel. Tilting them here as well put every liquid
+                        // section off screen.
                         out.push(FlatVertex {
                             pos: [
-                                t[0][0] * px + t[0][1] * py + t[0][3],
-                                t[1][0] * px + t[1][1] * py + t[1][3],
+                                (x * 0.5 + 0.5) * TOP_W as f32,
+                                (y * 0.5 + 0.5) * TOP_H as f32,
                             ],
                             uv: [v.u, v.v],
                             color: v.c,
@@ -1108,20 +1116,41 @@ impl Gfx {
             }
         }
         self.stats.proj_verts += out.len() as u32;
-        let _ = transparent;
-        let (ex, ey, ez) = (
-            self.world_eye[0] - (origin[0] + 8.0),
-            self.world_eye[1] - (origin[1] + 8.0),
-            self.world_eye[2] - (origin[2] + 8.0),
-        );
-        let dist = (ex * ex + ey * ey + ez * ez).sqrt();
-        self.draw_world(&out, (dist / 96.0).clamp(0.0, 1.0));
+        let depth = if surface {
+            let c = [origin[0] + 8.0, origin[1] + 15.0, origin[2] + 8.0];
+            let m = self.world_mvp;
+            let cw = m[3][0] * c[0] + m[3][1] * c[1] + m[3][2] * c[2] + m[3][3];
+            let cz = m[2][0] * c[0] + m[2][1] * c[1] + m[2][2] * c[2] + m[2][3];
+            // citro3d's projection already puts clip z in 0..1, which is what
+            // the depth buffer stores; the -1..1 convention clipped every
+            // liquid batch at negative z.
+            if cw.abs() > 1e-6 {
+                (cz / cw).clamp(0.0, 1.0)
+            } else {
+                0.999
+            }
+        } else {
+            let (ex, ey, ez) = (
+                self.world_eye[0] - (origin[0] + 8.0),
+                self.world_eye[1] - (origin[1] + 8.0),
+                self.world_eye[2] - (origin[2] + 8.0),
+            );
+            ((ex * ex + ey * ey + ez * ez).sqrt() / 96.0).clamp(0.0, 1.0)
+        };
+        // Plain screen projection: the interface matrix also mirrors x, which
+        // put this batch entirely off the left edge.
+        let mut proj: c3d::C3D_Mtx = unsafe { std::mem::zeroed() };
+        unsafe {
+            c3d::Mtx_OrthoTilt(&mut proj, 0.0, TOP_W as f32, 0.0, TOP_H as f32, 0.0, 1.0, true);
+        }
+        self.flat_begin(&proj);
+        self.draw_world(&out, depth);
         self.scratch = out;
     }
 
     /// Draw one section straight from its uploaded buffer, letting the terrain
     /// shader apply the transform the CPU path used to do per vertex.
-    fn draw_section_gpu(&mut self, buf: &SectionBuf, origin: [f32; 3], transparent: bool) {
+    fn draw_section_gpu(&mut self, buf: &SectionBuf, origin: [f32; 3], _transparent: bool) {
         if buf.icount == 0 {
             return;
         }
@@ -1383,7 +1412,12 @@ fn class_bytes(class: usize) -> usize {
 /// this target an indexed draw produced no fragments at all while the same
 /// vertices drawn unindexed render correctly, so the sections are stored in
 /// draw order and issued with `C3D_DrawArrays`.
-pub fn upload_mesh(gfx: &mut Gfx, verts: &[Vertex], indices: &[u16]) -> Option<SectionBuf> {
+pub fn upload_mesh(
+    gfx: &mut Gfx,
+    verts: &[Vertex],
+    indices: &[u16],
+    liquid: bool,
+) -> Option<SectionBuf> {
     let n = indices.len().max(verts.len());
     let vbytes = n * std::mem::size_of::<Vertex>();
     // 32 bytes of lead-in, and a 32-byte aligned size: GSPGPU_FlushDataCache
@@ -1429,12 +1463,15 @@ pub fn upload_mesh(gfx: &mut Gfx, verts: &[Vertex], indices: &[u16]) -> Option<S
             uv: p.add(LEAD_IN + 12),
             col: p.add(LEAD_IN + 20),
             icount: indices.len().max(verts.len()),
+            liquid,
             class,
         })
     }
 }
 
 pub struct SectionBuf {
+    /// This mesh holds liquid faces; the renderer draws it on the flat path.
+    pub liquid: bool,
     base: *mut u8,
     pub indices: *mut u8,
     pub pos: *mut u8,

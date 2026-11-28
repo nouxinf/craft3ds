@@ -36,6 +36,9 @@ pub const ATLAS_PIXELS: u16 = 256;
 pub struct MeshData {
     pub verts: Vec<Vertex>,
     pub indices: Vec<u16>,
+    /// Set when any face of a liquid block went into this mesh, so the
+    /// renderer can draw liquids separately from cutout plants.
+    pub liquid: bool,
 }
 
 impl MeshData {
@@ -45,6 +48,7 @@ impl MeshData {
     pub fn clear(&mut self) {
         self.verts.clear();
         self.indices.clear();
+        self.liquid = false;
     }
     pub fn byte_len(&self) -> usize {
         self.verts.len() * std::mem::size_of::<Vertex>() + self.indices.len() * 2
@@ -371,6 +375,7 @@ fn emit_liquid(
     lz: usize,
     daylight: f32,
 ) {
+    out.liquid = true;
     let def = blocks::def(id);
     let tile = def.tex[0];
     let above = world.get_block(wx, wy + 1, wz);

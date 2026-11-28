@@ -1171,7 +1171,7 @@ impl App {
                     }
                     continue;
                 }
-                match gfx::upload_mesh(&mut self.gfx, &data.verts, &data.indices) {
+                match gfx::upload_mesh(&mut self.gfx, &data.verts, &data.indices, data.liquid) {
                     Some(buf) => {
                         rebuilds += 1;
                         if let Some(old) = self.sections.insert(key, buf) {
@@ -1184,7 +1184,7 @@ impl App {
                         // rather than rebuilding and failing it every frame, which
                         // costs a whole section build per frame.
                         self.gfx.compact_pools();
-                        match gfx::upload_mesh(&mut self.gfx, &data.verts, &data.indices) {
+                        match gfx::upload_mesh(&mut self.gfx, &data.verts, &data.indices, data.liquid) {
                             Some(buf) => {
                                 rebuilds += 1;
                                 if let Some(old) = self.sections.insert(key, buf) {
@@ -1219,7 +1219,7 @@ impl App {
                                     }
                                     self.game.world.mark_dirty(v.0, v.1);
                                     if let Some(buf) =
-                                        gfx::upload_mesh(&mut self.gfx, &data.verts, &data.indices)
+                                        gfx::upload_mesh(&mut self.gfx, &data.verts, &data.indices, data.liquid)
                                     {
                                         rebuilds += 1;
                                         if let Some(old) = self.sections.insert(key, buf) {
@@ -1408,8 +1408,15 @@ impl App {
             );
             // Cutout plants are only worth drawing near the camera: a distant
             // section's cross quads cost hundreds of vertices to cover a few
-            // pixels.
-            if dx * dx + dy * dy + dz * dz > 24.0 * 24.0 {
+            // pixels. Liquid sections are not plants: culling them by distance
+            // is what left every lake showing its bare stone bed, because the
+            // water surface of a lake you can see is almost always further than
+            // 24 blocks away.
+            let liquid = self
+                .sections
+                .get(&(cx, cz, sy))
+                .is_some_and(|b| b.liquid);
+            if !liquid && dx * dx + dy * dy + dz * dz > 24.0 * 24.0 {
                 continue;
             }
             if !frustum.intersects_box(
@@ -1430,7 +1437,11 @@ impl App {
         for (key, origin, _) in &clear {
             if let Some(buf) = self.sections.get(key) {
                 self.drawn.insert(*key);
-                self.gfx.draw_section(buf, *origin, true);
+                if buf.liquid {
+                    self.gfx.draw_section_flat(buf, *origin, true);
+                } else {
+                    self.gfx.draw_section(buf, *origin, true);
+                }
             }
         }
 
