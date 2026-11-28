@@ -859,6 +859,25 @@ impl App {
         if let Some((x, y, z, id)) = self.game.last_broken {
             line.push_str(&format!(" broken_at {x} {y} {z} {id}"));
         }
+        // What the body is standing on and what it is breathing: the only way to
+        // tell from a log whether the camera is inside water.
+        let body = self.game.player.body.pos;
+        let feet = self.game.world.get_block(
+            body.x.floor() as i32,
+            (body.y - 0.1).floor() as i32,
+            body.z.floor() as i32,
+        );
+        let eye = self.game.player.eye();
+        let eye_id = self.game.world.get_block(
+            eye.x.floor() as i32,
+            eye.y.floor() as i32,
+            eye.z.floor() as i32,
+        );
+        line.push_str(&format!(
+            " feet {} eye {}",
+            craft_core::blocks::def(feet).name,
+            craft_core::blocks::def(eye_id).name
+        ));
         line.push('\n');
         self.proof_append(&line);
     }
@@ -957,24 +976,6 @@ impl App {
             self.pending.remove(&(key.0, key.1, key.2 % TRANSPARENT_OFFSET));
             self.queued_rev.remove(&(key.0, key.1));
         }
-    }
-
-    /// True when solid ground covers every column of the section's footprint,
-    /// so nothing in it can be seen from outside. Drawing those costs fill rate
-    /// for nothing, and one wrong face in a buried section shows up on the
-    /// surface as a patch of stone where grass should be.
-    fn section_buried(&self, cx: i32, cz: i32, sy: u8) -> bool {
-        let top = (sy as i32 + 1) * 16;
-        let mut low = i32::MAX;
-        for x in 0..16 {
-            for z in 0..16 {
-                match self.game.world.surface_y(cx * 16 + x, cz * 16 + z) {
-                    Some(h) => low = low.min(h),
-                    None => return false,
-                }
-            }
-        }
-        low > top
     }
 
     fn player_chunk(&self) -> ChunkPos {
@@ -1119,9 +1120,7 @@ impl App {
                 continue;
             }
             for sy in 0..SECTIONS as u8 {
-                if !self.section_buried(p.0, p.1, sy) {
-                    self.pending.insert((p.0, p.1, sy));
-                }
+                self.pending.insert((p.0, p.1, sy));
             }
             self.queued_rev.insert((p.0, p.1), c.rev);
         }
@@ -1285,6 +1284,9 @@ impl App {
         let fov = 70.0f32.to_radians();
         let aspect = gfx::TOP_W as f32 / gfx::TOP_H as f32;
         let far = self.radius as f32 * 16.0 + 24.0;
+        // Keep the near plane fixed. Hanging it on "is the eye in water" made the
+        // whole projection flip between two values while swimming at the
+        // surface, and the scene jumped every time it did.
         self.gfx.fog_start = far * 0.60;
         self.gfx.fog_end = far * 0.92;
         let [sr, sg, sb] = self.sky_rgb();
@@ -1309,9 +1311,6 @@ impl App {
         let mut opaque: Vec<((i32, i32, u8), [f32; 3], f32)> = Vec::with_capacity(256);
         for (&(cx, cz, sy), _) in self.sections.iter() {
             if sy >= TRANSPARENT_OFFSET {
-                continue;
-            }
-            if self.section_buried(cx, cz, sy) {
                 continue;
             }
             let origin = [
