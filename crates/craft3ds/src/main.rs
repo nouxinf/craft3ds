@@ -53,6 +53,11 @@ enum ScriptCmd {
     Save { frame: u32 },
     Shot { frame: u32 },
     Check { frame: u32, x: i32, y: i32, z: i32 },
+    /// Place a block with a state byte directly, so a headless run can show a
+    /// shape in every orientation instead of aiming at its faces one by one.
+    Set { frame: u32, x: i32, y: i32, z: i32, block: u16, state: u8 },
+    /// Print a cell's block id, state byte and name.
+    State { frame: u32, x: i32, y: i32, z: i32 },
     /// Dump the topmost block of every column in a rectangle: what the ground
     /// actually is, so a screenshot can be compared with the data instead of
     /// with the assumption that the ground is grass.
@@ -127,6 +132,20 @@ fn load_script() -> Vec<ScriptCmd> {
             ("stalk", Some(f), _, _) => out.push(ScriptCmd::Stalk { frame: f as u32 }),
             ("save", Some(f), _, _) => out.push(ScriptCmd::Save { frame: f as u32 }),
             ("shot", Some(f), _, _) => out.push(ScriptCmd::Shot { frame: f as u32 }),
+            ("set", Some(f), Some(x), Some(y)) => out.push(ScriptCmd::Set {
+                frame: f as u32,
+                x: x as i32,
+                y: y as i32,
+                z: it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+                block: it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+                state: it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            }),
+            ("state", Some(f), Some(x), Some(y)) => out.push(ScriptCmd::State {
+                frame: f as u32,
+                x: x as i32,
+                y: y as i32,
+                z: it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            }),
             ("check", Some(f), Some(x), Some(y)) => out.push(ScriptCmd::Check {
                 frame: f as u32,
                 x: x as i32,
@@ -582,6 +601,22 @@ impl App {
                 ScriptCmd::Check { frame, x, y, z } if frame == self.frames => {
                     let id = self.game.world.get_block(x, y, z);
                     self.proof_append(&format!("check {x} {y} {z} {id}\n"));
+                }
+                ScriptCmd::Set {
+                    frame,
+                    x,
+                    y,
+                    z,
+                    block,
+                    state,
+                } if frame == self.frames => {
+                    self.game.world.set_block_state(x, y, z, block, state);
+                }
+                ScriptCmd::State { frame, x, y, z } if frame == self.frames => {
+                    let id = self.game.world.get_block(x, y, z);
+                    let state = self.game.world.get_state(x, y, z);
+                    let name = craft_core::blocks::def(id).name;
+                    self.proof_append(&format!("state {x} {y} {z} {id} {state} {name}\n"));
                 }
                 ScriptCmd::TopMap { frame, x0, z0, w, h } if frame == self.frames => {
                     let mut out = String::new();
