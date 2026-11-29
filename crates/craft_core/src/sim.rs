@@ -66,7 +66,7 @@ pub fn collides(world: &World, aabb: Aabb) -> bool {
                 if !def.solid {
                     continue;
                 }
-                for ub in shape_boxes(def.shape) {
+                for ub in shape_boxes(def.shape, world.get_state(x, y, z)) {
                     if block_box_intersects(x, y, z, *ub, aabb) {
                         return true;
                     }
@@ -77,14 +77,14 @@ pub fn collides(world: &World, aabb: Aabb) -> bool {
     false
 }
 
-fn shape_boxes(shape: Shape) -> &'static [UBox] {
+fn shape_boxes(shape: Shape, state: u8) -> &'static [UBox] {
     if shape == Shape::Cube {
         &[UBox {
             min: [0, 0, 0],
             max: [16, 16, 16],
         }]
     } else {
-        shape.boxes()
+        shape.boxes_state(state)
     }
 }
 
@@ -447,6 +447,7 @@ impl Player {
 }
 
 /// Raycast through the voxel grid; returns the first solid block hit.
+#[derive(Clone, Copy, Debug)]
 pub struct RayHit {
     pub x: i32,
     pub y: i32,

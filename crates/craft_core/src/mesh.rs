@@ -107,6 +107,7 @@ pub fn build_section(
                 if id == b::AIR {
                     continue;
                 }
+                let state = world.get_state(wx, wy, wz);
                 let def = blocks::def(id);
                 // Liquids keep their own mesh, separate from the rock, so the
                 // renderer can drop that pass in one go when the camera is
@@ -127,7 +128,7 @@ pub fn build_section(
                 };
                 match def.shape {
                     Shape::Cube => {
-                        emit_cube(world, target, id, wx, wy, wz, lx, ly, lz, daylight)
+                        emit_cube(world, target, id, state, wx, wy, wz, lx, ly, lz, daylight)
                     }
                     Shape::Liquid => {
                         emit_liquid(world, target, id, wx, wy, wz, lx, ly, lz, daylight)
@@ -135,11 +136,17 @@ pub fn build_section(
                     Shape::Cross => {
                         emit_cross(world, target, id, wx, wy, wz, lx, ly, lz, daylight)
                     }
+                    Shape::Fence => {
+                        emit_fence(world, target, id, wx, wy, wz, lx, ly, lz, daylight)
+                    }
+                    Shape::Pane => {
+                        emit_pane(world, target, id, wx, wy, wz, lx, ly, lz, daylight)
+                    }
                     shape => {
-                        for ub in shape.boxes() {
+                        for ub in shape.boxes_state(state) {
                             emit_box(
-                                world, target, id, wx, wy, wz, lx, ly, lz, ub.min, ub.max,
-                                daylight,
+                                world, target, id, state, wx, wy, wz, lx, ly, lz, ub.min,
+                                ub.max, daylight,
                             );
                         }
                     }
@@ -198,6 +205,7 @@ fn emit_cube(
     world: &World,
     out: &mut MeshData,
     id: u16,
+    state: u8,
     wx: i32,
     wy: i32,
     wz: i32,
@@ -206,7 +214,6 @@ fn emit_cube(
     lz: usize,
     daylight: f32,
 ) {
-    let def = blocks::def(id);
     for face in 0..6 {
         let n = blocks::FACE_NORMALS[face];
         let nb = world.get_block(wx + n[0], wy + n[1], wz + n[2]);
@@ -216,7 +223,7 @@ fn emit_cube(
         let sky = world.sky_light(wx + n[0], wy + n[1], wz + n[2]);
         let blk = world.block_light(wx + n[0], wy + n[1], wz + n[2]);
         let light = combined_brightness(sky, blk, daylight);
-        let tile = def.tex[face];
+        let tile = blocks::texture(id, state, face);
 
         // Ambient occlusion per corner.
         let (ax, ay, az) = (n[0], n[1], n[2]);
@@ -283,6 +290,7 @@ fn emit_box(
     world: &World,
     out: &mut MeshData,
     id: u16,
+    state: u8,
     wx: i32,
     wy: i32,
     wz: i32,
@@ -293,12 +301,33 @@ fn emit_box(
     max: [u8; 3],
     daylight: f32,
 ) {
-    let def = blocks::def(id);
     let sky = world.sky_light(wx, wy, wz);
     let blk = world.block_light(wx, wy, wz);
     let light = combined_brightness(sky, blk, daylight);
+    let mut tiles = [0u8; 6];
     for face in 0..6 {
-        let tile = def.tex[face];
+        tiles[face] = blocks::texture(id, state, face);
+    }
+    emit_box_lit(out, tiles, lx, ly, lz, min, max, light);
+}
+
+/// Six faces of one box, with an explicit tile per face and one light value.
+///
+/// Fences and panes build their arms out of several boxes that all share the
+/// block's light, so they skip the per-box light lookup this way.
+#[allow(clippy::too_many_arguments)]
+fn emit_box_lit(
+    out: &mut MeshData,
+    tiles: [u8; 6],
+    lx: usize,
+    ly: usize,
+    lz: usize,
+    min: [u8; 3],
+    max: [u8; 3],
+    light: u8,
+) {
+    for face in 0..6 {
+        let tile = tiles[face];
         for c in 0..4 {
             let corner = FACE_CORNERS[face][c];
             let uv = FACE_UV[face][c];
@@ -315,6 +344,94 @@ fn emit_box(
             out.verts.push(v);
         }
         push_quad_indices(out);
+    }
+}
+
+/// Whether a fence or pane at `id` connects to its neighbour `nb`.
+fn connects(id: u16, nb: u16) -> bool {
+    if nb == b::AIR {
+        return false;
+    }
+    let mine = blocks::def(id).shape;
+    let theirs = blocks::def(nb).shape;
+    if mine == theirs {
+        return true;
+    }
+    // Panes and bars also run into full blocks, the way a window meets a wall.
+    mine == Shape::Pane && theirs == Shape::Cube && blocks::is_opaque(nb)
+}
+
+fn block_light_at(world: &World, wx: i32, wy: i32, wz: i32, daylight: f32) -> u8 {
+    combined_brightness(
+        world.sky_light(wx, wy, wz),
+        world.block_light(wx, wy, wz),
+        daylight,
+    )
+}
+
+/// Fence: a post plus two rails towards every fence or gate beside it.
+#[allow(clippy::too_many_arguments)]
+fn emit_fence(
+    world: &World,
+    out: &mut MeshData,
+    id: u16,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    lx: usize,
+    ly: usize,
+    lz: usize,
+    daylight: f32,
+) {
+    let light = block_light_at(world, wx, wy, wz, daylight);
+    let tiles = [blocks::def(id).tex[0]; 6];
+    emit_box_lit(out, tiles, lx, ly, lz, [6, 0, 6], [10, 16, 10], light);
+    for dir in 0..4usize {
+        let n = blocks::DIR_NORMALS[dir];
+        if !connects(id, world.get_block(wx + n[0], wy + n[1], wz + n[2])) {
+            continue;
+        }
+        for (y0, y1) in [(6u8, 9u8), (12, 15)] {
+            let (min, max) = match dir {
+                0 => ([10, y0, 7], [16, y1, 9]),
+                1 => ([7, y0, 10], [9, y1, 16]),
+                2 => ([0, y0, 7], [6, y1, 9]),
+                _ => ([7, y0, 0], [9, y1, 6]),
+            };
+            emit_box_lit(out, tiles, lx, ly, lz, min, max, light);
+        }
+    }
+}
+
+/// Pane: a thin post with an arm towards every neighbour it connects to.
+#[allow(clippy::too_many_arguments)]
+fn emit_pane(
+    world: &World,
+    out: &mut MeshData,
+    id: u16,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    lx: usize,
+    ly: usize,
+    lz: usize,
+    daylight: f32,
+) {
+    let light = block_light_at(world, wx, wy, wz, daylight);
+    let tiles = [blocks::def(id).tex[0]; 6];
+    emit_box_lit(out, tiles, lx, ly, lz, [7, 0, 7], [9, 16, 9], light);
+    for dir in 0..4usize {
+        let n = blocks::DIR_NORMALS[dir];
+        if !connects(id, world.get_block(wx + n[0], wy + n[1], wz + n[2])) {
+            continue;
+        }
+        let (min, max) = match dir {
+            0 => ([9, 0, 7], [16, 16, 9]),
+            1 => ([7, 0, 9], [9, 16, 16]),
+            2 => ([0, 0, 7], [7, 16, 9]),
+            _ => ([7, 0, 0], [9, 16, 7]),
+        };
+        emit_box_lit(out, tiles, lx, ly, lz, min, max, light);
     }
 }
 
@@ -579,6 +696,65 @@ mod tests {
                     (0.0..=16.0).contains(p),
                     "axis {axis} at {p} escapes the section"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn fence_rails_appear_only_between_fences() {
+        let mut w = World::new(1);
+        let mut lone = Chunk::new(0, 0);
+        lone.set(4, 8, 4, b::FENCE_OAK);
+        lone.recalc_height();
+        w.insert_chunk(lone);
+        let (_, single) = build_section(&w, ChunkPos(0, 0), 0, 1.0);
+        assert_eq!(single.indices.len() / 6, 6, "a lone fence is one post");
+
+        let mut pair = Chunk::new(0, 0);
+        pair.set(4, 8, 4, b::FENCE_OAK);
+        pair.set(5, 8, 4, b::FENCE_OAK);
+        pair.recalc_height();
+        w.insert_chunk(pair);
+        let (_, joined) = build_section(&w, ChunkPos(0, 0), 0, 1.0);
+        // Post plus two rails towards the neighbour, on both fences.
+        assert_eq!(joined.indices.len() / 6, 36, "fences did not connect");
+    }
+
+    #[test]
+    fn panes_run_into_walls() {
+        let mut w = World::new(1);
+        let mut c = Chunk::new(0, 0);
+        c.set(4, 8, 4, b::GLASS_PANE);
+        c.recalc_height();
+        w.insert_chunk(c);
+        let (lone, _) = build_section(&w, ChunkPos(0, 0), 0, 1.0);
+        // Panes are drawn in the opaque pass, so the whole section is counted.
+        assert_eq!(lone.indices.len() / 6, 6, "a lone pane is one post");
+
+        let mut c2 = Chunk::new(0, 0);
+        c2.set(4, 8, 4, b::GLASS_PANE);
+        c2.set(5, 8, 4, b::STONE);
+        c2.recalc_height();
+        w.insert_chunk(c2);
+        let (wall, _) = build_section(&w, ChunkPos(0, 0), 0, 1.0);
+        // Two pane boxes plus the stone's six faces: the arm reached the wall.
+        assert_eq!(wall.indices.len() / 6, 18, "pane did not reach the wall");
+    }
+
+    #[test]
+    fn stairs_mesh_as_the_boxes_collision_uses() {
+        let mut w = World::new(1);
+        let mut c = Chunk::new(0, 0);
+        let state = crate::blocks::make_state(0, false, false);
+        c.set_state(4, 8, 4, b::OAK_STAIRS, state);
+        c.recalc_height();
+        w.insert_chunk(c);
+        let (opaque, _) = build_section(&w, ChunkPos(0, 0), 0, 1.0);
+        let boxes = Shape::Stairs.boxes_state(state);
+        assert_eq!(opaque.indices.len() / 6, boxes.len() * 6);
+        for v in &opaque.verts {
+            for p in v.pos.iter() {
+                assert!((0.0..=16.0).contains(p));
             }
         }
     }
