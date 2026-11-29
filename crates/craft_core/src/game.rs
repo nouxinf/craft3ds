@@ -9,7 +9,7 @@ use crate::light;
 use crate::math::{floor_i, v3, Aabb, Vec3};
 use crate::rng::Rng;
 use crate::sim::{self, Entity, GameMode, MobKind, Player, RayHit};
-use crate::world::{Chunk, ChunkPos, World, CHUNK_H, SEA_LEVEL};
+use crate::world::{Chunk, ChunkPos, World, CHUNK_H, SEA_LEVEL, SECTION_H};
 use crate::worldgen::WorldGen;
 
 pub const DAY_TICKS: f32 = 24000.0;
@@ -579,17 +579,28 @@ impl Game {
 
     fn relight_at(&mut self, x: i32, y: i32, z: i32) {
         let pos = ChunkPos::from_block(x, z);
+        let band = 1u32 << (y as usize / SECTION_H);
+        // The edited section always needs a new mesh; the relight reports the
+        // others whose light actually moved. It used to rebuild every section
+        // of the chunk and of all four neighbours, forty meshes per block,
+        // which is what made placing feel slow.
+        let mut sections = band;
         if let Some(c) = self.world.chunks.get_mut(&pos) {
-            light::relight_chunk(c);
+            sections |= light::relight_chunk(c);
         }
-        self.world.mark_dirty(pos.0, pos.1);
-        // Neighbours pick up the new light values.
-        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            let np = ChunkPos(pos.0 + dx, pos.1 + dz);
-            if let Some(c) = self.world.chunks.get_mut(&np) {
-                light::relight_chunk(c);
+        self.world.mark_sections(pos.0, pos.1, sections);
+        // Light never crosses a chunk border here, so a neighbour only needs its
+        // faces re-culled, and only when the edit sits on that border.
+        let (lx, lz) = (x & 15, z & 15);
+        for (dx, dz, edge) in [
+            (1, 0, lx == 15),
+            (-1, 0, lx == 0),
+            (0, 1, lz == 15),
+            (0, -1, lz == 0),
+        ] {
+            if edge {
+                self.world.mark_sections(pos.0 + dx, pos.1 + dz, band);
             }
-            self.world.mark_dirty(np.0, np.1);
         }
     }
 
@@ -1091,6 +1102,7 @@ impl Game {
             if let Some(c) = game.world.chunks.get_mut(pos) {
                 light::relight_chunk(c);
                 c.dirty = true;
+                c.dirty_sections = u32::MAX;
             }
         }
         game.update_daylight();

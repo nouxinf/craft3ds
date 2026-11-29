@@ -25,7 +25,9 @@ pub const CHUNK_W: usize = 16;
 pub const CHUNK_H: usize = 128;
 pub const CHUNK_AREA: usize = CHUNK_W * CHUNK_W;
 pub const CHUNK_VOL: usize = CHUNK_AREA * CHUNK_H;
-pub const SECTIONS: usize = CHUNK_H / 16;
+/// Height of one render section: the unit the renderer rebuilds.
+pub const SECTION_H: usize = 16;
+pub const SECTIONS: usize = CHUNK_H / SECTION_H;
 pub const SECTION_VOL: usize = 16 * 16 * 16;
 /// Beta 1.8 sea level.
 pub const SEA_LEVEL: i32 = 63;
@@ -67,6 +69,10 @@ pub struct Chunk {
     pub height: [u8; CHUNK_AREA],
     /// Set when the mesh must be rebuilt.
     pub dirty: bool,
+    /// Sections whose mesh is stale, one bit per 16-block band. A block edit
+    /// touches one or two of them, and queueing all eight per placed block was
+    /// most of the cost of building.
+    pub dirty_sections: u32,
     /// Bumped whenever the chunk's contents or light change, so the renderer
     /// can tell "already queued" apart from "changed again".
     pub rev: u32,
@@ -90,6 +96,7 @@ impl Chunk {
             block_light: vec![0; CHUNK_VOL / 2],
             height: [0; CHUNK_AREA],
             dirty: true,
+            dirty_sections: u32::MAX,
             rev: 1,
             modified: false,
             generated: false,
@@ -150,6 +157,7 @@ impl Chunk {
             self.height[z * CHUNK_W + x] = y as u8;
         }
         self.dirty = true;
+        self.dirty_sections |= 1u32 << (y / SECTION_H);
         self.rev = self.rev.wrapping_add(1);
         self.modified = true;
     }
@@ -169,6 +177,16 @@ impl Chunk {
     #[inline]
     pub fn set_block_light(&mut self, x: usize, y: usize, z: usize, v: u8) {
         nibble_set(&mut self.block_light, block_index(x, y, z), v);
+    }
+
+    /// Raw nibble light arrays, so a relight can be compared with what was
+    /// there before it ran.
+    pub fn sky_bytes(&self) -> &[u8] {
+        &self.sky
+    }
+
+    pub fn block_light_bytes(&self) -> &[u8] {
+        &self.block_light
     }
 
     /// Light actually used by the mesher: the brighter of the two channels.
@@ -241,6 +259,7 @@ impl Chunk {
             block_light,
             height: [0; CHUNK_AREA],
             dirty: true,
+            dirty_sections: u32::MAX,
             rev: 1,
             modified: false,
             generated: true,
@@ -381,18 +400,20 @@ impl World {
                 return false;
             }
             c.set(lx, ly, lz, block);
-            // Rebuild the neighbouring chunk when the edit sits on a border.
+            // Rebuild the neighbouring chunk's section when the edit sits on a
+            // border, since its faces cull against this block.
+            let band = 1u32 << (y as usize / SECTION_H);
             if lx == 0 {
-                self.mark_dirty(pos.0 - 1, pos.1);
+                self.mark_sections(pos.0 - 1, pos.1, band);
             }
             if lx == 15 {
-                self.mark_dirty(pos.0 + 1, pos.1);
+                self.mark_sections(pos.0 + 1, pos.1, band);
             }
             if lz == 0 {
-                self.mark_dirty(pos.0, pos.1 - 1);
+                self.mark_sections(pos.0, pos.1 - 1, band);
             }
             if lz == 15 {
-                self.mark_dirty(pos.0, pos.1 + 1);
+                self.mark_sections(pos.0, pos.1 + 1, band);
             }
             true
         } else {
@@ -401,9 +422,15 @@ impl World {
     }
 
     pub fn mark_dirty(&mut self, cx: i32, cz: i32) {
+        self.mark_sections(cx, cz, u32::MAX);
+    }
+
+    /// Mark only these sections (one bit per 16-block band) of a chunk stale.
+    pub fn mark_sections(&mut self, cx: i32, cz: i32, sections: u32) {
         DIRTY_MARKS.fetch_add(1, Ordering::Relaxed);
         if let Some(c) = self.chunks.get_mut(&ChunkPos(cx, cz)) {
             c.dirty = true;
+            c.dirty_sections |= sections;
             c.rev = c.rev.wrapping_add(1);
         }
     }
@@ -591,5 +618,15 @@ mod tests {
         w.chunk_mut(ChunkPos(1, 0)).unwrap().dirty = false;
         w.set_block(15, 10, 3, b::STONE);
         assert!(w.chunk(ChunkPos(1, 0)).unwrap().dirty);
+    }
+
+    #[test]
+    fn an_edit_dirties_one_section_not_the_whole_chunk() {
+        let mut w = World::new(1);
+        w.insert_chunk(Chunk::new(0, 0));
+        w.chunk_mut(ChunkPos(0, 0)).unwrap().dirty_sections = 0;
+        w.set_block(8, 40, 8, b::STONE);
+        // y 40 is in section 2, and nothing else in the chunk can have changed.
+        assert_eq!(w.chunk(ChunkPos(0, 0)).unwrap().dirty_sections, 1 << 2);
     }
 }

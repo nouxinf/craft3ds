@@ -209,7 +209,6 @@ struct App {
     touch_dig: u32,
     touch_place: u32,
     /// Chunk revision whose sections are already queued in `pending`.
-    queued_rev: HashMap<(i32, i32), u32>,
     screen: Screen,
     radius: i32,
     craft_scroll: usize,
@@ -324,7 +323,6 @@ impl App {
             drawn: HashSet::new(),
             touch_dig: 0,
             touch_place: 0,
-            queued_rev: HashMap::new(),
             screen: if creative_start {
                 Screen::Creative
             } else {
@@ -1033,7 +1031,6 @@ impl App {
                 self.gfx.free_section(buf);
             }
             self.pending.remove(&(key.0, key.1, key.2 % TRANSPARENT_OFFSET));
-            self.queued_rev.remove(&(key.0, key.1));
         }
     }
 
@@ -1171,17 +1168,21 @@ impl App {
         let elapsed_us = || gfx::ticks_to_us(gfx::ticks().saturating_sub(started));
         let center = self.player_chunk();
 
-        // A dirty chunk contributes its sections to the pending set once per
-        // revision. Queueing them every frame would rebuild the same sections
-        // forever, because a chunk is only clean after all of them are done.
-        for (p, c) in self.game.world.chunks.iter() {
-            if !c.dirty || self.queued_rev.get(&(p.0, p.1)) == Some(&c.rev) {
+        // Queue the sections the chunk itself says are stale. Queueing every
+        // section of a dirty chunk once per revision sent eight meshes to the
+        // queue for one placed block, and a run of placements never drained it.
+        for (p, c) in self.game.world.chunks.iter_mut() {
+            let bits = c.dirty_sections;
+            if bits == 0 {
                 continue;
             }
-            for sy in 0..SECTIONS as u8 {
-                self.pending.insert((p.0, p.1, sy));
+            c.dirty_sections = 0;
+            c.dirty = false;
+            for sy in 0..SECTIONS {
+                if bits & (1u32 << sy) != 0 {
+                    self.pending.insert((p.0, p.1, sy as u8));
+                }
             }
-            self.queued_rev.insert((p.0, p.1), c.rev);
         }
 
         let mut tasks: Vec<(i32, i32, i32, u8)> = self
@@ -1260,7 +1261,11 @@ impl App {
                                     if let Some(old) = self.sections.remove(&v) {
                                         self.gfx.free_section(old);
                                     }
-                                    self.game.world.mark_dirty(v.0, v.1);
+                                    self.game.world.mark_sections(
+                                        v.0,
+                                        v.1,
+                                        1u32 << (v.2 % TRANSPARENT_OFFSET),
+                                    );
                                     if let Some(buf) =
                                         gfx::upload_mesh(&mut self.gfx, &data.verts, &data.indices, data.liquid)
                                     {
@@ -1286,20 +1291,6 @@ impl App {
             }
         }
 
-        // A chunk is clean once none of its sections are still pending, and
-        // only if it has not changed again in the meantime.
-        let queued: Vec<((i32, i32), u32)> = self.queued_rev.iter().map(|(k, v)| (*k, *v)).collect();
-        for (pos, rev) in queued {
-            if (0..SECTIONS as u8).any(|sy| self.pending.contains(&(pos.0, pos.1, sy))) {
-                continue;
-            }
-            self.queued_rev.remove(&pos);
-            if let Some(c) = self.game.world.chunks.get_mut(&ChunkPos(pos.0, pos.1)) {
-                if c.rev == rev {
-                    c.dirty = false;
-                }
-            }
-        }
         self.mesh_ms = elapsed_us() / 1000;
         self.rebuilds = rebuilds;
         self.upload_fail = fails;

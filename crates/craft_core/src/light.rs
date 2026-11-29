@@ -5,14 +5,40 @@
 //! loaded, and locally after a block edit.
 
 use crate::blocks::{self, b};
-use crate::world::{pack_pos, unpack_pos, Chunk, LightQueue, CHUNK_H, CHUNK_W};
+use crate::world::{
+    pack_pos, unpack_pos, Chunk, LightQueue, CHUNK_AREA, CHUNK_H, CHUNK_W, SECTIONS, SECTION_H,
+};
 
 /// Recompute both light channels for one chunk from its block data.
 ///
 /// Only blocks inside this chunk are considered, so light can be slightly dark
 /// on chunk borders until the neighbour is relit; the caller relights neighbours
 /// after editing a border block, which fixes that up.
-pub fn relight_chunk(chunk: &mut Chunk) {
+///
+/// Returns the sections (one bit per 16-block band) whose light actually moved,
+/// so the renderer rebuilds only those meshes instead of the whole chunk.
+pub fn relight_chunk(chunk: &mut Chunk) -> u32 {
+    // The flood resets values before rebuilding them, so watching the writes
+    // says nothing about the outcome: compare the light arrays before and after
+    // with the arrays themselves to learn which sections really changed.
+    let sky_before = chunk.sky_bytes().to_vec();
+    let light_before = chunk.block_light_bytes().to_vec();
+    relight_into(chunk);
+    let per_section = SECTION_H * CHUNK_AREA / 2;
+    let mut changed = 0u32;
+    for sy in 0..SECTIONS {
+        let lo = sy * per_section;
+        let hi = lo + per_section;
+        if chunk.sky_bytes()[lo..hi] != sky_before[lo..hi]
+            || chunk.block_light_bytes()[lo..hi] != light_before[lo..hi]
+        {
+            changed |= 1u32 << sy;
+        }
+    }
+    changed
+}
+
+fn relight_into(chunk: &mut Chunk) {
     let mut queue = LightQueue::new();
 
     // --- sky light -------------------------------------------------------
@@ -41,11 +67,9 @@ pub fn relight_chunk(chunk: &mut Chunk) {
         for z in 0..CHUNK_W {
             for x in 0..CHUNK_W {
                 let e = blocks::light_emission(chunk.get(x, y, z));
+                chunk.set_block_light(x, y, z, e);
                 if e > 0 {
-                    chunk.set_block_light(x, y, z, e);
                     queue.push(pack_pos(x, y, z));
-                } else {
-                    chunk.set_block_light(x, y, z, 0);
                 }
             }
         }
@@ -139,6 +163,16 @@ mod tests {
         relight_chunk(&mut c);
         assert_eq!(c.sky_light(0, 127, 0), 15);
         assert_eq!(c.sky_light(0, 0, 0), 15);
+    }
+
+    #[test]
+    fn relight_reports_only_the_sections_it_changed() {
+        let mut c = Chunk::new(0, 0);
+        c.set(8, 64, 8, b::STONE);
+        assert_ne!(relight_chunk(&mut c), 0);
+        // The same blocks again move no light, so no mesh needs rebuilding.
+        // This is what keeps a block edit from rebuilding the whole chunk.
+        assert_eq!(relight_chunk(&mut c), 0);
     }
 
     #[test]

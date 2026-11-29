@@ -324,6 +324,7 @@ impl WorldGen {
         chunk.recalc_height();
         chunk.generated = true;
         chunk.dirty = true;
+        chunk.dirty_sections = u32::MAX;
         chunk.modified = false;
         chunk
     }
