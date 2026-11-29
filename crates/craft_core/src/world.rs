@@ -73,9 +73,6 @@ pub struct Chunk {
     /// touches one or two of them, and queueing all eight per placed block was
     /// most of the cost of building.
     pub dirty_sections: u32,
-    /// Bumped whenever the chunk's contents or light change, so the renderer
-    /// can tell "already queued" apart from "changed again".
-    pub rev: u32,
     /// Set when the chunk has been modified since generation (for saving).
     pub modified: bool,
     pub generated: bool,
@@ -97,7 +94,6 @@ impl Chunk {
             height: [0; CHUNK_AREA],
             dirty: true,
             dirty_sections: u32::MAX,
-            rev: 1,
             modified: false,
             generated: false,
             non_air: 0,
@@ -158,7 +154,6 @@ impl Chunk {
         }
         self.dirty = true;
         self.dirty_sections |= 1u32 << (y / SECTION_H);
-        self.rev = self.rev.wrapping_add(1);
         self.modified = true;
     }
 
@@ -260,7 +255,6 @@ impl Chunk {
             height: [0; CHUNK_AREA],
             dirty: true,
             dirty_sections: u32::MAX,
-            rev: 1,
             modified: false,
             generated: true,
             non_air: 0,
@@ -431,14 +425,13 @@ impl World {
         if let Some(c) = self.chunks.get_mut(&ChunkPos(cx, cz)) {
             c.dirty = true;
             c.dirty_sections |= sections;
-            c.rev = c.rev.wrapping_add(1);
         }
     }
 
     pub fn mark_all_dirty(&mut self) {
         for c in self.chunks.values_mut() {
             c.dirty = true;
-            c.rev = c.rev.wrapping_add(1);
+            c.dirty_sections = u32::MAX;
         }
     }
 

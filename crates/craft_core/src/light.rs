@@ -12,8 +12,8 @@ use crate::world::{
 /// Recompute both light channels for one chunk from its block data.
 ///
 /// Only blocks inside this chunk are considered, so light can be slightly dark
-/// on chunk borders until the neighbour is relit; the caller relights neighbours
-/// after editing a border block, which fixes that up.
+/// on chunk borders; when an edit sits on a border the caller marks the
+/// neighbouring section for a mesh rebuild, which re-culls the faces there.
 ///
 /// Returns the sections (one bit per 16-block band) whose light actually moved,
 /// so the renderer rebuilds only those meshes instead of the whole chunk.
