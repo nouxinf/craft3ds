@@ -222,6 +222,8 @@ struct App {
     autosave: f32,
     /// Set when the touch screen was released, so a tap fires once.
     touch_latch: bool,
+    /// A place/use press waiting for the next game tick to pick it up.
+    use_press: bool,
     /// Last touch the HID layer reported, recorded in the proof so a real
     /// emulator click can be told apart from the game ignoring it.
     last_touch: Option<(u32, f32, f32)>,
@@ -338,6 +340,7 @@ impl App {
             show_debug: false,
             autosave: 0.0,
             touch_latch: false,
+            use_press: false,
             last_touch: None,
             pad_raw: (0, 0),
             in_fwd: 0.0,
@@ -536,13 +539,33 @@ impl App {
             self.touch_latch = false;
         }
 
+        // A tap can begin and end between two HID scans, and a frame can run no
+        // game tick at all, so a press edge is latched until a tick picks it up.
+        // Without this a quick tap of place is dropped and building feels like
+        // it only answers every other press.
+        let use_edge = if self.game.player.mode == GameMode::Creative {
+            down.contains(KeyPad::B)
+        } else {
+            down.contains(KeyPad::R) && !keys.contains(KeyPad::DPAD_DOWN)
+        };
+        if self.screen == Screen::Play && use_edge {
+            self.use_press = true;
+        }
+
         let phase = gfx::ticks();
         if self.screen == Screen::Play {
             let input = self.read_input(hid, keys);
             self.tick_accum += dt;
             let mut steps = 0;
             while self.tick_accum >= TICK && steps < 4 {
-                self.game.tick(&input);
+                // The latched tap rides on the first tick that runs; after that
+                // only a key still held keeps using.
+                let mut tick_input = input;
+                if self.use_press {
+                    tick_input.use_item = true;
+                    self.use_press = false;
+                }
+                self.game.tick(&tick_input);
                 self.tick_accum -= TICK;
                 steps += 1;
             }
