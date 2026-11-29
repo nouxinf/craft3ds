@@ -931,6 +931,19 @@ impl Gfx {
             c3d::Mtx_Multiply(&mut mvp, &proj, &view);
             self.world_mvp = c3d_rows(&mvp);
             self.world_view = c3d_rows(&view);
+            // citro3d's projection left the depth row almost empty at these
+            // near/far values (4e-4 against a distance row of ~1e2), so every
+            // section wrote the same depth, LEQUAL let the last one drawn win,
+            // and the underground sections painted over the surface: the near
+            // ground showed caves. Rebuild the row from the distance row (row
+            // 3, the clip w) so the near plane lands on depth 0 and the far
+            // plane on 1. It has to be negative: the PICA clips z to [-w, 0]
+            // and stores depth as -z/w, so a positive row puts every section
+            // outside the clip volume and the whole world disappears.
+            let d = self.world_mvp[3];
+            let a = self.world_far / (self.world_far - self.world_near);
+            let b = self.world_far * self.world_near / (self.world_near - self.world_far);
+            self.world_mvp[2] = [-d[0] * a, -d[1] * a, -d[2] * a, -(d[3] * a + b)];
             if self.gpu_world {
                 c3d::C3D_BindProgram(&mut self.terrain.sp);
                 self.apply_terrain_attrs();
@@ -1184,7 +1197,7 @@ impl Gfx {
             // the depth buffer stores; the -1..1 convention clipped every
             // liquid batch at negative z.
             if cw.abs() > 1e-6 {
-                (cz / cw).clamp(0.0, 1.0)
+                (-cz / cw).clamp(0.0, 1.0)
             } else {
                 0.999
             }
