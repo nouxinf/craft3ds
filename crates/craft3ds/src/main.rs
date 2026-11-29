@@ -1553,7 +1553,13 @@ impl App {
                 verts.push(q[i]);
             }
             self.gfx.flat_plain_begin_const(&m, [sky[0], sky[1], sky[2], a as u8]);
-            self.gfx.draw_flat(&verts, 0, false);
+            // Depth-tested, not painted over the frame: the strips sit on the
+            // far plane (the ortho's z row lands on depth 1, the cleared
+            // value), so they blend into the sky at the terrain's edge and any
+            // ground in front of them hides them. Drawn with the always-pass
+            // test they tinted whatever stood at the horizon, which is the
+            // blue band that covered the ground when looking slightly down.
+            self.gfx.draw_flat(&verts, 0, true);
         }
     }
 
