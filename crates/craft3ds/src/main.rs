@@ -429,6 +429,26 @@ impl App {
         if down.contains(KeyPad::Y) {
             self.show_debug = !self.show_debug;
         }
+        // The inventory is on a button as well as the bottom screen's
+        // Items/Craft button: the palette is the one screen reached by replaying
+        // Minecraft's inventory key, and X was the only pad button with nothing
+        // on it. Pressing it again closes the screen it opened.
+        if down.contains(KeyPad::X) {
+            match self.screen {
+                Screen::Play => {
+                    if self.game.player.mode == GameMode::Creative {
+                        self.creative_scroll = 0;
+                        self.screen = Screen::Creative;
+                    } else {
+                        self.craft_rows = ui::recipe_rows(&self.game.inventory);
+                        self.craft_scroll = 0;
+                        self.screen = Screen::Craft;
+                    }
+                }
+                Screen::Creative | Screen::Craft => self.screen = Screen::Play,
+                Screen::Pause => {}
+            }
+        }
 
         // Scripted input: taps, aims and one-shot actions fire on their frame;
         // `use`, `walk` and `attack` hold an input across a frame range.
