@@ -266,32 +266,121 @@ pub enum Shape {
     WallPlate,
     /// Cactus: full cube inset by one sixteenth.
     Inset,
+    /// Stairs: a half slab with a step on the side it rises towards.
+    Stairs,
 }
 
+// ---------------------------------------------------------------------------
+// Block state
+// ---------------------------------------------------------------------------
+//
+// Every block carries one state byte next to its id (see `Chunk`). Only the
+// shapes that can face somewhere use it; the rest ignore it.
+//
+//   bits 0..1  direction: 0 = +X, 1 = +Z, 2 = -X, 3 = -Z
+//   bit 2      flipped: upper slab, upside-down stairs
+//   bit 3      wall: a torch/lever on a wall rather than on the floor
+
+pub const STATE_DIR_MASK: u8 = 0b11;
+pub const STATE_FLIP: u8 = 0b0100;
+pub const STATE_WALL: u8 = 0b1000;
+
+/// Horizontal normals for the four direction codes.
+pub const DIR_NORMALS: [[i32; 3]; 4] = [[1, 0, 0], [0, 0, 1], [-1, 0, 0], [0, 0, -1]];
+
+pub const fn make_state(dir: u8, flip: bool, wall: bool) -> u8 {
+    (dir & STATE_DIR_MASK)
+        | if flip { STATE_FLIP } else { 0 }
+        | if wall { STATE_WALL } else { 0 }
+}
+
+const FULL: &[UBox] = &[ub([0, 0, 0], [16, 16, 16])];
+const LOWER: &[UBox] = &[ub([0, 0, 0], [16, 8, 16])];
+const UPPER: &[UBox] = &[ub([0, 8, 0], [16, 16, 16])];
+const POST: &[UBox] = &[ub([6, 0, 6], [10, 10, 10])];
+const PANE: &[UBox] = &[ub([7, 0, 0], [9, 16, 16])];
+const FENCE: &[UBox] = &[ub([6, 0, 6], [10, 24, 10])];
+const INSET: &[UBox] = &[ub([1, 0, 1], [15, 16, 15])];
+const NONE: &[UBox] = &[];
+
+/// Flat panel against one side, for each direction.
+const DOOR_DIR: [[UBox; 1]; 4] = [
+    [ub([13, 0, 0], [16, 16, 16])],
+    [ub([0, 0, 13], [16, 16, 16])],
+    [ub([0, 0, 0], [3, 16, 16])],
+    [ub([0, 0, 0], [16, 16, 3])],
+];
+
+/// Panel flush with the wall it hangs on, for each direction.
+const PLATE_DIR: [[UBox; 1]; 4] = [
+    [ub([15, 0, 0], [16, 16, 16])],
+    [ub([0, 0, 15], [16, 16, 16])],
+    [ub([0, 0, 0], [1, 16, 16])],
+    [ub([0, 0, 0], [16, 16, 1])],
+];
+
+/// Torch leaning out of a wall, for each direction.
+const TORCH_WALL: [[UBox; 1]; 4] = [
+    [ub([11, 3, 6], [15, 13, 10])],
+    [ub([6, 3, 11], [10, 13, 15])],
+    [ub([1, 3, 6], [5, 13, 10])],
+    [ub([6, 3, 1], [10, 13, 5])],
+];
+
+/// Stairs: [flipped][direction], each a bottom half plus the rising step.
+const STAIRS: [[[UBox; 2]; 4]; 2] = [
+    [
+        [ub([0, 0, 0], [16, 8, 16]), ub([8, 8, 0], [16, 16, 16])],
+        [ub([0, 0, 0], [16, 8, 16]), ub([0, 8, 8], [16, 16, 16])],
+        [ub([0, 0, 0], [16, 8, 16]), ub([0, 8, 0], [8, 16, 16])],
+        [ub([0, 0, 0], [16, 8, 16]), ub([0, 8, 0], [16, 16, 8])],
+    ],
+    [
+        [ub([0, 8, 0], [16, 16, 16]), ub([8, 0, 0], [16, 8, 16])],
+        [ub([0, 8, 0], [16, 16, 16]), ub([0, 0, 8], [16, 8, 16])],
+        [ub([0, 8, 0], [16, 16, 16]), ub([0, 0, 0], [8, 8, 16])],
+        [ub([0, 8, 0], [16, 16, 16]), ub([0, 0, 0], [16, 8, 8])],
+    ],
+];
+
 impl Shape {
-    /// Collision boxes in block-local units of 1/16.
+    /// Collision boxes in block-local units of 1/16, for the default state.
     pub fn boxes(self) -> &'static [UBox] {
-        const FULL: &[UBox] = &[ub([0, 0, 0], [16, 16, 16])];
-        const LOWER: &[UBox] = &[ub([0, 0, 0], [16, 8, 16])];
-        const UPPER: &[UBox] = &[ub([0, 8, 0], [16, 16, 16])];
-        const POST: &[UBox] = &[ub([6, 0, 6], [10, 10, 10])];
-        const PANE: &[UBox] = &[ub([7, 0, 0], [9, 16, 16])];
-        const FENCE: &[UBox] = &[ub([6, 0, 6], [10, 24, 10])];
-        const DOOR: &[UBox] = &[ub([0, 0, 0], [3, 16, 16])];
-        const PLATE: &[UBox] = &[ub([0, 0, 15], [16, 16, 16])];
-        const INSET: &[UBox] = &[ub([1, 0, 1], [15, 16, 15])];
-        const NONE: &[UBox] = &[];
+        self.boxes_state(0)
+    }
+
+    /// Collision and render boxes for one block state.
+    ///
+    /// Physics and the mesher both go through here, so a block can never
+    /// collide as one shape and draw as another.
+    pub fn boxes_state(self, state: u8) -> &'static [UBox] {
+        let dir = (state & STATE_DIR_MASK) as usize;
+        let flipped = state & STATE_FLIP != 0;
         match self {
             Shape::Cube => FULL,
-            Shape::SlabLower => LOWER,
-            Shape::SlabUpper => UPPER,
-            Shape::Liquid => NONE,
-            Shape::Cross => NONE,
-            Shape::Post => POST,
+            Shape::Liquid | Shape::Cross => NONE,
+            Shape::SlabLower | Shape::SlabUpper => {
+                // The state wins over the block id, so one slab block covers both
+                // halves and old `stone_slab_top` columns still read correctly.
+                let upper = (self == Shape::SlabUpper) != flipped;
+                if upper {
+                    UPPER
+                } else {
+                    LOWER
+                }
+            }
+            Shape::Stairs => &STAIRS[flipped as usize][dir],
+            Shape::Post => {
+                if state & STATE_WALL != 0 {
+                    &TORCH_WALL[dir]
+                } else {
+                    POST
+                }
+            }
             Shape::Pane => PANE,
             Shape::Fence => FENCE,
-            Shape::Door => DOOR,
-            Shape::WallPlate => PLATE,
+            Shape::Door => &DOOR_DIR[dir],
+            Shape::WallPlate => &PLATE_DIR[dir],
             Shape::Inset => INSET,
         }
     }
@@ -503,6 +592,31 @@ blocks! {
     SAPLING_BIRCH { name: "sapling_birch", tex: tex_all(tile::SAPLING_BIRCH), shape: Shape::Cross, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::SelfBlock },
     DOOR_WOOD { name: "door_wood", tex: [tile::DOOR_WOOD_LOWER, tile::DOOR_WOOD_LOWER, tile::DOOR_WOOD_UPPER, tile::DOOR_WOOD_LOWER, tile::DOOR_WOOD_UPPER, tile::DOOR_WOOD_LOWER], shape: Shape::Door, solid: true, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 1.5, tool: Tool::Axe, drop: Drop::SelfBlock },
     DOOR_IRON { name: "door_iron", tex: [tile::DOOR_IRON_LOWER, tile::DOOR_IRON_LOWER, tile::DOOR_IRON_UPPER, tile::DOOR_IRON_LOWER, tile::DOOR_IRON_UPPER, tile::DOOR_IRON_LOWER], shape: Shape::Door, solid: true, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 3.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    COBBLESTONE_STAIRS { name: "cobblestone_stairs", tex: tex_all(tile::COBBLESTONE), shape: Shape::Stairs, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    OAK_STAIRS { name: "oak_stairs", tex: tex_all(tile::PLANKS_OAK), shape: Shape::Stairs, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Axe, drop: Drop::SelfBlock },
+    BRICK_STAIRS { name: "brick_stairs", tex: tex_all(tile::BRICK), shape: Shape::Stairs, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    STONE_BRICK_STAIRS { name: "stone_brick_stairs", tex: tex_all(tile::STONE_BRICKS), shape: Shape::Stairs, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 1.5, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+}
+
+/// Texture tile for one face of a block, honouring its state.
+///
+/// Only logs care today: the axis decides which faces show the end grain, so a
+/// log placed on its side looks like a log instead of a pillar with bark ends.
+/// Log states hold an axis, not a direction: 0 = Y, 1 = X, 2 = Z.
+pub fn texture(id: u16, state: u8, face: usize) -> u8 {
+    let d = def(id);
+    if matches!(id, b::LOG_OAK | b::LOG_SPRUCE | b::LOG_BIRCH) {
+        let axis = (state & STATE_DIR_MASK) as usize;
+        let end = d.tex[FACE_UP];
+        let side = d.tex[FACE_EAST];
+        let shows_end = match axis {
+            1 => face == FACE_EAST || face == FACE_WEST,
+            2 => face == FACE_SOUTH || face == FACE_NORTH,
+            _ => face == FACE_UP || face == FACE_DOWN,
+        };
+        return if shows_end { end } else { side };
+    }
+    d.tex[face]
 }
 
 /// Face indices used everywhere: +X, -X, +Y, -Y, +Z, -Z.
@@ -588,6 +702,46 @@ pub fn face_visible(self_id: u16, neighbour: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stair_boxes_follow_the_direction() {
+        let up_east = Shape::Stairs.boxes_state(make_state(0, false, false));
+        assert_eq!(up_east.len(), 2);
+        // The step sits on the +X half, the rest is the bottom slab.
+        assert_eq!(up_east[1].min[0], 8);
+        let up_west = Shape::Stairs.boxes_state(make_state(2, false, false));
+        assert_eq!(up_west[1].max[0], 8);
+        // Upside down puts the step under the ceiling slab.
+        let flipped = Shape::Stairs.boxes_state(make_state(0, true, false));
+        assert_eq!(flipped[1].max[1], 8);
+        assert_eq!(flipped[0].min[1], 8);
+    }
+
+    #[test]
+    fn slab_state_picks_the_half() {
+        assert_eq!(Shape::SlabLower.boxes_state(0)[0].max[1], 8);
+        assert_eq!(Shape::SlabLower.boxes_state(STATE_FLIP)[0].min[1], 8);
+        // The old top-slab block still reads as the upper half.
+        assert_eq!(Shape::SlabUpper.boxes_state(0)[0].min[1], 8);
+    }
+
+    #[test]
+    fn wall_torch_leans_out_of_its_wall() {
+        let east = Shape::Post.boxes_state(make_state(0, false, true));
+        assert!(east[0].min[0] >= 10, "a floor torch on the east wall");
+        let floor = Shape::Post.boxes_state(0);
+        assert_eq!(floor[0].min[0], 6);
+    }
+
+    #[test]
+    fn log_texture_follows_the_axis() {
+        let upright = def(b::LOG_OAK);
+        assert_eq!(texture(b::LOG_OAK, 0, FACE_UP), upright.tex[FACE_UP]);
+        assert_eq!(texture(b::LOG_OAK, 0, FACE_EAST), upright.tex[FACE_EAST]);
+        // Laid along X, the end grain moves to the east and west faces.
+        assert_eq!(texture(b::LOG_OAK, 1, FACE_EAST), upright.tex[FACE_UP]);
+        assert_eq!(texture(b::LOG_OAK, 1, FACE_UP), upright.tex[FACE_EAST]);
+    }
+
     use super::*;
 
     #[test]

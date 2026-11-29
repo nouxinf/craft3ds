@@ -29,6 +29,9 @@ pub const CHUNK_VOL: usize = CHUNK_AREA * CHUNK_H;
 pub const SECTION_H: usize = 16;
 pub const SECTIONS: usize = CHUNK_H / SECTION_H;
 pub const SECTION_VOL: usize = 16 * 16 * 16;
+
+/// First four bytes of a chunk blob that carries block states.
+const CHUNK_MAGIC: &[u8; 4] = b"CSB2";
 /// Beta 1.8 sea level.
 pub const SEA_LEVEL: i32 = 63;
 
@@ -62,7 +65,10 @@ pub struct Chunk {
     pub cx: i32,
     pub cz: i32,
     blocks: Vec<u8>,
-    palette: Vec<u16>,
+    /// Block id in the low 16 bits, state byte in bits 16..24. Keeping the
+    /// state in the palette leaves the per-block array one byte wide, so a
+    /// chunk's block data does not grow at all.
+    palette: Vec<u32>,
     sky: Vec<u8>,
     block_light: Vec<u8>,
     /// Highest non-air block per column, used for sky light and spawning.
@@ -83,7 +89,7 @@ pub struct Chunk {
 impl Chunk {
     pub fn new(cx: i32, cz: i32) -> Chunk {
         let mut palette = Vec::with_capacity(16);
-        palette.push(b::AIR);
+        palette.push(b::AIR as u32);
         Chunk {
             cx,
             cz,
@@ -101,8 +107,8 @@ impl Chunk {
     }
 
     #[inline]
-    fn palette_index(&mut self, block: u16) -> u8 {
-        if let Some(i) = self.palette.iter().position(|&p| p == block) {
+    fn palette_index(&mut self, entry: u32) -> u8 {
+        if let Some(i) = self.palette.iter().position(|&p| p == entry) {
             return i as u8;
         }
         if self.palette.len() >= 256 {
@@ -111,25 +117,38 @@ impl Chunk {
             debug_assert!(false, "chunk palette overflow");
             return 0;
         }
-        self.palette.push(block);
+        self.palette.push(entry);
         (self.palette.len() - 1) as u8
     }
 
     #[inline]
     pub fn get(&self, x: usize, y: usize, z: usize) -> u16 {
         let i = block_index(x, y, z);
-        self.palette[self.blocks[i] as usize]
+        (self.palette[self.blocks[i] as usize] & 0xFFFF) as u16
+    }
+
+    /// State byte of one block (direction, half, wall; see `blocks::STATE_*`).
+    #[inline]
+    pub fn state(&self, x: usize, y: usize, z: usize) -> u8 {
+        let i = block_index(x, y, z);
+        (self.palette[self.blocks[i] as usize] >> 16) as u8
     }
 
     #[inline]
     pub fn set(&mut self, x: usize, y: usize, z: usize, block: u16) {
+        self.set_state(x, y, z, block, 0);
+    }
+
+    /// Set a block and its state byte.
+    #[inline]
+    pub fn set_state(&mut self, x: usize, y: usize, z: usize, block: u16, state: u8) {
         let i = block_index(x, y, z);
-        let idx = self.palette_index(block);
+        let idx = self.palette_index(block as u32 | (state as u32) << 16);
         let old = self.blocks[i];
         if old == idx {
             return;
         }
-        let was_air = self.palette[old as usize] == b::AIR;
+        let was_air = self.palette[old as usize] & 0xFFFF == b::AIR as u32;
         let is_air = block == b::AIR;
         if was_air && !is_air {
             self.non_air += 1;
@@ -213,10 +232,14 @@ impl Chunk {
         }
     }
 
-    /// Serialise to bytes: palette, block indices and both light layers.
+    /// Serialise to bytes: magic, palette, block indices and both light layers.
+    ///
+    /// The magic marks the format where palette entries carry a state byte.
+    /// Chunks written before it have no magic and are read by the old path.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + self.palette.len() * 2 + CHUNK_VOL * 3 / 2);
-        out.extend_from_slice(&(self.palette.len() as u16).to_le_bytes());
+        let mut out = Vec::with_capacity(12 + self.palette.len() * 4 + CHUNK_VOL * 3 / 2);
+        out.extend_from_slice(CHUNK_MAGIC);
+        out.extend_from_slice(&(self.palette.len() as u32).to_le_bytes());
         for p in &self.palette {
             out.extend_from_slice(&p.to_le_bytes());
         }
@@ -227,24 +250,54 @@ impl Chunk {
     }
 
     pub fn from_bytes(cx: i32, cz: i32, data: &[u8]) -> Option<Chunk> {
-        if data.len() < 2 {
-            return None;
-        }
-        let plen = u16::from_le_bytes([data[0], data[1]]) as usize;
-        let expect = 2 + plen * 2 + CHUNK_VOL + CHUNK_VOL / 2 + CHUNK_VOL / 2;
-        if data.len() != expect || plen == 0 || plen > 256 {
-            return None;
-        }
-        let mut palette = Vec::with_capacity(plen);
-        for i in 0..plen {
-            let o = 2 + i * 2;
-            palette.push(u16::from_le_bytes([data[o], data[o + 1]]));
-        }
-        let o = 2 + plen * 2;
-        let blocks = data[o..o + CHUNK_VOL].to_vec();
-        let sky = data[o + CHUNK_VOL..o + CHUNK_VOL + CHUNK_VOL / 2].to_vec();
-        let block_light =
-            data[o + CHUNK_VOL + CHUNK_VOL / 2..o + CHUNK_VOL * 2].to_vec();
+        let (palette, blocks, sky, block_light) = if data.len() >= 8
+            && &data[0..4] == CHUNK_MAGIC
+        {
+            let plen = u32::from_le_bytes(data[4..8].try_into().ok()?) as usize;
+            let expect = 8 + plen * 4 + CHUNK_VOL * 2;
+            if data.len() != expect || plen == 0 || plen > 256 {
+                return None;
+            }
+            let mut palette = Vec::with_capacity(plen);
+            for i in 0..plen {
+                let o = 8 + i * 4;
+                palette.push(u32::from_le_bytes([
+                    data[o],
+                    data[o + 1],
+                    data[o + 2],
+                    data[o + 3],
+                ]));
+            }
+            let o = 8 + plen * 4;
+            (
+                palette,
+                data[o..o + CHUNK_VOL].to_vec(),
+                data[o + CHUNK_VOL..o + CHUNK_VOL + CHUNK_VOL / 2].to_vec(),
+                data[o + CHUNK_VOL + CHUNK_VOL / 2..o + CHUNK_VOL * 2].to_vec(),
+            )
+        } else {
+            // Old format: u16 palette and no state byte.
+            if data.len() < 2 {
+                return None;
+            }
+            let plen = u16::from_le_bytes([data[0], data[1]]) as usize;
+            let expect = 2 + plen * 2 + CHUNK_VOL * 2;
+            if data.len() != expect || plen == 0 || plen > 256 {
+                return None;
+            }
+            let mut palette = Vec::with_capacity(plen);
+            for i in 0..plen {
+                let o = 2 + i * 2;
+                palette.push(u16::from_le_bytes([data[o], data[o + 1]]) as u32);
+            }
+            let o = 2 + plen * 2;
+            (
+                palette,
+                data[o..o + CHUNK_VOL].to_vec(),
+                data[o + CHUNK_VOL..o + CHUNK_VOL + CHUNK_VOL / 2].to_vec(),
+                data[o + CHUNK_VOL + CHUNK_VOL / 2..o + CHUNK_VOL * 2].to_vec(),
+            )
+        };
         let mut c = Chunk {
             cx,
             cz,
@@ -261,7 +314,7 @@ impl Chunk {
         };
         c.recalc_height();
         for i in 0..CHUNK_VOL {
-            if c.palette[c.blocks[i] as usize] != b::AIR {
+            if c.palette[c.blocks[i] as usize] & 0xFFFF != b::AIR as u32 {
                 c.non_air += 1;
             }
         }
@@ -381,8 +434,25 @@ impl World {
         }
     }
 
-    /// Set a block. Returns true when the world actually changed.
+    /// State byte of one block; unloaded columns read as the default state.
+    #[inline]
+    pub fn get_state(&self, x: i32, y: i32, z: i32) -> u8 {
+        if y < 0 || y >= CHUNK_H as i32 {
+            return 0;
+        }
+        match self.chunks.get(&ChunkPos::from_block(x, z)) {
+            Some(c) => c.state((x & 15) as usize, y as usize, (z & 15) as usize),
+            None => 0,
+        }
+    }
+
+    /// Set a block with the default state. Returns true when the world changed.
     pub fn set_block(&mut self, x: i32, y: i32, z: i32, block: u16) -> bool {
+        self.set_block_state(x, y, z, block, 0)
+    }
+
+    /// Set a block and its state byte (see `blocks::STATE_*`).
+    pub fn set_block_state(&mut self, x: i32, y: i32, z: i32, block: u16, state: u8) -> bool {
         if y < 0 || y >= CHUNK_H as i32 {
             return false;
         }
@@ -390,10 +460,10 @@ impl World {
         let (lx, ly, lz) = ((x & 15) as usize, y as usize, (z & 15) as usize);
         if let Some(c) = self.chunks.get_mut(&pos) {
             let old = c.get(lx, ly, lz);
-            if old == block {
+            if old == block && c.state(lx, ly, lz) == state {
                 return false;
             }
-            c.set(lx, ly, lz, block);
+            c.set_state(lx, ly, lz, block, state);
             // Rebuild the neighbouring chunk's section when the edit sits on a
             // border, since its faces cull against this block.
             let band = 1u32 << (y as usize / SECTION_H);
@@ -586,6 +656,68 @@ mod tests {
         assert_eq!(d.get(2, 64, 1), b::WATER);
         assert_eq!(d.sky_light(1, 64, 1), 9);
         assert_eq!(d.height_at(1, 1), 64);
+    }
+
+    #[test]
+    fn state_survives_a_save_roundtrip() {
+        let mut c = Chunk::new(0, 0);
+        let state = blocks::make_state(2, true, false);
+        c.set_state(3, 40, 3, b::OAK_STAIRS, state);
+        c.set_state(4, 40, 3, b::OAK_STAIRS, blocks::make_state(1, false, false));
+        let bytes = c.to_bytes();
+        let d = Chunk::from_bytes(0, 0, &bytes).expect("parse");
+        assert_eq!(d.get(3, 40, 3), b::OAK_STAIRS);
+        assert_eq!(d.state(3, 40, 3), state);
+        // Two facings of one block are two palette entries, not two blocks.
+        assert_eq!(d.get(4, 40, 3), b::OAK_STAIRS);
+        assert_eq!(d.state(4, 40, 3), blocks::make_state(1, false, false));
+    }
+
+    #[test]
+    fn old_save_blobs_still_load() {
+        // The format before block states: a u16 palette and no magic.
+        let mut old = Vec::new();
+        let palette = [b::AIR, b::STONE];
+        old.extend_from_slice(&(palette.len() as u16).to_le_bytes());
+        for p in palette {
+            old.extend_from_slice(&p.to_le_bytes());
+        }
+        let mut blocks = vec![0u8; CHUNK_VOL];
+        blocks[block_index(8, 64, 8)] = 1;
+        old.extend_from_slice(&blocks);
+        old.extend_from_slice(&vec![0u8; CHUNK_VOL / 2]);
+        old.extend_from_slice(&vec![0u8; CHUNK_VOL / 2]);
+        let c = Chunk::from_bytes(2, -3, &old).expect("old blob");
+        assert_eq!(c.get(8, 64, 8), b::STONE);
+        assert_eq!(c.state(8, 64, 8), 0);
+        assert_eq!(c.get(8, 65, 8), b::AIR);
+        assert_eq!((c.cx, c.cz), (2, -3));
+    }
+
+    #[test]
+    fn set_block_state_marks_the_same_sections() {
+        let mut c = Chunk::new(0, 0);
+        c.dirty_sections = 0;
+        c.set_state(1, 40, 1, b::OAK_STAIRS, 1);
+        assert_eq!(c.dirty_sections, 1 << (40 / SECTION_H));
+        // A state-only change still dirties the section.
+        c.dirty_sections = 0;
+        c.set_state(1, 40, 1, b::OAK_STAIRS, 2);
+        assert_eq!(c.dirty_sections, 1 << (40 / SECTION_H));
+        assert_eq!(c.state(1, 40, 1), 2);
+    }
+
+    #[test]
+    fn world_state_defaults_to_zero() {
+        let mut w = World::new(1);
+        w.insert_chunk(Chunk::new(0, 0));
+        assert_eq!(w.get_state(2, 30, 2), 0);
+        assert!(w.set_block_state(2, 30, 2, b::OAK_STAIRS, 3));
+        assert_eq!(w.get_block(2, 30, 2), b::OAK_STAIRS);
+        assert_eq!(w.get_state(2, 30, 2), 3);
+        // set_block keeps writing the default state.
+        assert!(w.set_block(2, 30, 2, b::STONE));
+        assert_eq!(w.get_state(2, 30, 2), 0);
     }
 
     #[test]
