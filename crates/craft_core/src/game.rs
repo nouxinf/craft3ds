@@ -344,8 +344,16 @@ impl Game {
             self.stats.use_frames += 1;
         }
         if input.use_item && !self.player.dead && self.use_cooldown <= 0.0 {
-            self.use_held();
-            self.use_cooldown = 0.25;
+            // Creative building is a stream: after a block actually lands, the
+            // next one only waits a frame, so holding place lays a run of blocks
+            // instead of one every quarter second. Everything else (eating, a
+            // target that refuses a block, survival) keeps the slower pace.
+            let placed = self.use_held();
+            self.use_cooldown = if placed && self.player.mode == GameMode::Creative {
+                0.025
+            } else {
+                0.25
+            };
         }
 
         // Entities.
@@ -733,12 +741,12 @@ impl Game {
 
     /// Use the held item: place a block, eat food, or interact.
     /// Use whatever is held at the crosshair, for the touch PLACE button.
-    pub fn use_held(&mut self) {
+    pub fn use_held(&mut self) -> bool {
         self.stats.use_calls += 1;
         let held = self.inventory.held();
         if held.is_empty() {
             self.stats.use_fail += 1;
-            return;
+            return false;
         }
         // Eating.
         if let Some((hunger, sat)) = items::is_food(held.item) {
@@ -751,7 +759,7 @@ impl Game {
                 }
                 self.message("Ate something");
             }
-            return;
+            return false;
         }
         let block = match items::item_def(held.item).map(|d| d.kind) {
             Some(ItemKind::Block(id)) => id,
@@ -759,7 +767,7 @@ impl Game {
                 if held.item < b::COUNT {
                     held.item
                 } else {
-                    return;
+                    return false;
                 }
             }
         };
@@ -776,8 +784,10 @@ impl Game {
             if self.player.mode != GameMode::Creative {
                 self.consume_held();
             }
+            true
         } else {
             self.stats.use_fail += 1;
+            false
         }
     }
 
