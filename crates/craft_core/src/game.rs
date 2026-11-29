@@ -3,7 +3,7 @@
 //! The platform layer owns timing and drawing; this module owns everything that
 //! has to behave the same on the device and in host tests.
 
-use crate::blocks::{self, b};
+use crate::blocks::{self, b, Shape};
 use crate::items::{self, Inventory, ItemKind, Stack, INVENTORY_SLOTS};
 use crate::light;
 use crate::math::{floor_i, v3, Aabb, Vec3};
@@ -607,6 +607,65 @@ impl Game {
     /// Returns whether the block was actually placed, so the caller only
     /// consumes the held stack on success. A refused placement used to eat the
     /// block, which made the hotbar count lie.
+    /// State byte for a block about to be placed: the way it faces, which half
+    /// of the cell it takes, or the axis a log lies along.
+    ///
+    /// The direction codes match `blocks::DIR_NORMALS`: 0 = +X, 1 = +Z,
+    /// 2 = -X, 3 = -Z.
+    fn placement_state(&self, block: u16, hit: Option<RayHit>) -> u8 {
+        let def = blocks::def(block);
+        let face = hit.map(|h| (h.nx, h.ny, h.nz)).unwrap_or((0, 0, 0));
+        // Clicking a ceiling puts a slab in the top half and flips stairs.
+        let ceiling = face.1 < 0;
+        let yaw_dir = {
+            let q = (self.player.yaw / std::f32::consts::FRAC_PI_2).round() as i32;
+            q.rem_euclid(4) as u8
+        };
+        let face_dir = match face {
+            (1, 0, 0) => Some(0u8),
+            (0, 0, 1) => Some(1),
+            (-1, 0, 0) => Some(2),
+            (0, 0, -1) => Some(3),
+            _ => None,
+        };
+        match def.shape {
+            Shape::Stairs => blocks::make_state(yaw_dir, ceiling, false),
+            Shape::SlabLower | Shape::SlabUpper => blocks::make_state(0, ceiling, false),
+            // A torch or ladder goes into the cell in front of the clicked
+            // wall, so it hangs on that wall's side: the direction is the
+            // reverse of the hit normal.
+            Shape::Post => match face_dir {
+                Some(d) => blocks::make_state((d + 2) & 3, false, true),
+                None => 0,
+            },
+            Shape::WallPlate => match face_dir {
+                Some(d) => blocks::make_state((d + 2) & 3, false, false),
+                // Clicked a floor or ceiling: face the player instead.
+                None => blocks::make_state((yaw_dir + 2) & 3, false, false),
+            },
+            Shape::Door => {
+                // Which side of the doorway the player stands on becomes the
+                // hinge. Doors do not open yet, so it only rides in the state
+                // byte until opening lands.
+                let quarter = self.player.yaw / std::f32::consts::FRAC_PI_2;
+                let hinge = quarter - quarter.round() > 0.0;
+                blocks::make_state(yaw_dir, hinge, false)
+            }
+            _ if matches!(block, b::LOG_OAK | b::LOG_SPRUCE | b::LOG_BIRCH) => {
+                // A log lies along the axis of the face that was clicked, so
+                // putting one on a wall makes a beam instead of a pillar.
+                if face.0 != 0 {
+                    1
+                } else if face.2 != 0 {
+                    2
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        }
+    }
+
     /// Where a block goes when the crosshair is on `hit`.
     ///
     /// Normally that is the cell in front of the face that was hit. That cell can
@@ -705,6 +764,18 @@ impl Game {
     }
 
     pub fn place_block(&mut self, x: i32, y: i32, z: i32, block: u16) -> bool {
+        self.place_block_state(x, y, z, block, 0)
+    }
+
+    /// Place a block with a state byte (facing, slab half, log axis).
+    pub fn place_block_state(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        block: u16,
+        state: u8,
+    ) -> bool {
         self.last_place_fail = None;
         if !self.world.is_loaded(x, z) {
             self.last_place_fail = Some("unloaded");
@@ -729,7 +800,7 @@ impl Game {
             self.last_place_fail = Some("player");
             return false;
         }
-        if self.world.set_block(x, y, z, block) {
+        if self.world.set_block_state(x, y, z, block, state) {
             self.last_placed = Some((x, y, z, block));
             self.stats.blocks_placed += 1;
             self.relight_at(x, y, z);
@@ -789,9 +860,10 @@ impl Game {
             Some(h) => self.placement_cell(h),
             None => self.place_near_player(),
         };
+        let state = self.placement_state(block, hit);
         self.last_target = Some((x, y, z));
         let target = self.world.get_block(x, y, z);
-        if blocks::is_replaceable(target) && self.place_block(x, y, z, block) {
+        if blocks::is_replaceable(target) && self.place_block_state(x, y, z, block, state) {
             if self.player.mode != GameMode::Creative {
                 self.consume_held();
             }
@@ -1431,6 +1503,80 @@ mod tests {
         let pz = g.player.body.pos.z as i32;
         g.place_block(px, py, pz, b::STONE);
         assert_eq!(g.world.get_block(px, py, pz), b::AIR, "placed inside player");
+    }
+
+    #[test]
+    fn placement_state_faces_the_player_and_the_hit_face() {
+        let mut g = Game::new(1);
+        g.player.yaw = std::f32::consts::FRAC_PI_2; // looking +Z
+        let top = RayHit {
+            x: 0,
+            y: 64,
+            z: 0,
+            nx: 0,
+            ny: 1,
+            nz: 0,
+        };
+        let stairs = g.placement_state(b::OAK_STAIRS, Some(top));
+        assert_eq!(stairs & blocks::STATE_DIR_MASK, 1, "stairs face +Z");
+        assert_eq!(stairs & blocks::STATE_FLIP, 0, "upright on a floor");
+
+        let ceiling = RayHit { ny: -1, ..top };
+        assert_ne!(
+            g.placement_state(b::OAK_STAIRS, Some(ceiling)) & blocks::STATE_FLIP,
+            0,
+            "stairs under a ceiling flip"
+        );
+        assert_ne!(
+            g.placement_state(b::STONE_SLAB, Some(ceiling)) & blocks::STATE_FLIP,
+            0,
+            "a slab clicked on the underside goes in the top half"
+        );
+        assert_eq!(
+            g.placement_state(b::STONE_SLAB, Some(top)) & blocks::STATE_FLIP,
+            0
+        );
+
+        let wall = RayHit {
+            nx: -1,
+            ny: 0,
+            nz: 0,
+            ..top
+        };
+        let torch = g.placement_state(b::TORCH, Some(wall));
+        assert_ne!(torch & blocks::STATE_WALL, 0, "wall torch");
+        // The torch leans away from the -X wall it was clicked on.
+        assert_eq!(torch & blocks::STATE_DIR_MASK, 0, "torch off the -X wall");
+        let ladder = g.placement_state(b::LADDER, Some(wall));
+        assert_eq!(ladder & blocks::STATE_DIR_MASK, 0, "ladder flush on -X wall");
+        assert_eq!(g.placement_state(b::LOG_OAK, Some(wall)), 1, "log along X");
+        assert_eq!(g.placement_state(b::LOG_OAK, Some(top)), 0, "upright log");
+        // Every yaw quarter gets its own stair facing.
+        for (i, dir) in [0u8, 1, 2, 3].iter().enumerate() {
+            g.player.yaw = i as f32 * std::f32::consts::FRAC_PI_2;
+            assert_eq!(
+                g.placement_state(b::OAK_STAIRS, Some(top)) & blocks::STATE_DIR_MASK,
+                *dir,
+                "yaw quarter {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn placed_stair_state_survives_a_save() {
+        let mut g = Game::new(9);
+        let mut c = Chunk::new(0, 0);
+        c.recalc_height();
+        g.world.insert_chunk(c);
+        let state = blocks::make_state(3, true, false);
+        assert!(
+            g.place_block_state(3, 20, 3, b::OAK_STAIRS, state),
+            "stair placement failed: {:?}",
+            g.last_place_fail
+        );
+        let loaded = Game::from_bytes(&g.to_bytes()).expect("load");
+        assert_eq!(loaded.world.get_block(3, 20, 3), b::OAK_STAIRS);
+        assert_eq!(loaded.world.get_state(3, 20, 3), state);
     }
 
     #[test]
