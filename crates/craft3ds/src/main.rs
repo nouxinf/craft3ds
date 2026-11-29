@@ -435,16 +435,7 @@ impl App {
         // on it. Pressing it again closes the screen it opened.
         if down.contains(KeyPad::X) {
             match self.screen {
-                Screen::Play => {
-                    if self.game.player.mode == GameMode::Creative {
-                        self.creative_scroll = 0;
-                        self.screen = Screen::Creative;
-                    } else {
-                        self.craft_rows = ui::recipe_rows(&self.game.inventory);
-                        self.craft_scroll = 0;
-                        self.screen = Screen::Craft;
-                    }
-                }
+                Screen::Play => self.open_inventory(),
                 Screen::Creative | Screen::Craft => self.screen = Screen::Play,
                 Screen::Pause => {}
             }
@@ -2089,6 +2080,20 @@ impl App {
         self.gfx.draw_flat(&p.font_verts, 1, false);
     }
 
+    /// Open the screen the bottom screen's Items/Craft button leads to: the
+    /// creative palette in creative mode, the crafting list otherwise. The touch
+    /// button and the X key both come through here so the two cannot drift.
+    fn open_inventory(&mut self) {
+        if self.game.player.mode == GameMode::Creative {
+            self.creative_scroll = 0;
+            self.screen = Screen::Creative;
+        } else {
+            self.craft_rows = ui::recipe_rows(&self.game.inventory);
+            self.craft_scroll = 0;
+            self.screen = Screen::Craft;
+        }
+    }
+
     fn handle_touch(&mut self, x: f32, y: f32) {
         let w = gfx::BOTTOM_W as f32;
         match self.screen {
@@ -2111,14 +2116,7 @@ impl App {
                 let half = (w - 20.0) / 2.0;
                 if y >= row && y <= row + 24.0 {
                     if x < 10.0 + half {
-                        if self.game.player.mode == GameMode::Creative {
-                            self.creative_scroll = 0;
-                            self.screen = Screen::Creative;
-                        } else {
-                            self.craft_rows = ui::recipe_rows(&self.game.inventory);
-                            self.craft_scroll = 0;
-                            self.screen = Screen::Craft;
-                        }
+                        self.open_inventory();
                     } else {
                         save_game(&self.game);
                         self.game.dirty_save = false;
