@@ -29,8 +29,28 @@ use ui::{Color, GREEN, PANEL, PANEL_LIGHT, RED, WHITE, YELLOW};
 
 const SAVE_DIR: &str = "sdmc:/3ds/craft3ds";
 const SAVE_FILE: &str = "sdmc:/3ds/craft3ds/world.bin";
+/// Headless load tests must never read or write the player's world: with
+/// `altworld.txt` on the card the game uses this scratch file instead.
+const ALT_SAVE_FILE: &str = "sdmc:/3ds/craft3ds/world.alt.bin";
+
+fn save_file() -> &'static str {
+    if std::path::Path::new("sdmc:/3ds/craft3ds/altworld.txt").exists() {
+        ALT_SAVE_FILE
+    } else {
+        SAVE_FILE
+    }
+}
 /// Transparent section meshes are stored with this offset added to `sy`.
 const TRANSPARENT_OFFSET: u8 = 128;
+/// Linear-memory budget for the section mesh cache.
+///
+/// The linear heap is only about 29 MB on this target. Caching every section of
+/// the whole 7x7 chunk area used all of it, so a newly streamed section could
+/// not be uploaded any more: the ground under the player stopped being drawn
+/// while the already-uploaded horizon still showed grass. Keeping the cache
+/// inside this budget leaves the rest of the heap to the game and to the next
+/// section that needs a buffer.
+const SECTION_BUDGET_KB: usize = 18 * 1024;
 
 /// One line of `script.txt`: frame-driven input injection so a hidden emulator
 /// run can drive the touch palette and the use action.
@@ -67,6 +87,9 @@ enum ScriptCmd {
     /// draw will read. Separates "the wrong bytes were made or uploaded" from
     /// "the draw reads the wrong memory".
     Verify { frame: u32, cx: i32, cz: i32, sy: i32 },
+    /// List, for every section around the player, whether it has blocks, a
+    /// mesh and a draw. Tells a missing mesh apart from one painted over.
+    SectionMap { frame: u32, radius: i32 },
     Proof { frame: u32 },
     /// Put the player where a new session starts, so a test does not inherit
     /// whatever hillside the last session happened to end on.
@@ -157,6 +180,10 @@ fn load_script() -> Vec<ScriptCmd> {
                 cx: x as i32,
                 cz: z as i32,
                 sy: it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            }),
+            ("sectionmap", Some(f), Some(r), _) => out.push(ScriptCmd::SectionMap {
+                frame: f as u32,
+                radius: r as i32,
             }),
             ("topmap", Some(f), Some(x), Some(z)) => out.push(ScriptCmd::TopMap {
                 frame: f as u32,
@@ -260,6 +287,9 @@ struct App {
     frame_ms: u64,
     rebuilds: u32,
     upload_fail: u32,
+    /// Sections that could not be uploaded in any frame so far. A count that
+    /// climbs is a linear-memory hole, not a meshing bug.
+    fails_total: u32,
     /// Chunks marked dirty this frame, and sections waiting for a mesh: a
     /// queue that never drains shows up here as a steady count and a permanent
     /// mesh cost, with no block ever edited.
@@ -371,6 +401,7 @@ impl App {
             frame_ms: 0,
             rebuilds: 0,
             upload_fail: 0,
+            fails_total: 0,
             dirty_marks: 0,
             dirty_marks_base: 0,
             test_mode,
@@ -641,6 +672,10 @@ impl App {
                     let report = self.verify_section(cx, cz, sy);
                     self.proof_append(&report);
                 }
+                ScriptCmd::SectionMap { frame, radius } if frame == self.frames => {
+                    let report = self.section_map(radius);
+                    self.proof_append(&report);
+                }
                 ScriptCmd::Done { frame } if frame == self.frames => {
                     self.proof_append(&format!("done {frame}\n"));
                 }
@@ -704,12 +739,13 @@ impl App {
                 .map(|h| format!("{:.2}", (h.x as f32 - eye.x) * d.x + (h.y as f32 - eye.y) * d.y + (h.z as f32 - eye.z) * d.z))
                 .unwrap_or_else(|| "none".to_string());
             let mut stats_line = format!(
-                "fps {} sections {} drawn {} tris {} linear_kb {} chunks {} dirty {} gen_ms {} mesh_ms {} tick_ms {} draw_ms {} frame_ms {} rebuilds {} fail {} use {} {} {} bk {} pl {} | pos {:.1} {:.1} {:.1} eye {:?} dir {:.2} {:.2} {:.2} sky {} light {} ground {} seed {} col {} hit {} hp {:.0} dead {} pad {} {} in {:.2} {:.2} vel {:.2} {:.2} {:.2} | {}",
+                "fps {} sections {} drawn {} tris {} linear_kb {} sec_kb {} chunks {} dirty {} gen_ms {} mesh_ms {} tick_ms {} draw_ms {} frame_ms {} rebuilds {} fail {} fails {} use {} {} {} bk {} pl {} | pos {:.1} {:.1} {:.1} eye {:?} dir {:.2} {:.2} {:.2} sky {} light {} ground {} seed {} col {} hit {} hp {:.0} dead {} pad {} {} in {:.2} {:.2} vel {:.2} {:.2} {:.2} | {}",
                 self.fps as i32,
                 self.sections.len(),
                 st.sections,
                 st.triangles,
                 unsafe { sys::linearSpaceFree() } / 1024,
+                self.sections.values().map(|b| b.bytes()).sum::<usize>() / 1024,
                 self.game.world.loaded_count(),
                 self.game.world.chunks.values().filter(|c| c.dirty).count(),
                 self.gen_ms,
@@ -719,6 +755,7 @@ impl App {
                 self.frame_ms,
                 self.rebuilds,
                 self.upload_fail,
+                self.fails_total,
                 self.game.stats.use_frames,
                 self.game.stats.use_calls,
                 self.game.stats.use_fail,
@@ -1090,7 +1127,7 @@ impl App {
         let pos = ChunkPos(cx, cz);
         let (opaque, _) =
             mesh::build_section(&self.game.world, pos, sy as usize, self.game.daylight);
-        let expanded: Vec<mesh::Vertex> = if opaque.indices.len() == opaque.verts.len() {
+        let expanded: Vec<mesh::Vertex> = if opaque.indices.is_empty() {
             opaque.verts.clone()
         } else {
             opaque
@@ -1165,7 +1202,7 @@ impl App {
                             osy as usize,
                             self.game.daylight,
                         );
-                        let other: Vec<mesh::Vertex> = if o.indices.len() == o.verts.len() {
+                        let other: Vec<mesh::Vertex> = if o.indices.is_empty() {
                             o.verts.clone()
                         } else {
                             o.indices.iter().map(|&i| o.verts[i as usize]).collect()
@@ -1190,7 +1227,113 @@ impl App {
         out
     }
 
-    fn upload_dirty_meshes(&mut self) {
+    /// Keep the section mesh cache inside its linear-memory budget. Sections
+    /// that were not drawn last frame go first, farthest away first, and each
+    /// evicted one is marked dirty so it comes back when it is next in view.
+    fn trim_section_cache(&mut self, frustum: &Frustum) {
+        let budget = SECTION_BUDGET_KB * 1024;
+        let mut bytes: usize = self.sections.values().map(|b| b.bytes()).sum();
+        if bytes <= budget {
+            return;
+        }
+        let eye = self.game.player.body.pos;
+        let mut victims: Vec<((i32, i32, u8), i64)> = self
+            .sections
+            .keys()
+            // Only sections the player cannot currently see: the uploader
+            // rebuilds everything within 24 blocks and everything in view, so
+            // evicting those just makes the next frame rebuild them and the
+            // cache would churn a section per frame instead of settling.
+            .filter(|k| !self.drawn.contains(*k))
+            .filter(|k| {
+                let origin = [
+                    (k.0 * 16) as f32,
+                    ((k.2 % TRANSPARENT_OFFSET) as i32 * 16) as f32,
+                    (k.1 * 16) as f32,
+                ];
+                let dx = origin[0] + 8.0 - eye.x;
+                let dy = origin[1] + 8.0 - eye.y;
+                let dz = origin[2] + 8.0 - eye.z;
+                // A section the uploader would rebuild is not a candidate: it
+                // would come straight back and the cache would churn one
+                // section per frame instead of settling.
+                dx * dx + dy * dy + dz * dz > 24.0 * 24.0
+                    && !frustum.intersects_box(
+                        origin,
+                        [origin[0] + 16.0, origin[1] + 16.0, origin[2] + 16.0],
+                    )
+            })
+            .map(|k| {
+                let dx = (k.0 * 16) as f32 + 8.0 - eye.x;
+                let dz = (k.1 * 16) as f32 + 8.0 - eye.z;
+                let dy = (k.2 % TRANSPARENT_OFFSET) as f32 * 16.0 + 8.0 - eye.y;
+                (*k, -(((dx * dx + dy * dy + dz * dz) * 4.0) as i64))
+            })
+            .collect();
+        victims.sort_unstable_by_key(|&(_, d)| d);
+        for (key, _) in victims {
+            if bytes <= budget {
+                break;
+            }
+            if let Some(buf) = self.sections.remove(&key) {
+                bytes = bytes.saturating_sub(buf.bytes());
+                self.gfx.free_section(buf);
+                self.game
+                    .world
+                    .mark_sections(key.0, key.1, 1u32 << (key.2 % TRANSPARENT_OFFSET));
+            }
+        }
+    }
+
+    /// One line per section around the player: how many solid blocks it holds,
+    /// the vertex count of the uploaded opaque and transparent meshes, and
+    /// whether the last frame drew it. A section with blocks but no vertices is
+    /// a meshing or upload hole; one with vertices that was not drawn is culled
+    /// or painted over.
+    fn section_map(&self, radius: i32) -> String {
+        let c = self.player_chunk();
+        let mut out = String::new();
+        for dz in -radius..=radius {
+            for dx in -radius..=radius {
+                let (cx, cz) = (c.0 + dx, c.1 + dz);
+                for sy in 0..SECTIONS {
+                    let mut solid = 0u32;
+                    for y in 0..16 {
+                        for z in 0..16 {
+                            for x in 0..16 {
+                                if self.game.world.get_block(
+                                    cx * 16 + x,
+                                    sy as i32 * 16 + y,
+                                    cz * 16 + z,
+                                ) != 0
+                                {
+                                    solid += 1;
+                                }
+                            }
+                        }
+                    }
+                    let key = (cx, cz, sy as u8);
+                    let opaque = self.sections.get(&key).map(|b| b.icount).unwrap_or(0);
+                    let clear = self
+                        .sections
+                        .get(&(cx, cz, sy as u8 + TRANSPARENT_OFFSET))
+                        .map(|b| b.icount)
+                        .unwrap_or(0);
+                    let drawn = self.drawn.contains(&key)
+                        || self
+                            .drawn
+                            .contains(&(cx, cz, sy as u8 + TRANSPARENT_OFFSET));
+                    out.push_str(&format!(
+                        "smap {cx} {cz} {sy} solid {solid} opaque {opaque} clear {clear} drawn {}\n",
+                        drawn as u8
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    fn upload_dirty_meshes(&mut self, frustum: &Frustum) {
         let started = gfx::ticks();
         self.rebuilds = 0;
         self.upload_fail = 0;
@@ -1232,7 +1375,11 @@ impl App {
                 )
             })
             .collect();
-        tasks.sort_unstable();
+        // Nearest chunk first, and inside a chunk from the top down: when the
+        // heap cannot hold everything, the surface the player stands on has to
+        // be meshed before the cave sections underneath it, or the near ground
+        // is the geometry that goes missing.
+        tasks.sort_unstable_by_key(|&(dist, cx, cz, sy)| (dist, cx, cz, 255 - sy));
 
         let daylight = self.game.daylight;
         for (_, cx, cz, sy) in tasks {
@@ -1240,6 +1387,29 @@ impl App {
                 break;
             }
             let pos = ChunkPos(cx, cz);
+            // Mesh what the camera can see, plus the ring right around the
+            // player. A section outside the view that was evicted from the
+            // cache must stay unmeshed until it is needed: rebuilding it every
+            // frame spent the whole frame budget on geometry nobody can see,
+            // and once the cache is full that is every frame.
+            let origin = [
+                (cx * 16) as f32,
+                (sy as i32 * 16) as f32,
+                (cz * 16) as f32,
+            ];
+            let eye = self.game.player.body.pos;
+            let dx = origin[0] + 8.0 - eye.x;
+            let dy = origin[1] + 8.0 - eye.y;
+            let dz = origin[2] + 8.0 - eye.z;
+            let near_player = dx * dx + dy * dy + dz * dz < 24.0 * 24.0;
+            if !near_player
+                && !frustum.intersects_box(
+                    origin,
+                    [origin[0] + 16.0, origin[1] + 16.0, origin[2] + 16.0],
+                )
+            {
+                continue;
+            }
             let (opaque, clear) = mesh::build_section(&self.game.world, pos, sy as usize, daylight);
             let mut complete = true;
             for (offset, data) in [(0u8, &opaque), (TRANSPARENT_OFFSET, &clear)] {
@@ -1329,6 +1499,8 @@ impl App {
         self.mesh_ms = elapsed_us() / 1000;
         self.rebuilds = rebuilds;
         self.upload_fail = fails;
+        self.fails_total = self.fails_total.wrapping_add(fails);
+        self.trim_section_cache(frustum);
     }
 
     fn render(&mut self) {
@@ -1375,16 +1547,17 @@ impl App {
         if !self.gfx.begin_frame(sky, 0x0a0a10ff) {
             return;
         }
+        let fov = 70.0f32.to_radians();
+        let aspect = gfx::TOP_W as f32 / gfx::TOP_H as f32;
+        let far = self.radius as f32 * 16.0 + 24.0;
+        let frustum = Frustum::new(eye, dir, fov, aspect, 0.05, far);
         // Only now is the GPU done with the previous frame: C3D_FrameBegin with
         // SYNCDRAW waits for it. Uploading and recycling section buffers before
         // that point rewrote vertex memory the GPU was still drawing from, which
         // is why whole quads appeared in another section's place — a patch of
         // tree trunk lying on grass, or a slab of the wrong atlas tile.
-        self.upload_dirty_meshes();
+        self.upload_dirty_meshes(&frustum);
 
-        let fov = 70.0f32.to_radians();
-        let aspect = gfx::TOP_W as f32 / gfx::TOP_H as f32;
-        let far = self.radius as f32 * 16.0 + 24.0;
         // Keep the near plane fixed. Hanging it on "is the eye in water" made the
         // whole projection flip between two values while swimming at the
         // surface, and the scene jumped every time it did.
@@ -1397,7 +1570,6 @@ impl App {
         // Cull whole sections against the real view volume. This is what the
         // removed "anything far below the camera is hidden" shortcut was trying
         // to save, without ever dropping something that could be seen.
-        let frustum = Frustum::new(eye, dir, fov, aspect, 0.05, far);
 
         self.drawn.clear();
         // Opaque pass: near to far so early depth rejection helps.
@@ -2429,19 +2601,20 @@ fn save_game(game: &Game) {
     }
     // Write a temporary file first so a crash mid-write cannot corrupt the
     // previous save.
-    let tmp = format!("{SAVE_FILE}.tmp");
+    let file = save_file();
+    let tmp = format!("{file}.tmp");
     if let Err(e) = std::fs::write(&tmp, &data) {
         println!("save: write failed: {e}");
         return;
     }
-    if std::fs::rename(&tmp, SAVE_FILE).is_err() {
-        let _ = std::fs::copy(&tmp, SAVE_FILE);
+    if std::fs::rename(&tmp, file).is_err() {
+        let _ = std::fs::copy(&tmp, file);
     }
     println!("save: {} bytes", data.len());
 }
 
 fn load_game() -> Option<Game> {
-    match std::fs::read(SAVE_FILE) {
+    match std::fs::read(save_file()) {
         Ok(data) => {
             println!("load: {} bytes", data.len());
             let mut game = Game::from_bytes(&data)?;
