@@ -1227,56 +1227,40 @@ impl App {
         out
     }
 
-    /// Keep the section mesh cache inside its linear-memory budget. Sections
-    /// that were not drawn last frame go first, farthest away first, and each
-    /// evicted one is marked dirty so it comes back when it is next in view.
+    /// Keep the section mesh cache inside its linear-memory budget.
+    ///
+    /// The trimming rule lives in `craft_core::cache` so a host test can pin
+    /// it: evict only sections that were not drawn, are outside the view and
+    /// are farther than the uploader's rebuild radius, farthest first. That is
+    /// what keeps the surface under the player from being the geometry dropped
+    /// when the linear heap runs out.
     fn trim_section_cache(&mut self, frustum: &Frustum) {
         let budget = SECTION_BUDGET_KB * 1024;
-        let mut bytes: usize = self.sections.values().map(|b| b.bytes()).sum();
-        if bytes <= budget {
-            return;
-        }
         let eye = self.game.player.body.pos;
-        let mut victims: Vec<((i32, i32, u8), i64)> = self
+        let entries: Vec<craft_core::cache::CacheSection> = self
             .sections
-            .keys()
-            // Only sections the player cannot currently see: the uploader
-            // rebuilds everything within 24 blocks and everything in view, so
-            // evicting those just makes the next frame rebuild them and the
-            // cache would churn a section per frame instead of settling.
-            .filter(|k| !self.drawn.contains(*k))
-            .filter(|k| {
+            .iter()
+            .map(|(&key, buf)| {
                 let origin = [
-                    (k.0 * 16) as f32,
-                    ((k.2 % TRANSPARENT_OFFSET) as i32 * 16) as f32,
-                    (k.1 * 16) as f32,
+                    (key.0 * 16) as f32,
+                    ((key.2 % TRANSPARENT_OFFSET) as i32 * 16) as f32,
+                    (key.1 * 16) as f32,
                 ];
-                let dx = origin[0] + 8.0 - eye.x;
-                let dy = origin[1] + 8.0 - eye.y;
-                let dz = origin[2] + 8.0 - eye.z;
-                // A section the uploader would rebuild is not a candidate: it
-                // would come straight back and the cache would churn one
-                // section per frame instead of settling.
-                dx * dx + dy * dy + dz * dz > 24.0 * 24.0
-                    && !frustum.intersects_box(
-                        origin,
-                        [origin[0] + 16.0, origin[1] + 16.0, origin[2] + 16.0],
-                    )
-            })
-            .map(|k| {
-                let dx = (k.0 * 16) as f32 + 8.0 - eye.x;
-                let dz = (k.1 * 16) as f32 + 8.0 - eye.z;
-                let dy = (k.2 % TRANSPARENT_OFFSET) as f32 * 16.0 + 8.0 - eye.y;
-                (*k, -(((dx * dx + dy * dy + dz * dz) * 4.0) as i64))
+                craft_core::cache::CacheSection {
+                    key,
+                    bytes: buf.bytes(),
+                    origin,
+                    drawn: self.drawn.contains(&key),
+                }
             })
             .collect();
-        victims.sort_unstable_by_key(|&(_, d)| d);
-        for (key, _) in victims {
-            if bytes <= budget {
-                break;
-            }
+        for key in craft_core::cache::sections_to_evict(
+            &entries,
+            budget,
+            [eye.x, eye.y, eye.z],
+            frustum,
+        ) {
             if let Some(buf) = self.sections.remove(&key) {
-                bytes = bytes.saturating_sub(buf.bytes());
                 self.gfx.free_section(buf);
                 self.game
                     .world

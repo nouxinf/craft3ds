@@ -12,6 +12,7 @@
 //! * Data-oriented layout with contiguous vertical slices.
 
 pub mod blocks;
+pub mod cache;
 pub mod game;
 pub mod items;
 pub mod light;
