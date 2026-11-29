@@ -490,6 +490,73 @@ fn generate_tile(name: &str) -> Vec<u16> {
         }
         return px;
     }
+    // Doors and iron bars are fittings, not foliage. They were caught by the
+    // alpha-0 palette branch below and drawn with the plant generator's green
+    // fallback, so a placed door read as a vine and bars as grass.
+    if name.starts_with("door_wood") || name.starts_with("door_iron") {
+        let wood = name.starts_with("door_wood");
+        let base = if wood {
+            rgba4444(150, 112, 62, 255)
+        } else {
+            rgba4444(172, 174, 180, 255)
+        };
+        let dark = if wood {
+            rgba4444(104, 74, 38, 255)
+        } else {
+            rgba4444(112, 114, 122, 255)
+        };
+        let light = if wood {
+            rgba4444(192, 152, 92, 255)
+        } else {
+            rgba4444(216, 219, 226, 255)
+        };
+        let glass = rgba4444(88, 132, 156, 255);
+        for y in 0..TILE_PX {
+            for x in 0..TILE_PX {
+                let edge = x < 2 || x > 13 || y < 2 || y > 13;
+                let seam = y % 5 == 0 && (2..14).contains(&x);
+                let window = name.ends_with("upper")
+                    && (4..12).contains(&x)
+                    && (4..11).contains(&y);
+                let knob = name.ends_with("lower") && x == 12 && y == 9;
+                let c = if edge {
+                    dark
+                } else if window {
+                    if (5..11).contains(&x) && (5..10).contains(&y) {
+                        glass
+                    } else {
+                        dark
+                    }
+                } else if seam {
+                    dark
+                } else if knob {
+                    light
+                } else {
+                    base
+                };
+                px[y * TILE_PX + x] = c;
+            }
+        }
+        return px;
+    }
+    if name == "iron_bars" {
+        let bar = rgba4444(166, 169, 176, 255);
+        let dark = rgba4444(104, 106, 114, 255);
+        for y in 0..TILE_PX {
+            for x in 0..TILE_PX {
+                let vertical = x % 5 == 1 || x % 5 == 2;
+                let horizontal = (7..9).contains(&y) && (1..15).contains(&x);
+                px[y * TILE_PX + x] = if vertical && horizontal {
+                    dark
+                } else if vertical || horizontal {
+                    bar
+                } else {
+                    0
+                };
+            }
+        }
+        return px;
+    }
     if name.starts_with("item_") {
         return generate_icon(name, seed);
     }
@@ -887,6 +954,30 @@ mod tests {
         for name in all_tile_names() {
             let px = generate_tile(name);
             assert_eq!(px.len(), 256, "{name}");
+        }
+    }
+
+    #[test]
+    fn doors_and_bars_are_not_drawn_as_plants() {
+        for name in [
+            "door_wood_upper",
+            "door_wood_lower",
+            "door_iron_upper",
+            "door_iron_lower",
+            "iron_bars",
+        ] {
+            let px = generate_tile(name);
+            let green = px
+                .iter()
+                .filter(|p| {
+                    let r = **p & 0xF;
+                    let g = (**p >> 4) & 0xF;
+                    let b = (**p >> 8) & 0xF;
+                    let a = (**p >> 12) & 0xF;
+                    a > 0 && g > r + 2 && g > b + 2
+                })
+                .count();
+            assert!(green < 40, "{name} still looks like foliage: {green} pixels");
         }
     }
 
