@@ -427,18 +427,65 @@ fn generate_tile(name: &str) -> Vec<u16> {
     });
 
     // Special shapes first.
-    if name == "torch" {
+    if name == "torch" || name == "redstone_torch" || name == "lever" {
+        let head = if name == "redstone_torch" {
+            rgba4444(220, 45, 45, 255)
+        } else {
+            rgba4444(255, 230, 140, 255)
+        };
+        let stick = rgba4444(120, 90, 50, 255);
+        let stone = rgba4444(125, 125, 125, 255);
         for y in 0..TILE_PX {
             for x in 0..TILE_PX {
-                let stick = (7..9).contains(&x) && (6..16).contains(&y);
-                let head = (6..10).contains(&x) && (4..7).contains(&y);
-                px[y * TILE_PX + x] = if head {
-                    rgba4444(255, 230, 140, 255)
-                } else if stick {
-                    rgba4444(120, 90, 50, 255)
+                let shaft = (7..9).contains(&x) && (6..16).contains(&y);
+                let cap = (6..10).contains(&x) && (4..7).contains(&y);
+                // A lever is a wooden handle in a stone base plate.
+                let base = (5..11).contains(&x) && (12..15).contains(&y);
+                px[y * TILE_PX + x] = if name == "lever" {
+                    if base {
+                        stone
+                    } else if (7..9).contains(&x) && (5..13).contains(&y) {
+                        stick
+                    } else {
+                        0
+                    }
+                } else if cap {
+                    head
+                } else if shaft {
+                    stick
                 } else {
                     0
                 };
+            }
+        }
+        return px;
+    }
+    // Ladders and fences are timber, not plants. The old fallback drew every
+    // sparse tile as grass blades, which read as tall grass once fences and
+    // ladders actually had posts.
+    if name == "ladder" || name == "fence" || name == "fence_gate" {
+        let wood = rgba4444(155, 116, 64, 255);
+        let dark = rgba4444(112, 81, 43, 255);
+        for y in 0..TILE_PX {
+            for x in 0..TILE_PX {
+                let c = if name == "ladder" {
+                    let rail = (1..3).contains(&x) || (13..15).contains(&x);
+                    let rung = (y % 5 == 1 || y % 5 == 2) && (1..15).contains(&x);
+                    if rail {
+                        Some(wood)
+                    } else if rung {
+                        Some(dark)
+                    } else {
+                        None
+                    }
+                } else if hash(x, 0, seed) % 5 == 0 {
+                    Some(dark)
+                } else {
+                    Some(wood)
+                };
+                if let Some(c) = c {
+                    px[y * TILE_PX + x] = c;
+                }
             }
         }
         return px;
