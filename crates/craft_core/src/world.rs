@@ -659,6 +659,20 @@ mod tests {
     }
 
     #[test]
+    fn a_state_byte_costs_no_block_memory() {
+        let mut c = Chunk::new(0, 0);
+        for i in 0..16usize {
+            let s = blocks::make_state((i % 4) as u8, i % 2 == 0, false);
+            c.set_state(i, 40, 0, b::OAK_STAIRS, s);
+        }
+        // One byte per block, as before states existed, and the palette is
+        // capped at 256 entries of four bytes: never more than a kilobyte.
+        assert_eq!(c.blocks.len(), CHUNK_VOL);
+        assert!(c.palette.len() * 4 <= 1024);
+        assert_eq!(c.state(3, 40, 0), blocks::make_state(3, false, false));
+    }
+
+    #[test]
     fn state_survives_a_save_roundtrip() {
         let mut c = Chunk::new(0, 0);
         let state = blocks::make_state(2, true, false);
