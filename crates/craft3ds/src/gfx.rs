@@ -1619,7 +1619,11 @@ pub fn upload_mesh(
     indices: &[u16],
     liquid: bool,
 ) -> Option<SectionBuf> {
-    let n = indices.len().max(verts.len());
+    let n = if indices.is_empty() {
+        verts.len()
+    } else {
+        indices.len()
+    };
     let vbytes = n * std::mem::size_of::<Vertex>();
     // 32 bytes of lead-in, and a 32-byte aligned size: GSPGPU_FlushDataCache
     // wants both ends aligned to 0x20, and a range that is not gets the tail of
@@ -1646,7 +1650,7 @@ pub fn upload_mesh(
     unsafe {
         let p = base;
         let dst = p.add(LEAD_IN) as *mut Vertex;
-        if indices.len() == verts.len() {
+        if indices.is_empty() {
             // Already a plain triangle list: copy straight through.
             std::ptr::copy_nonoverlapping(verts.as_ptr(), dst, verts.len());
         } else {
@@ -1663,7 +1667,7 @@ pub fn upload_mesh(
             pos: p.add(LEAD_IN),
             uv: p.add(LEAD_IN + 12),
             col: p.add(LEAD_IN + 20),
-            icount: indices.len().max(verts.len()),
+            icount: n,
             liquid,
             class,
         })
@@ -1680,4 +1684,12 @@ pub struct SectionBuf {
     pub col: *mut u8,
     pub icount: usize,
     class: usize,
+}
+
+impl SectionBuf {
+    /// Bytes this section holds in the linear heap: its size class, which is
+    /// what the allocation really costs, not the length of the mesh.
+    pub fn bytes(&self) -> usize {
+        class_bytes(self.class)
+    }
 }
