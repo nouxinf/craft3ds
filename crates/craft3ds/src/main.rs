@@ -28,6 +28,11 @@ use gfx::{Gfx, SectionBuf};
 use ui::{Color, GREEN, PANEL, PANEL_LIGHT, RED, WHITE, YELLOW};
 
 const SAVE_DIR: &str = "sdmc:/3ds/craft3ds";
+/// Latched at boot when `nosave.txt` was present. Checking the file only at save
+/// time was not enough: a verification emulator left running after the marker
+/// was removed (a cleanup step) autosaved its test world over the player's save.
+/// Once a process has started in no-save mode it stays in it for its lifetime.
+static NO_SAVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const SAVE_FILE: &str = "sdmc:/3ds/craft3ds/world.bin";
 /// Headless load tests must never read or write the player's world: with
 /// `altworld.txt` on the card the game uses this scratch file instead.
@@ -331,6 +336,12 @@ struct App {
 
 impl App {
     fn new() -> App {
+        // Latch the no-save decision before any world is loaded, so deleting the
+        // marker later cannot re-enable autosaves within this process.
+        NO_SAVE.store(
+            std::fs::metadata(format!("{SAVE_DIR}/nosave.txt")).is_ok(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let seed = unsafe { (sys::osGetTime() as u64) ^ 0x5DEECE66D };
         // A hidden check can boot a world by its seed instead of the save, so a
         // run can happen in the player's world without touching their save.
@@ -2620,8 +2631,12 @@ fn push_edge_box(out: &mut Vec<Vertex>, a: [f32; 3], b: [f32; 3], r: f32, color:
 }
 
 fn save_game(game: &Game) {
-    // Verification runs must never overwrite the player's world.
-    if std::path::Path::new("sdmc:/3ds/craft3ds/nosave.txt").exists() {
+    // Verification runs must never overwrite the player's world. Both the boot
+    // latch and a live marker block the write; the latch is what keeps a run
+    // that outlives its marker from saving.
+    if NO_SAVE.load(std::sync::atomic::Ordering::Relaxed)
+        || std::path::Path::new("sdmc:/3ds/craft3ds/nosave.txt").exists()
+    {
         return;
     }
     let data = game.to_bytes();
