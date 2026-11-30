@@ -3,6 +3,8 @@
 //! The platform layer owns timing and drawing; this module owns everything that
 //! has to behave the same on the device and in host tests.
 
+use std::collections::{HashMap, HashSet, VecDeque};
+
 use crate::blocks::{self, b, Shape};
 use crate::items::{self, Inventory, ItemKind, Stack, INVENTORY_SLOTS};
 use crate::light;
@@ -57,6 +59,13 @@ pub struct Stats {
 /// one both start here when the save was left in the dark.
 const MORNING: f32 = 0.32;
 
+/// How many bytes of edited-but-unloaded chunks may be kept for the next save.
+/// A serialized chunk is about 66 KB (blocks plus both light channels), so this
+/// holds roughly thirty edits; beyond it the oldest one is dropped, exactly as
+/// an unsaved edit would be. The store is small on purpose: the linear heap is
+/// what the section cache competes with.
+const DETACHED_BUDGET: usize = 2 * 1024 * 1024;
+
 /// How far up or down a resumed camera may look. A save that quit staring at
 /// its feet reopened on a screenful of near ground, which reads as a broken
 /// renderer; this only settles the first frame after loading, live look input
@@ -97,6 +106,20 @@ pub struct Game {
     /// Source of `Entity::id`. Entities are not saved, so this only has to be
     /// unique within a session.
     next_entity_id: u64,
+    /// Edited chunks that were unloaded before the next save, serialized so a
+    /// build survives being walked away from. Written by `to_bytes` and put back
+    /// by `generate_chunk`; bounded by `DETACHED_BUDGET`.
+    detached: HashMap<ChunkPos, Vec<u8>>,
+    /// Order in which entries entered `detached`, so the budget drops the oldest.
+    detached_order: VecDeque<ChunkPos>,
+    detached_bytes: usize,
+    /// Chunk coordinates unloaded at least once, and the distinct ones since
+    /// generated again. Diagnostics for the streaming/unload path: a sweep that
+    /// never unloads, or never reloads, is visible in these instead of assumed.
+    unloaded_ever: HashSet<ChunkPos>,
+    reloaded: HashSet<ChunkPos>,
+    pub unload_events: u32,
+    pub reload_events: u32,
 }
 
 impl Game {
@@ -130,6 +153,13 @@ impl Game {
             attack_cooldown: 0.0,
             use_cooldown: 0.0,
             next_entity_id: 1,
+            detached: HashMap::new(),
+            detached_order: VecDeque::new(),
+            detached_bytes: 0,
+            unloaded_ever: HashSet::new(),
+            reloaded: HashSet::new(),
+            unload_events: 0,
+            reload_events: 0,
         };
         // Generate the spawn area and find dry land, so the player never starts
         // inside an ocean or falls through unloaded chunks.
@@ -225,8 +255,32 @@ impl Game {
         if self.world.chunks.contains_key(&pos) {
             return;
         }
-        let mut chunk = self.gen.generate(pos.0, pos.1);
+        // A chunk that was edited and then unloaded comes back from the detached
+        // store, not from the seed: walking away and back must not undo a build.
+        let mut from_store = false;
+        let mut chunk = match self.take_detached(pos) {
+            Some(blob) => match Chunk::from_bytes(pos.0, pos.1, &blob) {
+                Some(chunk) => {
+                    from_store = true;
+                    chunk
+                }
+                None => self.gen.generate(pos.0, pos.1),
+            },
+            None => self.gen.generate(pos.0, pos.1),
+        };
+        if self.unloaded_ever.contains(&pos) {
+            self.reload_events += 1;
+            self.reloaded.insert(pos);
+        }
         light::relight_chunk(&mut chunk);
+        if from_store {
+            // Its blocks are the saved edit; only the light may have gone stale
+            // while the chunk was away, so it is rebuilt above and every section
+            // is queued for a fresh mesh by the normal dirty sweep.
+            chunk.modified = true;
+            chunk.dirty = true;
+            chunk.dirty_sections = u32::MAX;
+        }
         self.world.insert_chunk(chunk);
         for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
             self.world.mark_dirty(pos.0 + dx, pos.1 + dz);
@@ -252,6 +306,11 @@ impl Game {
     }
 
     /// Unload chunks outside the retention radius, returning how many went away.
+    ///
+    /// An edited chunk is not simply dropped: it is serialized into `detached`,
+    /// so a build the player walked away from is still there on return and in
+    /// the next save. Without this, `to_bytes` (which only sees loaded chunks)
+    /// silently forgot every build farther than the retention radius.
     pub fn unload_far(&mut self, center: ChunkPos, radius: i32) -> usize {
         let keep = radius + 2;
         let doomed: Vec<ChunkPos> = self
@@ -267,9 +326,59 @@ impl Game {
             .collect();
         let n = doomed.len();
         for p in doomed {
-            self.world.unload(p);
+            let Some(chunk) = self.world.unload(p) else {
+                continue;
+            };
+            self.unload_events += 1;
+            self.unloaded_ever.insert(p);
+            if chunk.modified {
+                self.detach(p, chunk.to_bytes());
+            }
         }
         n
+    }
+
+    fn detach(&mut self, pos: ChunkPos, blob: Vec<u8>) {
+        if let Some(old) = self.detached.insert(pos, blob) {
+            self.detached_bytes = self.detached_bytes.saturating_sub(old.len());
+        }
+        self.detached_order.retain(|p| *p != pos);
+        self.detached_bytes += self.detached.get(&pos).map(|b| b.len()).unwrap_or(0);
+        self.detached_order.push_back(pos);
+        while self.detached_bytes > DETACHED_BUDGET {
+            let Some(old) = self.detached_order.pop_front() else {
+                break;
+            };
+            if let Some(blob) = self.detached.remove(&old) {
+                self.detached_bytes -= blob.len();
+            }
+        }
+    }
+
+    fn take_detached(&mut self, pos: ChunkPos) -> Option<Vec<u8>> {
+        let blob = self.detached.remove(&pos)?;
+        self.detached_bytes -= blob.len();
+        self.detached_order.retain(|p| *p != pos);
+        Some(blob)
+    }
+
+    pub fn detached_len(&self) -> usize {
+        self.detached.len()
+    }
+
+    pub fn detached_bytes(&self) -> usize {
+        self.detached_bytes
+    }
+
+    /// Distinct chunk coordinates generated again after being unloaded.
+    pub fn reload_count(&self) -> usize {
+        self.reloaded.len()
+    }
+
+    pub fn reloaded_coords(&self) -> Vec<ChunkPos> {
+        let mut out: Vec<ChunkPos> = self.reloaded.iter().copied().collect();
+        out.sort_by_key(|p| (p.0, p.1));
+        out
     }
 
     pub fn update_daylight(&mut self) {
@@ -1087,16 +1196,26 @@ impl Game {
             out.extend_from_slice(&s.damage.to_le_bytes());
         }
         out.push(self.inventory.selected as u8);
-        // Modified chunks only; the rest regenerate from the seed.
+        // Modified chunks only; the rest regenerate from the seed. Edits to
+        // chunks that were unloaded before this save are in `detached` and are
+        // written the same way, so walking away from a build does not delete it.
         let modified: Vec<(&ChunkPos, &Chunk)> =
             self.world.chunks.iter().filter(|(_, c)| c.modified).collect();
-        out.extend_from_slice(&(modified.len() as u32).to_le_bytes());
+        out.extend_from_slice(&((modified.len() + self.detached_order.len()) as u32).to_le_bytes());
         for (pos, chunk) in modified {
             let data = chunk.to_bytes();
             out.extend_from_slice(&pos.0.to_le_bytes());
             out.extend_from_slice(&pos.1.to_le_bytes());
             out.extend_from_slice(&(data.len() as u32).to_le_bytes());
             out.extend_from_slice(&data);
+        }
+        for pos in &self.detached_order {
+            if let Some(data) = self.detached.get(pos) {
+                out.extend_from_slice(&pos.0.to_le_bytes());
+                out.extend_from_slice(&pos.1.to_le_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(data);
+            }
         }
         out
     }
@@ -1745,5 +1864,46 @@ mod tests {
             .find(|e| e.kind == MobKind::Zombie)
             .map(|e| e.health);
         assert!(hp_now.map(|h| h < hp).unwrap_or(true), "zombie did not burn");
+    }
+
+    #[test]
+    fn an_edited_chunk_survives_being_unloaded_and_saved() {
+        let mut g = Game::new(1);
+        let home = ChunkPos(0, 0);
+        g.world.set_block_state(8, 100, 8, b::BRICK_STAIRS, 1);
+        assert!(g.unload_far(ChunkPos(400, 400), 2) > 0);
+        assert!(g.world.chunk(home).is_none(), "chunk should have unloaded");
+        assert_eq!(g.detached_len(), 1, "the edit should be held for the save");
+        let bytes = g.to_bytes();
+        let back = Game::from_bytes(&bytes).expect("save with a detached chunk loads");
+        assert_eq!(back.world.get_block(8, 100, 8), b::BRICK_STAIRS);
+        assert_eq!(back.world.get_state(8, 100, 8), 1);
+    }
+
+    #[test]
+    fn walking_back_to_an_edited_chunk_restores_it_without_a_save() {
+        let mut g = Game::new(1);
+        g.world.set_block_state(3, 90, 5, b::OAK_STAIRS, 2);
+        g.unload_far(ChunkPos(400, 400), 2);
+        assert!(g.world.chunk(ChunkPos(0, 0)).is_none());
+        g.generate_chunk(ChunkPos(0, 0));
+        assert_eq!(g.world.get_block(3, 90, 5), b::OAK_STAIRS);
+        assert_eq!(g.world.get_state(3, 90, 5), 2);
+        assert_eq!(g.detached_len(), 0);
+        assert_eq!(g.reload_count(), 1, "the return should count as a reload");
+        assert_eq!(g.reload_events, 1);
+    }
+
+    #[test]
+    fn the_detached_store_drops_the_oldest_edits_beyond_its_budget() {
+        let mut g = Game::new(1);
+        // The budget is a property of the store, so fill it directly instead of
+        // generating enough terrain to overflow it.
+        let blob = vec![0u8; DETACHED_BUDGET / 3 + 1024];
+        for i in 0..5 {
+            g.detach(ChunkPos(i, 0), blob.clone());
+        }
+        assert!(g.detached_bytes() <= DETACHED_BUDGET);
+        assert!(g.detached_len() <= 2, "oldest entries should be evicted");
     }
 }

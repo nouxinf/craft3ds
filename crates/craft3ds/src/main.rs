@@ -72,6 +72,13 @@ enum ScriptCmd {
     Stalk { frame: u32 },
     Save { frame: u32 },
     Shot { frame: u32 },
+    /// Append a diagnostic line with the streaming counters: loaded chunks,
+    /// unload and reload events, distinct reloaded chunk coordinates, memory and
+    /// fails. Proves an unload/reload sweep by events instead of asserting it.
+    Diag { frame: u32 },
+    /// Dump every distinct chunk coordinate that has been regenerated after an
+    /// unload, one per line, so the reload path is evidenced by coordinates.
+    ReloadLog { frame: u32 },
     Check { frame: u32, x: i32, y: i32, z: i32 },
     /// Place a block with a state byte directly, so a headless run can show a
     /// shape in every orientation instead of aiming at its faces one by one.
@@ -205,6 +212,8 @@ fn load_script() -> Vec<ScriptCmd> {
                 value: t,
             }),
             ("proof", Some(f), _, _) => out.push(ScriptCmd::Proof { frame: f as u32 }),
+            ("diag", Some(f), _, _) => out.push(ScriptCmd::Diag { frame: f as u32 }),
+            ("reloadlog", Some(f), _, _) => out.push(ScriptCmd::ReloadLog { frame: f as u32 }),
             _ => {}
         }
     }
@@ -629,6 +638,19 @@ impl App {
         for i in 0..self.script.len() {
             match self.script[i] {
                 ScriptCmd::Proof { frame } if frame == self.frames => self.write_proof(),
+                ScriptCmd::Diag { frame } if frame == self.frames => {
+                    let line = self.diag_line();
+                    self.proof_append(&line);
+                }
+                ScriptCmd::ReloadLog { frame } if frame == self.frames => {
+                    let coords = self.game.reloaded_coords();
+                    let mut out = String::new();
+                    for p in &coords {
+                        out.push_str(&format!("reload {} {}\n", p.0, p.1));
+                    }
+                    out.push_str(&format!("reload_total {}\n", coords.len()));
+                    self.proof_append(&out);
+                }
                 ScriptCmd::Check { frame, x, y, z } if frame == self.frames => {
                     let id = self.game.world.get_block(x, y, z);
                     self.proof_append(&format!("check {x} {y} {z} {id}\n"));
@@ -849,6 +871,30 @@ impl App {
                 self.game.dirty_save = false;
             }
         }
+    }
+
+    /// The fields that make chunk streaming observable: how many chunks are
+    /// loaded right now, how many unloads and reloads this session has done,
+    /// how many distinct chunk coordinates came back after an unload, and the
+    /// memory the retention store uses.
+    fn diag_line(&self) -> String {
+        let p = self.game.player.body.pos;
+        format!(
+            "diag frame {} pos {:.2} {:.2} {:.2} chunks {} unloads {} reloads {} rlcoords {} detached {} detached_kb {} fails {} linear_kb {} sec_kb {}\n",
+            self.frames,
+            p.x,
+            p.y,
+            p.z,
+            self.game.world.loaded_count(),
+            self.game.unload_events,
+            self.game.reload_events,
+            self.game.reload_count(),
+            self.game.detached_len(),
+            self.game.detached_bytes() / 1024,
+            self.fails_total,
+            unsafe { sys::linearSpaceFree() } / 1024,
+            self.sections.values().map(|b| b.bytes()).sum::<usize>() / 1024,
+        )
     }
 
     fn proof_append(&self, line: &str) {
