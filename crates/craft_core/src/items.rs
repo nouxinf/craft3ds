@@ -62,13 +62,15 @@ pub const GUNPOWDER: u16 = FIRST_ITEM + 50;
 pub const SLIMEBALL: u16 = FIRST_ITEM + 51;
 pub const ENDER_PEARL: u16 = FIRST_ITEM + 52;
 pub const LEATHER: u16 = FIRST_ITEM + 53;
+pub const WATER_BUCKET: u16 = FIRST_ITEM + 54;
+pub const LAVA_BUCKET: u16 = FIRST_ITEM + 55;
 
 // Drops referenced from the block table.
 pub const SAPLING_OAK_ITEM: u16 = b::SAPLING_OAK;
 pub const SAPLING_SPRUCE_ITEM: u16 = b::SAPLING_SPRUCE;
 pub const SAPLING_BIRCH_ITEM: u16 = b::SAPLING_BIRCH;
 
-pub const LAST_ITEM: u16 = LEATHER;
+pub const LAST_ITEM: u16 = LAVA_BUCKET;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ItemKind {
@@ -305,7 +307,13 @@ pub static ITEMS: &[ItemDef] = &[
     food("golden_apple", crate::blocks::ic::GOLDEN_APPLE, 4, 9.6),
     material("wheat", crate::blocks::ic::WHEAT_ITEM),
     material("seeds", crate::blocks::ic::SEEDS),
-    material("bucket", crate::blocks::ic::BUCKET),
+    ItemDef {
+        name: "bucket",
+        icon: crate::blocks::ic::BUCKET,
+        max_stack: 1,
+        kind: ItemKind::Material,
+        fuel: 0,
+    },
     material("bone", crate::blocks::ic::BONE),
     material("string", crate::blocks::ic::STRING),
     material("feather", crate::blocks::ic::FEATHER),
@@ -313,6 +321,20 @@ pub static ITEMS: &[ItemDef] = &[
     material("slimeball", crate::blocks::ic::SLIMEBALL),
     material("ender_pearl", crate::blocks::ic::ENDER_PEARL),
     material("leather", crate::blocks::ic::LEATHER),
+    ItemDef {
+        name: "water_bucket",
+        icon: crate::blocks::ic::WATER_BUCKET,
+        max_stack: 1,
+        kind: ItemKind::Material,
+        fuel: 0,
+    },
+    ItemDef {
+        name: "lava_bucket",
+        icon: crate::blocks::ic::LAVA_BUCKET,
+        max_stack: 1,
+        kind: ItemKind::Material,
+        fuel: 0,
+    },
 ];
 
 pub fn item_def(id: u16) -> Option<&'static ItemDef> {
@@ -944,7 +966,9 @@ mod tests {
         assert_eq!(name_of(DIAMOND), "diamond");
         assert_eq!(name_of(b::STONE), "stone");
         assert_eq!(ITEMS[0].name, "stick");
-        assert_eq!(ITEMS[ITEMS.len() - 1].name, "leather");
+        assert_eq!(ITEMS[ITEMS.len() - 1].name, "lava_bucket");
+        assert_eq!(name_of(WATER_BUCKET), "water_bucket");
+        assert_eq!(name_of(LAVA_BUCKET), "lava_bucket");
     }
 
     #[test]

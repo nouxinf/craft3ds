@@ -518,6 +518,71 @@ pub fn raycast(world: &World, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<
     None
 }
 
+/// Raycast that stops at a liquid instead of passing through it, for filling a
+/// bucket. Solid blocks still win, so a bucket dipped into a lake from the
+/// shore fills from the water surface rather than from the ground behind it.
+pub fn raycast_liquid(world: &World, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<RayHit> {
+    let mut x = floor_i(origin.x);
+    let mut y = floor_i(origin.y);
+    let mut z = floor_i(origin.z);
+    let step_x = if dir.x > 0.0 { 1 } else { -1 };
+    let step_y = if dir.y > 0.0 { 1 } else { -1 };
+    let step_z = if dir.z > 0.0 { 1 } else { -1 };
+    let t_delta_x = (1.0 / dir.x.abs()).min(1e9);
+    let t_delta_y = (1.0 / dir.y.abs()).min(1e9);
+    let t_delta_z = (1.0 / dir.z.abs()).min(1e9);
+    let mut t_max_x = if dir.x > 0.0 {
+        (x as f32 + 1.0 - origin.x) * t_delta_x
+    } else {
+        (origin.x - x as f32) * t_delta_x
+    };
+    let mut t_max_y = if dir.y > 0.0 {
+        (y as f32 + 1.0 - origin.y) * t_delta_y
+    } else {
+        (origin.y - y as f32) * t_delta_y
+    };
+    let mut t_max_z = if dir.z > 0.0 {
+        (z as f32 + 1.0 - origin.z) * t_delta_z
+    } else {
+        (origin.z - z as f32) * t_delta_z
+    };
+    let mut face = (0i32, 0i32, 0i32);
+    let mut t = 0.0f32;
+    while t <= max_dist {
+        let id = world.get_block(x, y, z);
+        if blocks::is_liquid(id) {
+            return Some(RayHit {
+                x,
+                y,
+                z,
+                nx: face.0,
+                ny: face.1,
+                nz: face.2,
+            });
+        }
+        if id != b::AIR && blocks::def(id).solid {
+            return None;
+        }
+        if t_max_x < t_max_y && t_max_x < t_max_z {
+            x += step_x;
+            t = t_max_x;
+            t_max_x += t_delta_x;
+            face = (-step_x, 0, 0);
+        } else if t_max_y < t_max_z {
+            y += step_y;
+            t = t_max_y;
+            t_max_y += t_delta_y;
+            face = (0, -step_y, 0);
+        } else {
+            z += step_z;
+            t = t_max_z;
+            t_max_z += t_delta_z;
+            face = (0, 0, -step_z);
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // Mobs
 // ---------------------------------------------------------------------------

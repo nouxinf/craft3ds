@@ -131,7 +131,7 @@ pub fn build_section(
                         emit_cube(world, target, id, state, wx, wy, wz, lx, ly, lz, daylight)
                     }
                     Shape::Liquid => {
-                        emit_liquid(world, target, id, wx, wy, wz, lx, ly, lz, daylight)
+                        emit_liquid(world, target, id, state, wx, wy, wz, lx, ly, lz, daylight)
                     }
                     Shape::Cross => {
                         emit_cross(world, target, id, wx, wy, wz, lx, ly, lz, daylight)
@@ -484,6 +484,7 @@ fn emit_liquid(
     world: &World,
     out: &mut MeshData,
     id: u16,
+    state: u8,
     wx: i32,
     wy: i32,
     wz: i32,
@@ -496,10 +497,12 @@ fn emit_liquid(
     let def = blocks::def(id);
     let tile = def.tex[0];
     let above = world.get_block(wx, wy + 1, wz);
-    let top: u8 = if blocks::is_liquid(above) && above == id {
+    // A cell under the same liquid has no free surface, and a falling column
+    // fills its block; otherwise the flow level sets the top of the stream.
+    let top: u8 = if (blocks::is_liquid(above) && above == id) || blocks::liquid_falling(state) {
         16
     } else {
-        14
+        blocks::liquid_height(state)
     };
     // Light the surface from the air above it, not from the water itself: sky
     // light does not pass through water, so a pool lit by its own cell was a

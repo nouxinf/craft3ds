@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::blocks::{self, b, Shape};
+use crate::fluids::{self, FluidChange};
 use crate::items::{self, Inventory, ItemKind, Stack, INVENTORY_SLOTS};
 use crate::light;
 use crate::math::{floor_i, v3, Aabb, Vec3};
@@ -16,6 +17,9 @@ use crate::worldgen::WorldGen;
 
 pub const DAY_TICKS: f32 = 24000.0;
 pub const TICK: f32 = 1.0 / 20.0;
+/// Liquid cells advanced per game tick. A broken dam drains over a few seconds
+/// instead of stalling a frame, and a still lake costs nothing at all.
+pub const FLUID_BUDGET: usize = 48;
 
 #[derive(Clone, Debug)]
 pub struct BreakState {
@@ -53,6 +57,8 @@ pub struct Stats {
     pub use_frames: u32,
     pub use_calls: u32,
     pub use_fail: u32,
+    /// Liquid cells whose flow state changed this session.
+    pub fluid_updates: u32,
 }
 
 /// Mid-morning, as a fraction of the 24-hour clock. A fresh world and a resumed
@@ -120,6 +126,11 @@ pub struct Game {
     reloaded: HashSet<ChunkPos>,
     pub unload_events: u32,
     pub reload_events: u32,
+    /// Liquid cells waiting for a flow update, and the membership set that
+    /// keeps the same cell from being queued twice.
+    fluid_queue: VecDeque<(i32, i32, i32)>,
+    fluid_queued: HashSet<(i32, i32, i32)>,
+    fluid_changes: Vec<FluidChange>,
 }
 
 impl Game {
@@ -160,6 +171,9 @@ impl Game {
             reloaded: HashSet::new(),
             unload_events: 0,
             reload_events: 0,
+            fluid_queue: VecDeque::new(),
+            fluid_queued: HashSet::new(),
+            fluid_changes: Vec::new(),
         };
         // Generate the spawn area and find dry land, so the player never starts
         // inside an ocean or falls through unloaded chunks.
@@ -509,6 +523,9 @@ impl Game {
         self.stats.mob_steps += stepped;
         self.despawn_and_spawn(dt);
 
+        // Liquid disturbed earlier flows a bounded number of cells per tick.
+        self.tick_fluids();
+
         // Messages fade.
         for m in self.messages.iter_mut() {
             m.1 -= dt;
@@ -654,6 +671,8 @@ impl Game {
         self.stats.blocks_broken += 1;
         // Light and meshes around the edit.
         self.relight_at(x, y, z);
+        // Removing a block can open a path for a neighbouring liquid.
+        self.schedule_fluids_around(x, y, z);
         if !creative {
             match def.drop {
                 blocks::Drop::Nothing => {}
@@ -709,6 +728,105 @@ impl Game {
         ] {
             if edge {
                 self.world.mark_sections(pos.0 + dx, pos.1 + dz, band);
+            }
+        }
+    }
+
+    /// Queue one cell for a liquid flow update.
+    pub fn schedule_fluid(&mut self, x: i32, y: i32, z: i32) {
+        if y < 0 || y >= CHUNK_H as i32 || !self.world.is_loaded(x, z) {
+            return;
+        }
+        if self.fluid_queued.insert((x, y, z)) {
+            self.fluid_queue.push_back((x, y, z));
+        }
+    }
+
+    /// Queue a cell and the six cells touching it, which is the neighbourhood a
+    /// block edit can change the flow of.
+    pub fn schedule_fluids_around(&mut self, x: i32, y: i32, z: i32) {
+        self.schedule_fluid(x, y, z);
+        for (dx, dy, dz) in [
+            (1, 0, 0),
+            (-1, 0, 0),
+            (0, 1, 0),
+            (0, -1, 0),
+            (0, 0, 1),
+            (0, 0, -1),
+        ] {
+            self.schedule_fluid(x + dx, y + dy, z + dz);
+        }
+    }
+
+    pub fn fluid_queue_len(&self) -> usize {
+        self.fluid_queue.len()
+    }
+
+    /// Apply light and mesh updates for one changed liquid cell.
+    fn fluid_cell_changed(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        relight: bool,
+        relit: &mut Vec<ChunkPos>,
+    ) {
+        let pos = ChunkPos::from_block(x, z);
+        let band = 1u32 << (y as usize / SECTION_H);
+        if relight && !relit.contains(&pos) {
+            if let Some(c) = self.world.chunks.get_mut(&pos) {
+                light::relight_chunk(c);
+            }
+            relit.push(pos);
+        }
+        self.world.mark_sections(pos.0, pos.1, band);
+        let (lx, lz) = (x & 15, z & 15);
+        for (dx, dz, edge) in [
+            (1, 0, lx == 15),
+            (-1, 0, lx == 0),
+            (0, 1, lz == 15),
+            (0, -1, lz == 0),
+        ] {
+            if edge {
+                self.world.mark_sections(pos.0 + dx, pos.1 + dz, band);
+            }
+        }
+    }
+
+    /// Advance up to [`FLUID_BUDGET`] scheduled liquid cells.
+    pub fn tick_fluids(&mut self) {
+        if self.fluid_queue.is_empty() {
+            return;
+        }
+        let mut relit: Vec<ChunkPos> = Vec::new();
+        for _ in 0..FLUID_BUDGET {
+            let Some((x, y, z)) = self.fluid_queue.pop_front() else {
+                break;
+            };
+            self.fluid_queued.remove(&(x, y, z));
+            if !self.world.is_loaded(x, z) {
+                continue;
+            }
+            self.fluid_changes.clear();
+            if !fluids::update(&mut self.world, x, y, z, &mut self.fluid_changes) {
+                continue;
+            }
+            self.stats.fluid_updates += 1;
+            self.dirty_save = true;
+            for i in 0..self.fluid_changes.len() {
+                let c = self.fluid_changes[i];
+                self.fluid_cell_changed(c.x, c.y, c.z, c.relight, &mut relit);
+                self.schedule_fluid(c.x, c.y, c.z);
+                for (dx, dy, dz) in [
+                    (1, 0, 0),
+                    (-1, 0, 0),
+                    (0, 1, 0),
+                    (0, -1, 0),
+                    (0, 0, 1),
+                    (0, 0, -1),
+                ] {
+                    self.schedule_fluid(c.x + dx, c.y + dy, c.z + dz);
+                }
             }
         }
     }
@@ -913,6 +1031,7 @@ impl Game {
             self.last_placed = Some((x, y, z, block));
             self.stats.blocks_placed += 1;
             self.relight_at(x, y, z);
+            self.schedule_fluids_around(x, y, z);
             self.dirty_save = true;
             true
         } else {
@@ -938,6 +1057,13 @@ impl Game {
         if held.is_empty() {
             self.stats.use_fail += 1;
             return false;
+        }
+        // Buckets act on a whole liquid source rather than placing a block.
+        if matches!(
+            held.item,
+            items::BUCKET | items::WATER_BUCKET | items::LAVA_BUCKET
+        ) {
+            return self.use_bucket(held.item);
         }
         // Eating.
         if let Some((hunger, sat)) = items::is_food(held.item) {
@@ -992,6 +1118,63 @@ impl Game {
             }
         }
         self.dirty_save = true;
+    }
+
+    /// Fill an empty bucket from a liquid source, or pour a filled one out.
+    fn use_bucket(&mut self, item: u16) -> bool {
+        let eye = self.player.eye();
+        let dir = self.player.look_dir();
+        if item == items::BUCKET {
+            let Some(hit) = sim::raycast_liquid(&self.world, eye, dir, 5.0) else {
+                self.stats.use_fail += 1;
+                return false;
+            };
+            let id = self.world.get_block(hit.x, hit.y, hit.z);
+            let state = self.world.get_state(hit.x, hit.y, hit.z);
+            if !fluids::is_source(id, state) {
+                self.message("Only a still source can be picked up");
+                self.stats.use_fail += 1;
+                return false;
+            }
+            self.world.set_block(hit.x, hit.y, hit.z, b::AIR);
+            self.relight_at(hit.x, hit.y, hit.z);
+            self.schedule_fluids_around(hit.x, hit.y, hit.z);
+            let filled = if id == b::WATER {
+                items::WATER_BUCKET
+            } else {
+                items::LAVA_BUCKET
+            };
+            self.inventory.held_mut().item = filled;
+            self.dirty_save = true;
+            true
+        } else {
+            let Some(hit) = sim::raycast(&self.world, eye, dir, 5.0) else {
+                self.stats.use_fail += 1;
+                return false;
+            };
+            let (x, y, z) = self.placement_cell(hit);
+            let target = self.world.get_block(x, y, z);
+            if !blocks::is_replaceable(target) || blocks::is_liquid(target) {
+                self.stats.use_fail += 1;
+                return false;
+            }
+            let liquid = if item == items::WATER_BUCKET {
+                b::WATER
+            } else {
+                b::LAVA
+            };
+            if !self.place_block_state(x, y, z, liquid, 0) {
+                self.stats.use_fail += 1;
+                return false;
+            }
+            // Creative keeps the filled bucket; survival trades it for an empty
+            // one, like the real item.
+            if self.player.mode != GameMode::Creative {
+                self.inventory.held_mut().item = items::BUCKET;
+            }
+            self.schedule_fluids_around(x, y, z);
+            true
+        }
     }
 
     /// Left trigger / touch attack on a mob in front of the player. Returns
@@ -1905,5 +2088,82 @@ mod tests {
         }
         assert!(g.detached_bytes() <= DETACHED_BUDGET);
         assert!(g.detached_len() <= 2, "oldest entries should be evicted");
+    }
+
+    fn flat_ground(g: &mut Game) {
+        g.world.chunks.clear();
+        let mut c = Chunk::new(0, 0);
+        for z in 0..16 {
+            for x in 0..16 {
+                for y in 0..10 {
+                    c.set(x, y, z, b::STONE);
+                }
+            }
+        }
+        c.recalc_height();
+        g.world.insert_chunk(c);
+    }
+
+    #[test]
+    fn a_liquid_source_spreads_over_the_next_ticks() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        g.world.set_block(8, 10, 8, b::WATER);
+        g.schedule_fluids_around(8, 10, 8);
+        for _ in 0..64 {
+            g.tick_fluids();
+        }
+        assert_eq!(g.world.get_block(15, 10, 8), b::WATER);
+        assert_eq!(
+            blocks::liquid_level(g.world.get_state(15, 10, 8)),
+            7,
+            "the far end of the stream should be level 7"
+        );
+        assert!(g.stats.fluid_updates > 0, "flow never ran");
+    }
+
+    #[test]
+    fn a_flow_level_survives_a_save() {
+        let mut g = Game::new(9);
+        let mut c = Chunk::new(0, 0);
+        c.recalc_height();
+        g.world.insert_chunk(c);
+        let state = blocks::liquid_state(5, false);
+        assert!(g.world.set_block_state(3, 20, 3, b::WATER, state));
+        let loaded = Game::from_bytes(&g.to_bytes()).expect("load");
+        assert_eq!(loaded.world.get_block(3, 20, 3), b::WATER);
+        assert_eq!(loaded.world.get_state(3, 20, 3), state);
+    }
+
+    #[test]
+    fn a_bucket_fills_from_a_source_and_pours_it_back() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        g.world.set_block(8, 10, 8, b::WATER);
+        g.player.body.pos = v3(8.5, 12.0, 8.5);
+        g.player.body.vel = Vec3::ZERO;
+        g.player.yaw = 0.0;
+        g.player.pitch = -1.55;
+        g.inventory.slots[0] = Stack::new(items::BUCKET, 1);
+        g.inventory.selected = 0;
+
+        assert!(g.use_held(), "the bucket did not fill");
+        assert_eq!(g.inventory.held().item, items::WATER_BUCKET);
+        assert_eq!(g.world.get_block(8, 10, 8), b::AIR);
+
+        // Pouring puts a source back where the floor is, and creative keeps the
+        // filled bucket so a builder can keep painting water.
+        assert!(g.use_held(), "the bucket did not pour");
+        assert_eq!(g.world.get_block(8, 10, 8), b::WATER);
+        assert_eq!(g.inventory.held().item, items::WATER_BUCKET);
+
+        // Survival trades the filled bucket for the empty one.
+        g.player.mode = GameMode::Survival;
+        g.player.body.pos = v3(10.5, 12.0, 8.5);
+        g.player.pitch = -1.55;
+        g.inventory.slots[0] = Stack::new(items::WATER_BUCKET, 1);
+        assert!(g.use_held(), "survival pour failed");
+        assert_eq!(g.world.get_block(10, 10, 8), b::WATER);
+        assert_eq!(g.inventory.held().item, items::BUCKET);
     }
 }

@@ -228,6 +228,8 @@ itemtiles! {
     SLIMEBALL => "item_slimeball",
     ENDER_PEARL => "item_ender_pearl",
     LEATHER => "item_leather",
+    WATER_BUCKET => "item_water_bucket",
+    LAVA_BUCKET => "item_lava_bucket",
 }
 
 /// A cuboid in sixteenths of a block, used for collision and for rendering
@@ -284,6 +286,11 @@ pub enum Shape {
 pub const STATE_DIR_MASK: u8 = 0b11;
 pub const STATE_FLIP: u8 = 0b0100;
 pub const STATE_WALL: u8 = 0b1000;
+// Liquids store their flow level in bits 4..6 and a falling flag in bit 7.
+// Level 0 is a source; 1..=7 are flowing water, 1..=3 flowing lava.
+pub const STATE_LEVEL_SHIFT: u8 = 4;
+pub const STATE_LEVEL_MASK: u8 = 0b0111_0000;
+pub const STATE_FALLING: u8 = 0b1000_0000;
 
 /// Horizontal normals for the four direction codes.
 pub const DIR_NORMALS: [[i32; 3]; 4] = [[1, 0, 0], [0, 0, 1], [-1, 0, 0], [0, 0, -1]];
@@ -292,6 +299,33 @@ pub const fn make_state(dir: u8, flip: bool, wall: bool) -> u8 {
     (dir & STATE_DIR_MASK)
         | if flip { STATE_FLIP } else { 0 }
         | if wall { STATE_WALL } else { 0 }
+}
+
+/// State byte for a liquid at `level` (0 = source) that is or is not falling.
+pub const fn liquid_state(level: u8, falling: bool) -> u8 {
+    ((level & 7) << STATE_LEVEL_SHIFT) | if falling { STATE_FALLING } else { 0 }
+}
+
+#[inline]
+pub fn liquid_level(state: u8) -> u8 {
+    (state & STATE_LEVEL_MASK) >> STATE_LEVEL_SHIFT
+}
+
+#[inline]
+pub fn liquid_falling(state: u8) -> bool {
+    state & STATE_FALLING != 0
+}
+
+/// Top surface of a liquid in sixteenths of a block.
+///
+/// Beta 1.8 draws a source one ninth below the block top and each flowing step
+/// a ninth lower, so a stream visibly steps down towards the sea.
+pub fn liquid_height(state: u8) -> u8 {
+    if liquid_falling(state) {
+        return 16;
+    }
+    let h = 16.0 * (1.0 - (liquid_level(state) as f32 + 1.0) / 9.0);
+    (h.round() as u8).clamp(1, 16)
 }
 
 const FULL: &[UBox] = &[ub([0, 0, 0], [16, 16, 16])];

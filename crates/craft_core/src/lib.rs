@@ -13,6 +13,7 @@
 
 pub mod blocks;
 pub mod cache;
+pub mod fluids;
 pub mod game;
 pub mod items;
 pub mod light;
