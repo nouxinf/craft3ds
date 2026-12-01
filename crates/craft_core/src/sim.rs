@@ -116,6 +116,9 @@ pub fn move_body(world: &World, body: &mut Body, dt: f32) {
     }
 }
 
+/// How far a body can rise to walk over a slab or the low half of a stair.
+const STEP_HEIGHT: f32 = 0.55;
+
 fn move_axis(world: &World, body: &mut Body, amount: f32, axis: usize) {
     if amount == 0.0 {
         return;
@@ -150,6 +153,33 @@ fn move_axis(world: &World, body: &mut Body, amount: f32, axis: usize) {
         }
     }
     body.pos = offset(start, lo);
+
+    // A grounded body steps over a low edge instead of stopping dead against
+    // it. The first try is at the raised height; it only wins if it gets the
+    // body further than the floor-level slide did, so a full block is still a
+    // wall (its top is above the raised feet).
+    if axis != 1 && amount != 0.0 && body.on_ground && lo.abs() < amount.abs() * 0.999 {
+        let raised = v3(start.x, start.y + STEP_HEIGHT, start.z);
+        if !collides(world, Aabb::entity(raised, body.width, body.height)) {
+            let mut step_lo = 0.0f32;
+            let mut step_hi = amount;
+            for _ in 0..12 {
+                let mid = (step_lo + step_hi) * 0.5;
+                let p = offset(raised, mid);
+                if collides(world, Aabb::entity(p, body.width, body.height)) {
+                    step_hi = mid;
+                } else {
+                    step_lo = mid;
+                }
+            }
+            if step_lo.abs() > lo.abs() + 0.01 {
+                body.pos = offset(raised, step_lo);
+                // Let the vertical pass settle the feet onto the step.
+                body.on_ground = false;
+                return;
+            }
+        }
+    }
 
     match axis {
         1 => {
@@ -967,6 +997,39 @@ mod tests {
         assert!(
             (body.pos.y - 10.5).abs() < 0.2,
             "rested at {} instead of 10.5",
+            body.pos.y
+        );
+    }
+
+    #[test]
+    fn a_grounded_body_steps_onto_a_stair() {
+        let mut w = World::new(1);
+        let mut c = Chunk::new(0, 0);
+        for z in 0..16 {
+            for x in 0..16 {
+                for y in 0..=10 {
+                    c.set(x, y, z, b::STONE);
+                }
+            }
+        }
+        c.set(10, 11, 8, b::OAK_STAIRS);
+        c.recalc_height();
+        w.insert_chunk(c);
+        let mut body = Body::new(v3(8.0, 11.0, 8.5), 0.6, 1.8);
+        body.on_ground = true;
+        for _ in 0..15 {
+            body.vel.x = 4.0;
+            body.vel.y -= GRAVITY * 0.05;
+            move_body(&w, &mut body, 0.05);
+        }
+        assert!(
+            body.pos.x > 10.0,
+            "stair blocked the body at x={}",
+            body.pos.x
+        );
+        assert!(
+            body.pos.y > 11.2,
+            "body did not rise onto the stair, y={}",
             body.pos.y
         );
     }
