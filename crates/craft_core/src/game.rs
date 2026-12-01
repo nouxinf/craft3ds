@@ -149,6 +149,13 @@ pub struct Minecart {
     pub speed: f32,
 }
 
+/// A boat floats on the surface of a water block and carries the player.
+#[derive(Clone, Debug)]
+pub struct Boat {
+    pub pos: Vec3,
+    pub yaw: f32,
+}
+
 pub struct Game {
     pub world: World,
     pub gen: WorldGen,
@@ -209,6 +216,9 @@ pub struct Game {
     pub minecarts: Vec<Minecart>,
     /// Index into `minecarts` while the player is riding one.
     pub riding: Option<usize>,
+    pub boats: Vec<Boat>,
+    /// Index into `boats` while the player is riding one.
+    pub riding_boat: Option<usize>,
     /// Lit TNT and the seconds left on its fuse.
     tnt_fuses: HashMap<(i32, i32, i32), f32>,
     /// Set by using a block; the platform layer drains it and opens the screen.
@@ -260,6 +270,8 @@ impl Game {
             furnaces: HashMap::new(),
             minecarts: Vec::new(),
             riding: None,
+            boats: Vec::new(),
+            riding_boat: None,
             tnt_fuses: HashMap::new(),
             open_ui: None,
         };
@@ -528,7 +540,9 @@ impl Game {
         }
 
         if !self.player.dead {
-            if self.riding.is_some() {
+            if self.riding_boat.is_some() {
+                self.tick_boat(input);
+            } else if self.riding.is_some() {
                 self.tick_ride(input);
             } else {
                 self.player.tick_move(
@@ -1844,10 +1858,20 @@ impl Game {
             self.dismount_cart();
             return true;
         }
+        if self.riding_boat.is_some() {
+            self.dismount_boat();
+            return true;
+        }
         if held.item == items::MINECART {
             return self.use_minecart();
         }
+        if held.item == items::BOAT {
+            return self.use_boat();
+        }
         if !self.player.sneaking && self.mount_nearby_cart() {
+            return true;
+        }
+        if !self.player.sneaking && self.mount_nearby_boat() {
             return true;
         }
         // A door, chest, furnace or crafting table answers a use press even
@@ -2176,6 +2200,170 @@ impl Game {
         } else {
             self.minecarts[i].speed = 0.0;
             self.player.body.pos = self.minecarts[i].pos;
+        }
+        self.player.body.vel = Vec3::ZERO;
+        self.player.body.on_ground = true;
+    }
+
+    fn boat_at(&self, x: i32, y: i32, z: i32) -> bool {
+        self.boats.iter().any(|b| {
+            (b.pos.x - (x as f32 + 0.5)).abs() < 0.7
+                && (b.pos.z - (z as f32 + 0.5)).abs() < 0.7
+                && (b.pos.y - (y as f32 + 0.9)).abs() < 0.8
+        })
+    }
+
+    fn look_boat(&self) -> Option<usize> {
+        let eye = self.player.eye();
+        let dir = self.player.look_dir();
+        let mut best: Option<(f32, usize)> = None;
+        for (i, boat) in self.boats.iter().enumerate() {
+            let to = v3(boat.pos.x, boat.pos.y + 0.2, boat.pos.z).sub(eye);
+            let d = to.len();
+            if d > 3.0 || d < 0.01 || to.normalized().dot(dir) < 0.92 {
+                continue;
+            }
+            if best.map_or(true, |(bd, _)| d < bd) {
+                best = Some((d, i));
+            }
+        }
+        best.map(|(_, i)| i)
+    }
+
+    fn mount_nearby_boat(&mut self) -> bool {
+        if self.riding_boat.is_some() || self.riding.is_some() {
+            return false;
+        }
+        let Some(i) = self.look_boat() else {
+            return false;
+        };
+        if i >= self.boats.len() {
+            return false;
+        }
+        let p = self.boats[i].pos;
+        self.riding_boat = Some(i);
+        self.player.body.pos = p;
+        self.player.body.vel = Vec3::ZERO;
+        self.player.body.on_ground = true;
+        self.message("Riding a boat");
+        true
+    }
+
+    fn use_boat(&mut self) -> bool {
+        let eye = self.player.eye();
+        let dir = self.player.look_dir();
+        if let Some(hit) = sim::raycast_liquid(&self.world, eye, dir, 5.0) {
+            if self.world.get_block(hit.x, hit.y, hit.z) == b::WATER
+                && !self.boat_at(hit.x, hit.y, hit.z)
+            {
+                self.boats.push(Boat {
+                    pos: v3(hit.x as f32 + 0.5, hit.y as f32 + 0.9, hit.z as f32 + 0.5),
+                    yaw: self.player.yaw,
+                });
+                if self.player.mode != GameMode::Creative {
+                    self.consume_held();
+                }
+                self.message("Boat placed");
+                self.dirty_save = true;
+                return true;
+            }
+        }
+        if self.mount_nearby_boat() {
+            return true;
+        }
+        self.message("Put a boat on water");
+        self.stats.use_fail += 1;
+        false
+    }
+
+    fn dismount_boat(&mut self) {
+        let Some(i) = self.riding_boat.take() else {
+            return;
+        };
+        if i >= self.boats.len() {
+            return;
+        }
+        let p = self.boats[i].pos;
+        let y = p.y.floor() as i32;
+        let mut dest = p;
+        for (dx, dz) in [(1.2f32, 0.0f32), (-1.2, 0.0), (0.0, 1.2), (0.0, -1.2)] {
+            let x = p.x + dx;
+            let z = p.z + dz;
+            let bx = x.floor() as i32;
+            let bz = z.floor() as i32;
+            let foot = self.world.get_block(bx, y, bz);
+            let head = self.world.get_block(bx, y + 1, bz);
+            if !blocks::def(foot).solid && !blocks::def(head).solid {
+                dest = v3(x, y as f32, z);
+                break;
+            }
+        }
+        self.player.body.pos = dest;
+        self.player.body.vel = Vec3::ZERO;
+        self.message("Stepped off");
+    }
+
+    fn water_surface_at(&self, x: i32, y: i32, z: i32) -> Option<i32> {
+        for dy in [0, -1, 1] {
+            if self.world.get_block(x, y + dy, z) == b::WATER {
+                return Some(y + dy);
+            }
+        }
+        None
+    }
+
+    /// One tick of a ridden boat. It only moves while its own cell is water,
+    /// and the surface it sits on is looked up every tick so a drained lake
+    /// leaves the boat on the bed instead of walking on air.
+    fn tick_boat(&mut self, input: &Input) {
+        let Some(i) = self.riding_boat else {
+            return;
+        };
+        if i >= self.boats.len() {
+            self.riding_boat = None;
+            return;
+        }
+        if input.sneak {
+            self.dismount_boat();
+            return;
+        }
+        let pos = self.boats[i].pos;
+        let bx = pos.x.floor() as i32;
+        let by = pos.y.floor() as i32;
+        let bz = pos.z.floor() as i32;
+        let yaw = self.player.yaw;
+        if let Some(wy) = self.water_surface_at(bx, by, bz) {
+            let step = 3.5 * TICK;
+            let dx = (crate::math::cos(yaw) * input.forward
+                - crate::math::sin(yaw) * input.strafe)
+                * step;
+            let dz = (crate::math::sin(yaw) * input.forward
+                + crate::math::cos(yaw) * input.strafe)
+                * step;
+            let mut nx = pos.x;
+            let mut nz = pos.z;
+            let mut ny = wy as f32 + 0.9;
+            if let Some(w) = self.water_surface_at(
+                (pos.x + dx).floor() as i32,
+                by,
+                pos.z.floor() as i32,
+            ) {
+                nx = pos.x + dx;
+                ny = w as f32 + 0.9;
+            }
+            if let Some(w) = self.water_surface_at(
+                nx.floor() as i32,
+                by,
+                (pos.z + dz).floor() as i32,
+            ) {
+                nz = pos.z + dz;
+                ny = w as f32 + 0.9;
+            }
+            self.boats[i].pos = v3(nx, ny, nz);
+            self.boats[i].yaw = yaw;
+            self.player.body.pos = v3(nx, ny, nz);
+        } else {
+            self.player.body.pos = pos;
         }
         self.player.body.vel = Vec3::ZERO;
         self.player.body.on_ground = true;
@@ -3477,5 +3665,40 @@ mod tests {
         input.sneak = true;
         g.tick(&input);
         assert!(g.riding.is_none());
+    }
+
+    #[test]
+    fn a_boat_floats_on_water_and_can_be_ridden() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        for x in 4..=12 {
+            for z in 7..=9 {
+                g.world.set_block(x, 10, z, b::WATER);
+            }
+        }
+        g.player.mode = GameMode::Creative;
+        g.player.body.pos = v3(8.5, 11.0, 8.5);
+        g.player.yaw = 0.0;
+        g.player.pitch = -1.2;
+        g.inventory.slots[0] = Stack::new(items::BOAT, 1);
+        g.inventory.selected = 0;
+        assert!(g.use_held(), "using a boat on water failed");
+        assert_eq!(g.boats.len(), 1);
+        assert!(g.boats[0].pos.y > 10.5, "boat did not settle on the surface");
+        g.riding_boat = Some(0);
+        let start = g.boats[0].pos.x;
+        let mut input = Input::default();
+        input.forward = 1.0;
+        for _ in 0..20 {
+            g.tick(&input);
+        }
+        assert!(g.boats[0].pos.x > start + 0.5, "boat did not move");
+        assert!(
+            (g.player.body.pos.x - g.boats[0].pos.x).abs() < 0.01,
+            "player left the boat"
+        );
+        input.sneak = true;
+        g.tick(&input);
+        assert!(g.riding_boat.is_none());
     }
 }

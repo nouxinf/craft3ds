@@ -322,6 +322,7 @@ static MATERIAL_ITEMS: &[u16] = &[
     items::LEATHER,
     items::WHEAT_ITEM,
     items::MINECART,
+    items::BOAT,
 ];
 
 fn creative_len(tab: usize) -> usize {
@@ -2069,6 +2070,22 @@ impl App {
                 [p.x - 0.48, p.y + 0.32, p.z - 0.38],
                 [p.x + 0.48, p.y + 0.58, p.z + 0.38],
                 [135, 135, 142, 255],
+            );
+        }
+        // Boats: a low wooden hull with a lighter rim.
+        for boat in &self.game.boats {
+            let p = boat.pos;
+            push_box_verts(
+                &mut verts,
+                [p.x - 0.45, p.y - 0.28, p.z - 0.28],
+                [p.x + 0.45, p.y - 0.02, p.z + 0.28],
+                [115, 80, 45, 255],
+            );
+            push_box_verts(
+                &mut verts,
+                [p.x - 0.5, p.y - 0.02, p.z - 0.32],
+                [p.x + 0.5, p.y + 0.12, p.z + 0.32],
+                [165, 120, 75, 255],
             );
         }
         self.gfx.draw_terrain_verts(&verts, [0.0, 0.0, 0.0], false);

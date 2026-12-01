@@ -231,6 +231,7 @@ itemtiles! {
     WATER_BUCKET => "item_water_bucket",
     LAVA_BUCKET => "item_lava_bucket",
     MINECART => "item_minecart",
+    BOAT => "item_boat",
 }
 
 /// A cuboid in sixteenths of a block, used for collision and for rendering
