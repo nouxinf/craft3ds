@@ -21,6 +21,56 @@ pub const TICK: f32 = 1.0 / 20.0;
 /// instead of stalling a frame, and a still lake costs nothing at all.
 pub const FLUID_BUDGET: usize = 48;
 
+pub const CHEST_SLOTS: usize = 27;
+/// Seconds one item takes to smelt, matching Beta 1.8's ten-second cook.
+const SMELT_SECONDS: f32 = 10.0;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Furnace {
+    pub input: Stack,
+    pub fuel: Stack,
+    pub output: Stack,
+    /// Seconds of burn left in the current fuel item.
+    pub burn: f32,
+    pub burn_max: f32,
+    /// Seconds of cooking progress towards one smelt.
+    pub cook: f32,
+}
+
+impl Furnace {
+    fn can_smelt(&self) -> bool {
+        if self.input.is_empty() {
+            return false;
+        }
+        let Some(out) = items::smelt(self.input.item) else {
+            return false;
+        };
+        self.output.is_empty()
+            || (self.output.item == out && self.output.count < items::max_stack(out))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ContainerKind {
+    Chest,
+    Furnace,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ContainerRef {
+    pub kind: ContainerKind,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+/// A screen the platform layer should open after an interaction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OpenUi {
+    Crafting,
+    Container(ContainerRef),
+}
+
 #[derive(Clone, Debug)]
 pub struct BreakState {
     pub x: i32,
@@ -131,6 +181,12 @@ pub struct Game {
     fluid_queue: VecDeque<(i32, i32, i32)>,
     fluid_queued: HashSet<(i32, i32, i32)>,
     fluid_changes: Vec<FluidChange>,
+    /// Chest contents keyed by block position. A chest gets an entry when it is
+    /// first opened, so a placed-and-never-touched chest costs nothing.
+    pub chests: HashMap<(i32, i32, i32), Box<[Stack; CHEST_SLOTS]>>,
+    pub furnaces: HashMap<(i32, i32, i32), Furnace>,
+    /// Set by using a block; the platform layer drains it and opens the screen.
+    open_ui: Option<OpenUi>,
 }
 
 impl Game {
@@ -174,6 +230,9 @@ impl Game {
             fluid_queue: VecDeque::new(),
             fluid_queued: HashSet::new(),
             fluid_changes: Vec::new(),
+            chests: HashMap::new(),
+            furnaces: HashMap::new(),
+            open_ui: None,
         };
         // Generate the spawn area and find dry land, so the player never starts
         // inside an ocean or falls through unloaded chunks.
@@ -525,6 +584,7 @@ impl Game {
 
         // Liquid disturbed earlier flows a bounded number of cells per tick.
         self.tick_fluids();
+        self.tick_furnaces(dt);
 
         // Messages fade.
         for m in self.messages.iter_mut() {
@@ -666,7 +726,22 @@ impl Game {
         }
         let held = self.inventory.held();
         let creative = self.player.mode == GameMode::Creative;
+        let old_state = self.world.get_state(x, y, z);
         self.world.set_block(x, y, z, b::AIR);
+        self.drop_container(x, y, z, block);
+        // A two-block door breaks as one piece.
+        if matches!(block, b::DOOR_WOOD | b::DOOR_IRON) {
+            let other_y = if old_state & blocks::DOOR_UPPER != 0 {
+                y - 1
+            } else {
+                y + 1
+            };
+            if self.world.get_block(x, other_y, z) == block {
+                self.world.set_block(x, other_y, z, b::AIR);
+                self.relight_at(x, other_y, z);
+                self.schedule_fluids_around(x, other_y, z);
+            }
+        }
         self.last_broken = Some((x, y, z, block));
         self.stats.blocks_broken += 1;
         // Light and meshes around the edit.
@@ -730,6 +805,361 @@ impl Game {
                 self.world.mark_sections(pos.0 + dx, pos.1 + dz, band);
             }
         }
+    }
+
+    /// Advance every furnace in a loaded chunk. Burn time and cook progress
+    /// are real seconds, so a fuel item's tick value from `items` is divided by
+    /// twenty here.
+    fn tick_furnaces(&mut self, dt: f32) {
+        let mut toggled: Vec<((i32, i32, i32), bool)> = Vec::new();
+        for (&pos, f) in self.furnaces.iter_mut() {
+            if !self.world.is_loaded(pos.0, pos.2) {
+                continue;
+            }
+            let was_lit = f.burn > 0.0;
+            if f.burn > 0.0 {
+                f.burn = (f.burn - dt).max(0.0);
+            }
+            let can = f.can_smelt();
+            if f.burn <= 0.0 && can && f.fuel.count > 0 {
+                let ticks = items::is_fuel(f.fuel.item);
+                if ticks > 0 {
+                    f.burn = ticks as f32 / 20.0;
+                    f.burn_max = f.burn;
+                    f.fuel.count -= 1;
+                    if f.fuel.count == 0 {
+                        f.fuel = Stack::EMPTY;
+                    }
+                }
+            }
+            if f.burn > 0.0 && f.can_smelt() {
+                f.cook += dt;
+                if f.cook >= SMELT_SECONDS {
+                    f.cook = 0.0;
+                    if let Some(out) = items::smelt(f.input.item) {
+                        if f.output.is_empty() {
+                            f.output = Stack::new(out, 1);
+                        } else {
+                            f.output.count += 1;
+                        }
+                        f.input.count -= 1;
+                        if f.input.count == 0 {
+                            f.input = Stack::EMPTY;
+                        }
+                    }
+                }
+            } else {
+                f.cook = (f.cook - dt * 2.0).max(0.0);
+            }
+            let lit = f.burn > 0.0;
+            if lit != was_lit {
+                toggled.push((pos, lit));
+            }
+        }
+        for (pos, lit) in toggled {
+            let here = self.world.get_block(pos.0, pos.1, pos.2);
+            if here == b::FURNACE || here == b::FURNACE_LIT {
+                let want = if lit { b::FURNACE_LIT } else { b::FURNACE };
+                if self.world.set_block(pos.0, pos.1, pos.2, want) {
+                    self.relight_at(pos.0, pos.1, pos.2);
+                }
+            }
+        }
+    }
+
+    /// The screen an interaction asked for, if any. Draining it clears it so a
+    /// screen cannot reopen every frame.
+    pub fn take_open_ui(&mut self) -> Option<OpenUi> {
+        self.open_ui.take()
+    }
+
+    fn open_container(&mut self, c: ContainerRef) {
+        match c.kind {
+            ContainerKind::Chest => {
+                self.chests
+                    .entry((c.x, c.y, c.z))
+                    .or_insert_with(|| Box::new([Stack::EMPTY; CHEST_SLOTS]));
+            }
+            ContainerKind::Furnace => {
+                self.furnaces.entry((c.x, c.y, c.z)).or_default();
+            }
+        }
+        self.open_ui = Some(OpenUi::Container(c));
+    }
+
+    pub fn container_name(&self, c: ContainerRef) -> &'static str {
+        match c.kind {
+            ContainerKind::Chest => "CHEST",
+            ContainerKind::Furnace => "FURNACE",
+        }
+    }
+
+    /// Slots shown by a container screen: 27 for a chest, input/fuel/output for
+    /// a furnace.
+    pub fn container_slots(&self, c: ContainerRef) -> usize {
+        match c.kind {
+            ContainerKind::Chest => CHEST_SLOTS,
+            ContainerKind::Furnace => 3,
+        }
+    }
+
+    pub fn container_slot(&self, c: ContainerRef, index: usize) -> Stack {
+        match c.kind {
+            ContainerKind::Chest => self
+                .chests
+                .get(&(c.x, c.y, c.z))
+                .and_then(|s| s.get(index).copied())
+                .unwrap_or(Stack::EMPTY),
+            ContainerKind::Furnace => {
+                let Some(f) = self.furnaces.get(&(c.x, c.y, c.z)) else {
+                    return Stack::EMPTY;
+                };
+                match index {
+                    0 => f.input,
+                    1 => f.fuel,
+                    2 => f.output,
+                    _ => Stack::EMPTY,
+                }
+            }
+        }
+    }
+
+    /// Move a whole container slot into the player's inventory. Returns whether
+    /// anything moved.
+    pub fn container_take(&mut self, c: ContainerRef, index: usize) -> bool {
+        let mut stack = match c.kind {
+            ContainerKind::Chest => self
+                .chests
+                .get_mut(&(c.x, c.y, c.z))
+                .and_then(|s| s.get_mut(index))
+                .map(|s| std::mem::replace(s, Stack::EMPTY))
+                .unwrap_or(Stack::EMPTY),
+            ContainerKind::Furnace => {
+                let Some(f) = self.furnaces.get_mut(&(c.x, c.y, c.z)) else {
+                    return false;
+                };
+                let slot = match index {
+                    0 => &mut f.input,
+                    1 => &mut f.fuel,
+                    2 => &mut f.output,
+                    _ => return false,
+                };
+                std::mem::replace(slot, Stack::EMPTY)
+            }
+        };
+        if stack.is_empty() {
+            return false;
+        }
+        let original = stack.count;
+        let left = self.inventory.add(stack);
+        if left != 0 {
+            stack.count = left;
+            // The inventory was full: put the rest back rather than deleting it.
+            match c.kind {
+                ContainerKind::Chest => {
+                    if let Some(slots) = self.chests.get_mut(&(c.x, c.y, c.z)) {
+                        slots[index] = stack;
+                    }
+                }
+                ContainerKind::Furnace => {
+                    if let Some(f) = self.furnaces.get_mut(&(c.x, c.y, c.z)) {
+                        match index {
+                            0 => f.input = stack,
+                            1 => f.fuel = stack,
+                            _ => f.output = stack,
+                        }
+                    }
+                }
+            }
+        }
+        self.dirty_save = true;
+        left < original
+    }
+
+    /// Put the held hotbar stack into a container. A chest takes anything; a
+    /// furnace routes smeltables to the input and fuel to the fuel slot.
+    pub fn container_put_held(&mut self, c: ContainerRef) -> bool {
+        let mut held = self.inventory.held();
+        if held.is_empty() {
+            return false;
+        }
+        let moved = match c.kind {
+            ContainerKind::Chest => {
+                let Some(slots) = self.chests.get_mut(&(c.x, c.y, c.z)) else {
+                    return false;
+                };
+                let mut moved = false;
+                for slot in slots.iter_mut() {
+                    if slot.item == held.item && slot.room() > 0 {
+                        let n = slot.room().min(held.count);
+                        slot.count += n;
+                        held.count -= n;
+                        moved |= n > 0;
+                    }
+                    if held.count == 0 {
+                        break;
+                    }
+                }
+                if held.count > 0 {
+                    for slot in slots.iter_mut() {
+                        if slot.is_empty() {
+                            *slot = held;
+                            held = Stack::EMPTY;
+                            moved = true;
+                            break;
+                        }
+                    }
+                }
+                moved
+            }
+            ContainerKind::Furnace => {
+                let target = if items::smelt(held.item).is_some() { 0 } else { 1 };
+                if target == 1 && items::is_fuel(held.item) == 0 {
+                    false
+                } else if let Some(f) = self.furnaces.get_mut(&(c.x, c.y, c.z)) {
+                    let slot = if target == 0 { &mut f.input } else { &mut f.fuel };
+                    if slot.is_empty() {
+                        *slot = held;
+                        held = Stack::EMPTY;
+                        true
+                    } else if slot.item == held.item && slot.room() > 0 {
+                        let n = slot.room().min(held.count);
+                        slot.count += n;
+                        held.count -= n;
+                        n > 0
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+        };
+        if moved {
+            self.inventory.slots[self.inventory.selected] = held;
+            self.dirty_save = true;
+        }
+        moved
+    }
+
+    fn look_hit(&self) -> Option<RayHit> {
+        sim::raycast(&self.world, self.player.eye(), self.player.look_dir(), 5.0)
+    }
+
+    /// Spill a broken container into the player's inventory. Losing a chest's
+    /// contents to a misclick is the kind of bug a builder never forgives, so
+    /// the stacks are handed back rather than dropped into the void.
+    fn drop_container(&mut self, x: i32, y: i32, z: i32, block: u16) {
+        let mut stacks: Vec<Stack> = Vec::new();
+        match block {
+            b::CHEST => {
+                if let Some(slots) = self.chests.remove(&(x, y, z)) {
+                    stacks.extend(slots.iter().copied());
+                }
+            }
+            b::FURNACE | b::FURNACE_LIT => {
+                if let Some(f) = self.furnaces.remove(&(x, y, z)) {
+                    stacks.extend([f.input, f.fuel, f.output]);
+                }
+            }
+            _ => {}
+        }
+        for s in stacks {
+            if !s.is_empty() {
+                self.inventory.add(s);
+            }
+        }
+    }
+
+    fn interact_block(&mut self, hit: RayHit) -> bool {
+        let id = self.world.get_block(hit.x, hit.y, hit.z);
+        match id {
+            b::DOOR_WOOD | b::DOOR_IRON => self.toggle_door(hit.x, hit.y, hit.z),
+            b::CHEST => {
+                self.open_container(ContainerRef {
+                    kind: ContainerKind::Chest,
+                    x: hit.x,
+                    y: hit.y,
+                    z: hit.z,
+                });
+                true
+            }
+            b::FURNACE | b::FURNACE_LIT => {
+                self.open_container(ContainerRef {
+                    kind: ContainerKind::Furnace,
+                    x: hit.x,
+                    y: hit.y,
+                    z: hit.z,
+                });
+                true
+            }
+            b::CRAFTING_TABLE => {
+                self.open_ui = Some(OpenUi::Crafting);
+                true
+            }
+            b::JUKEBOX => {
+                // There is no audio pipeline in this port yet, but the block
+                // has to answer a use press rather than swallow it.
+                self.message("The jukebox has no records yet");
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn toggle_door(&mut self, x: i32, y: i32, z: i32) -> bool {
+        let id = self.world.get_block(x, y, z);
+        let state = self.world.get_state(x, y, z);
+        let base_y = if state & blocks::DOOR_UPPER != 0 {
+            y - 1
+        } else {
+            y
+        };
+        let mut changed = false;
+        for dy in 0..2 {
+            let (yy, other) = (base_y + dy, self.world.get_block(x, base_y + dy, z));
+            if other != id {
+                continue;
+            }
+            let s = self.world.get_state(x, yy, z) ^ blocks::DOOR_OPEN;
+            changed |= self.world.set_block_state(x, yy, z, id, s);
+        }
+        if changed {
+            self.relight_at(x, base_y, z);
+            self.relight_at(x, base_y + 1, z);
+            self.dirty_save = true;
+        }
+        changed
+    }
+
+    /// Place a door as a lower and an upper half, sharing facing and hinge.
+    fn place_door(&mut self, block: u16, hit: Option<RayHit>) -> bool {
+        let (x, y, z) = match hit {
+            Some(h) => self.placement_cell(h),
+            None => self.place_near_player(),
+        };
+        if y + 1 >= CHUNK_H as i32 {
+            self.last_place_fail = Some("height");
+            return false;
+        }
+        let lower = self.placement_state(block, hit);
+        let upper = lower | blocks::DOOR_UPPER;
+        if !self.place_block_state(x, y, z, block, lower) {
+            self.stats.use_fail += 1;
+            return false;
+        }
+        if !self.place_block_state(x, y + 1, z, block, upper) {
+            // No headroom: put the world back the way it was.
+            self.world.set_block(x, y, z, b::AIR);
+            self.relight_at(x, y, z);
+            self.last_place_fail = Some("door headroom");
+            self.stats.use_fail += 1;
+            return false;
+        }
+        if self.player.mode != GameMode::Creative {
+            self.consume_held();
+        }
+        true
     }
 
     /// Queue one cell for a liquid flow update.
@@ -872,11 +1302,12 @@ impl Game {
             },
             Shape::Door => {
                 // Which side of the doorway the player stands on becomes the
-                // hinge. Doors do not open yet, so it only rides in the state
-                // byte until opening lands.
+                // hinge. The flipped bit means open on a door, so the hinge
+                // has its own bit and a freshly placed door is never open.
                 let quarter = self.player.yaw / std::f32::consts::FRAC_PI_2;
                 let hinge = quarter - quarter.round() > 0.0;
-                blocks::make_state(yaw_dir, hinge, false)
+                blocks::make_state(yaw_dir, false, false)
+                    | if hinge { blocks::DOOR_HINGE } else { 0 }
             }
             _ if matches!(block, b::LOG_OAK | b::LOG_SPRUCE | b::LOG_BIRCH) => {
                 // A log lies along the axis of the face that was clicked, so
@@ -1053,6 +1484,16 @@ impl Game {
     /// Use whatever is held at the crosshair, for the touch PLACE button.
     pub fn use_held(&mut self) -> bool {
         self.stats.use_calls += 1;
+        // A door, chest, furnace or crafting table answers a use press even
+        // with an empty hand. Sneaking suppresses the interaction, so a block
+        // can still be placed against a container's face.
+        if !self.player.sneaking {
+            if let Some(hit) = self.look_hit() {
+                if self.interact_block(hit) {
+                    return true;
+                }
+            }
+        }
         let held = self.inventory.held();
         if held.is_empty() {
             self.stats.use_fail += 1;
@@ -1091,6 +1532,10 @@ impl Game {
         let eye = self.player.eye();
         let dir = self.player.look_dir();
         let hit = sim::raycast(&self.world, eye, dir, 5.0);
+        // A door needs two cells, so it has its own placement path.
+        if matches!(block, b::DOOR_WOOD | b::DOOR_IRON) {
+            return self.place_door(block, hit);
+        }
         let (x, y, z) = match hit {
             Some(h) => self.placement_cell(h),
             None => self.place_near_player(),
@@ -1351,7 +1796,7 @@ impl Game {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"C3DS");
-        out.push(2); // format version
+        out.push(3); // format version: adds chest and furnace contents
         out.extend_from_slice(&self.seed.to_le_bytes());
         out.extend_from_slice(&self.time_of_day.to_le_bytes());
         out.extend_from_slice(&self.stats.blocks_broken.to_le_bytes());
@@ -1400,6 +1845,39 @@ impl Game {
                 out.extend_from_slice(data);
             }
         }
+        // Containers. Empty ones are not written, so a chest placed and never
+        // opened costs nothing in the save.
+        let chests: Vec<(&(i32, i32, i32), &Box<[Stack; CHEST_SLOTS]>)> = self
+            .chests
+            .iter()
+            .filter(|(_, s)| s.iter().any(|x| !x.is_empty()))
+            .collect();
+        out.extend_from_slice(&(chests.len() as u32).to_le_bytes());
+        for ((x, y, z), slots) in chests {
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&y.to_le_bytes());
+            out.extend_from_slice(&z.to_le_bytes());
+            for s in slots.iter() {
+                write_stack(&mut out, s);
+            }
+        }
+        let furnaces: Vec<(&(i32, i32, i32), &Furnace)> = self
+            .furnaces
+            .iter()
+            .filter(|(_, f)| !f.input.is_empty() || !f.fuel.is_empty() || !f.output.is_empty())
+            .collect();
+        out.extend_from_slice(&(furnaces.len() as u32).to_le_bytes());
+        for ((x, y, z), f) in furnaces {
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&y.to_le_bytes());
+            out.extend_from_slice(&z.to_le_bytes());
+            for s in [&f.input, &f.fuel, &f.output] {
+                write_stack(&mut out, s);
+            }
+            out.extend_from_slice(&f.burn.to_le_bytes());
+            out.extend_from_slice(&f.burn_max.to_le_bytes());
+            out.extend_from_slice(&f.cook.to_le_bytes());
+        }
         out
     }
 
@@ -1407,6 +1885,7 @@ impl Game {
         if data.len() < 5 || &data[0..4] != b"C3DS" {
             return None;
         }
+        let version = data[4];
         let mut o = 5usize;
         let mut take = |n: usize| -> Option<&[u8]> {
             if o + n <= data.len() {
@@ -1469,6 +1948,55 @@ impl Game {
                 game.world.insert_chunk(c);
             }
         }
+        if version >= 3 {
+            let n = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+            for _ in 0..n {
+                let x = i32::from_le_bytes(take(4)?.try_into().ok()?);
+                let y = i32::from_le_bytes(take(4)?.try_into().ok()?);
+                let z = i32::from_le_bytes(take(4)?.try_into().ok()?);
+                let mut slots = Box::new([Stack::EMPTY; CHEST_SLOTS]);
+                for slot in slots.iter_mut() {
+                    let b = take(5)?;
+                    *slot = Stack {
+                        item: u16::from_le_bytes([b[0], b[1]]),
+                        count: b[2],
+                        damage: u16::from_le_bytes([b[3], b[4]]),
+                    };
+                }
+                game.chests.insert((x, y, z), slots);
+            }
+            let n = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+            for _ in 0..n {
+                let x = i32::from_le_bytes(take(4)?.try_into().ok()?);
+                let y = i32::from_le_bytes(take(4)?.try_into().ok()?);
+                let z = i32::from_le_bytes(take(4)?.try_into().ok()?);
+                let mut read_slot = || -> Option<Stack> {
+                    let b = take(5)?;
+                    Some(Stack {
+                        item: u16::from_le_bytes([b[0], b[1]]),
+                        count: b[2],
+                        damage: u16::from_le_bytes([b[3], b[4]]),
+                    })
+                };
+                let input = read_slot()?;
+                let fuel = read_slot()?;
+                let output = read_slot()?;
+                let burn = f32_at(take(4)?);
+                let burn_max = f32_at(take(4)?);
+                let cook = f32_at(take(4)?);
+                game.furnaces.insert(
+                    (x, y, z),
+                    Furnace {
+                        input,
+                        fuel,
+                        output,
+                        burn,
+                        burn_max,
+                        cook,
+                    },
+                );
+            }
+        }
         // The save file holds block data only: both light channels have to be
         // rebuilt for every loaded chunk, or the world comes back pitch black.
         let loaded: Vec<ChunkPos> = game.world.chunks.keys().copied().collect();
@@ -1483,6 +2011,12 @@ impl Game {
         game.settle_resume_view();
         Some(game)
     }
+}
+
+fn write_stack(out: &mut Vec<u8>, s: &Stack) {
+    out.extend_from_slice(&s.item.to_le_bytes());
+    out.push(s.count);
+    out.extend_from_slice(&s.damage.to_le_bytes());
 }
 
 fn mob_drop(kind: MobKind) -> Option<(u16, u8)> {
@@ -2165,5 +2699,97 @@ mod tests {
         assert!(g.use_held(), "survival pour failed");
         assert_eq!(g.world.get_block(10, 10, 8), b::WATER);
         assert_eq!(g.inventory.held().item, items::BUCKET);
+    }
+
+    #[test]
+    fn a_door_is_two_blocks_and_swings_open() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        g.player.body.pos = v3(8.5, 10.0, 8.5);
+        g.player.yaw = 0.0;
+        let hit = RayHit {
+            x: 12,
+            y: 9,
+            z: 8,
+            nx: 0,
+            ny: 1,
+            nz: 0,
+        };
+        assert!(g.place_door(b::DOOR_WOOD, Some(hit)), "door did not place");
+        assert_eq!(g.world.get_block(12, 10, 8), b::DOOR_WOOD);
+        assert_eq!(g.world.get_block(12, 11, 8), b::DOOR_WOOD);
+        assert_eq!(g.world.get_state(12, 10, 8) & blocks::DOOR_UPPER, 0);
+        assert_ne!(g.world.get_state(12, 11, 8) & blocks::DOOR_UPPER, 0);
+        assert_eq!(
+            g.world.get_state(12, 10, 8) & blocks::DOOR_OPEN,
+            0,
+            "a fresh door must not spawn open"
+        );
+        // Toggling either half swings both.
+        assert!(g.toggle_door(12, 10, 8));
+        assert_ne!(g.world.get_state(12, 10, 8) & blocks::DOOR_OPEN, 0);
+        assert_ne!(g.world.get_state(12, 11, 8) & blocks::DOOR_OPEN, 0);
+        // Breaking one half removes the other.
+        g.break_block(12, 11, 8);
+        assert_eq!(g.world.get_block(12, 10, 8), b::AIR);
+    }
+
+    #[test]
+    fn a_chest_keeps_its_contents_across_a_save() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        g.world.set_block(8, 10, 8, b::CHEST);
+        let c = ContainerRef {
+            kind: ContainerKind::Chest,
+            x: 8,
+            y: 10,
+            z: 8,
+        };
+        g.open_container(c);
+        assert!(matches!(
+            g.take_open_ui(),
+            Some(OpenUi::Container(ref r)) if *r == c
+        ));
+        g.inventory.slots[0] = Stack::new(b::STONE, 17);
+        g.inventory.selected = 0;
+        assert!(g.container_put_held(c));
+        assert_eq!(g.container_slot(c, 0).count, 17);
+
+        let loaded = Game::from_bytes(&g.to_bytes()).expect("load");
+        assert_eq!(loaded.container_slot(c, 0).item, b::STONE);
+        assert_eq!(loaded.container_slot(c, 0).count, 17);
+
+        // Breaking the chest spills the stack back to the player.
+        g.break_block(8, 10, 8);
+        assert!(g.inventory.count_of(b::STONE) >= 17);
+    }
+
+    #[test]
+    fn a_furnace_smelts_ore_and_lights_while_it_burns() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        g.world.set_block(8, 10, 8, b::FURNACE);
+        let c = ContainerRef {
+            kind: ContainerKind::Furnace,
+            x: 8,
+            y: 10,
+            z: 8,
+        };
+        g.open_container(c);
+        g.inventory.slots[0] = Stack::new(b::IRON_ORE, 2);
+        g.inventory.selected = 0;
+        assert!(g.container_put_held(c), "ore did not enter the input");
+        g.inventory.slots[0] = Stack::new(items::COAL, 1);
+        assert!(g.container_put_held(c), "coal did not enter the fuel");
+        for _ in 0..220 {
+            g.tick_furnaces(0.1);
+        }
+        assert_eq!(g.container_slot(c, 2).item, items::IRON_INGOT);
+        assert_eq!(g.container_slot(c, 2).count, 2);
+        assert_eq!(g.world.get_block(8, 10, 8), b::FURNACE_LIT);
+        for _ in 0..700 {
+            g.tick_furnaces(0.1);
+        }
+        assert_eq!(g.world.get_block(8, 10, 8), b::FURNACE);
     }
 }

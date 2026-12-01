@@ -18,7 +18,7 @@ use ctru_sys as sys;
 
 use craft_core::math::{v3, Frustum};
 use craft_core::blocks;
-use craft_core::game::{Game, Input, TICK};
+use craft_core::game::{ContainerKind, ContainerRef, Game, Input, OpenUi, TICK};
 use craft_core::items;
 use craft_core::mesh::{self, Vertex};
 use craft_core::sim::{self, GameMode, MobKind};
@@ -242,12 +242,27 @@ fn max_palette_scroll(total: usize) -> usize {
     total.saturating_sub(PALETTE_PER_PAGE) / PALETTE_COLS * PALETTE_COLS
 }
 
+/// Hit test for the nine-slot hotbar row drawn by the container screens.
+fn hotbar_slot_at(x: f32, y: f32, y0: f32) -> Option<usize> {
+    let cell = 32.0;
+    let x0 = (gfx::BOTTOM_W as f32 - cell * 9.0) * 0.5;
+    for i in 0..9 {
+        let bx = x0 + i as f32 * cell;
+        if x >= bx && x <= bx + 30.0 && y >= y0 && y <= y0 + 30.0 {
+            return Some(i);
+        }
+    }
+    None
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Play,
     Craft,
     /// Block palette shown in place of crafting in creative mode.
     Creative,
+    Chest,
+    Furnace,
     Pause,
 }
 
@@ -274,6 +289,8 @@ struct App {
     craft_scroll: usize,
     craft_rows: Vec<ui::RecipeRow>,
     creative_scroll: usize,
+    /// Container whose screen is open, if any.
+    container: Option<ContainerRef>,
     last_time: u64,
     tick_accum: f32,
     fps: f32,
@@ -401,6 +418,7 @@ impl App {
             craft_scroll: 0,
             craft_rows: Vec::new(),
             creative_scroll: 0,
+            container: None,
             last_time: gfx::ticks(),
             tick_accum: 0.0,
             fps: 0.0,
@@ -508,6 +526,7 @@ impl App {
             match self.screen {
                 Screen::Play => self.open_inventory(),
                 Screen::Creative | Screen::Craft => self.screen = Screen::Play,
+                Screen::Chest | Screen::Furnace => self.close_container(),
                 Screen::Pause => {}
             }
         }
@@ -644,6 +663,28 @@ impl App {
             self.game.time_of_day =
                 (self.game.time_of_day + dt / (craft_core::game::DAY_TICKS * TICK)).fract();
             self.game.update_daylight();
+        }
+
+        // An interaction may have asked for a screen (a chest, a furnace or a
+        // crafting table). Open it on the frame the use press landed, not on the
+        // next one.
+        if self.screen == Screen::Play {
+            if let Some(ui) = self.game.take_open_ui() {
+                match ui {
+                    OpenUi::Crafting => {
+                        self.craft_rows = ui::recipe_rows(&self.game.inventory);
+                        self.craft_scroll = 0;
+                        self.screen = Screen::Craft;
+                    }
+                    OpenUi::Container(c) => {
+                        self.container = Some(c);
+                        self.screen = match c.kind {
+                            ContainerKind::Chest => Screen::Chest,
+                            ContainerKind::Furnace => Screen::Furnace,
+                        };
+                    }
+                }
+            }
         }
 
         for i in 0..self.script.len() {
@@ -940,6 +981,8 @@ impl App {
             Screen::Play => "play",
             Screen::Craft => "craft",
             Screen::Creative => "palette",
+            Screen::Chest => "chest",
+            Screen::Furnace => "furnace",
             Screen::Pause => "pause",
         };
         let mut line = format!(
@@ -1758,6 +1801,8 @@ impl App {
             Screen::Play => self.build_bottom_play(&mut bottom),
             Screen::Craft => self.build_bottom_craft(&mut bottom),
             Screen::Creative => self.build_bottom_creative(&mut bottom),
+            Screen::Chest => self.build_bottom_chest(&mut bottom),
+            Screen::Furnace => self.build_bottom_furnace(&mut bottom),
             Screen::Pause => self.build_bottom_pause(&mut bottom),
         }
         self.draw_painter_bottom(&bottom);
@@ -2266,6 +2311,117 @@ impl App {
         );
     }
 
+    fn build_bottom_chest(&self, p: &mut ui::Painter) {
+        let w = gfx::BOTTOM_W as f32;
+        p.solid(0.0, 0.0, w, 18.0, PANEL);
+        p.text("CHEST", 6.0, 5.0, 1.0, WHITE);
+        p.solid(w - 50.0, 2.0, 46.0, 14.0, PANEL_LIGHT);
+        p.text("BACK", w - 42.0, 5.0, 1.0, WHITE);
+        let Some(c) = self.container else {
+            return;
+        };
+        let cell = 32.0;
+        let x0 = (w - cell * 9.0) * 0.5;
+        for i in 0..self.game.container_slots(c) {
+            let x = x0 + (i % 9) as f32 * cell;
+            let y = 22.0 + (i / 9) as f32 * cell;
+            p.solid(x, y, 30.0, 30.0, PANEL);
+            p.frame_rect(x, y, 30.0, 30.0, 1.0, [85, 85, 100, 200]);
+            let s = self.game.container_slot(c, i);
+            if !s.is_empty() {
+                p.icon(s.item, x + 3.0, y + 3.0, 24.0, WHITE);
+                if s.count > 1 {
+                    p.text(&format!("{}", s.count), x + 17.0, y + 20.0, 1.0, WHITE);
+                }
+            }
+        }
+        let hy = 136.0;
+        for i in 0..9 {
+            let x = x0 + i as f32 * cell;
+            p.solid(x, hy, 30.0, 30.0, PANEL_LIGHT);
+            if i == self.game.inventory.selected {
+                p.frame_rect(x, hy, 30.0, 30.0, 1.0, WHITE);
+            }
+            let s = self.game.inventory.slots[i];
+            if !s.is_empty() {
+                p.icon(s.item, x + 3.0, hy + 3.0, 24.0, WHITE);
+                if s.count > 1 {
+                    p.text(&format!("{}", s.count), x + 17.0, hy + 20.0, 1.0, WHITE);
+                }
+            }
+        }
+        p.text(
+            "TAP CHEST TO TAKE / HOTBAR TO PUT",
+            8.0,
+            gfx::BOTTOM_H as f32 - 10.0,
+            1.0,
+            [165, 165, 185, 255],
+        );
+    }
+
+    fn build_bottom_furnace(&self, p: &mut ui::Painter) {
+        let w = gfx::BOTTOM_W as f32;
+        p.solid(0.0, 0.0, w, 18.0, PANEL);
+        p.text("FURNACE", 6.0, 5.0, 1.0, WHITE);
+        p.solid(w - 50.0, 2.0, 46.0, 14.0, PANEL_LIGHT);
+        p.text("BACK", w - 42.0, 5.0, 1.0, WHITE);
+        let Some(c) = self.container else {
+            return;
+        };
+        let slots = [(40.0f32, 26.0f32), (40.0, 82.0), (214.0, 54.0)];
+        let names = ["IN", "FUEL", "OUT"];
+        for (i, (x, y)) in slots.iter().enumerate() {
+            p.solid(*x, *y, 44.0, 44.0, PANEL);
+            p.frame_rect(*x, *y, 44.0, 44.0, 1.0, [85, 85, 100, 200]);
+            let s = self.game.container_slot(c, i);
+            if !s.is_empty() {
+                p.icon(s.item, x + 5.0, y + 5.0, 34.0, WHITE);
+                if s.count > 1 {
+                    p.text(&format!("{}", s.count), x + 27.0, y + 32.0, 1.0, WHITE);
+                }
+            }
+            p.text(names[i], x + 4.0, y + 47.0, 1.0, [180, 180, 200, 255]);
+        }
+        if let Some(f) = self.game.furnaces.get(&(c.x, c.y, c.z)) {
+            p.text("SMELTING", 100.0, 28.0, 1.0, [180, 180, 200, 255]);
+            p.solid(100.0, 40.0, 90.0, 8.0, PANEL);
+            let cook = (f.cook / 10.0).clamp(0.0, 1.0);
+            p.solid(100.0, 40.0, 90.0 * cook, 8.0, YELLOW);
+            p.text("BURN", 100.0, 78.0, 1.0, [180, 180, 200, 255]);
+            p.solid(100.0, 90.0, 90.0, 8.0, PANEL);
+            let burn = if f.burn_max > 0.0 {
+                (f.burn / f.burn_max).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            p.solid(100.0, 90.0, 90.0 * burn, 8.0, RED);
+        }
+        let cell = 32.0;
+        let x0 = (w - cell * 9.0) * 0.5;
+        let hy = 158.0;
+        for i in 0..9 {
+            let x = x0 + i as f32 * cell;
+            p.solid(x, hy, 30.0, 30.0, PANEL_LIGHT);
+            if i == self.game.inventory.selected {
+                p.frame_rect(x, hy, 30.0, 30.0, 1.0, WHITE);
+            }
+            let s = self.game.inventory.slots[i];
+            if !s.is_empty() {
+                p.icon(s.item, x + 3.0, hy + 3.0, 24.0, WHITE);
+                if s.count > 1 {
+                    p.text(&format!("{}", s.count), x + 17.0, hy + 20.0, 1.0, WHITE);
+                }
+            }
+        }
+        p.text(
+            "TAP A SLOT TO TAKE / HOTBAR TO LOAD",
+            8.0,
+            gfx::BOTTOM_H as f32 - 10.0,
+            1.0,
+            [165, 165, 185, 255],
+        );
+    }
+
     fn requirements(&self, index: usize) -> String {
         let mut out = String::new();
         if index < items::SHAPED.len() {
@@ -2354,6 +2510,11 @@ impl App {
             self.craft_scroll = 0;
             self.screen = Screen::Craft;
         }
+    }
+
+    fn close_container(&mut self) {
+        self.container = None;
+        self.screen = Screen::Play;
     }
 
     fn handle_touch(&mut self, x: f32, y: f32) {
@@ -2470,6 +2631,49 @@ impl App {
                     } else {
                         0
                     };
+                }
+            }
+            Screen::Chest => {
+                if x >= w - 52.0 && y <= 18.0 {
+                    self.close_container();
+                    return;
+                }
+                let Some(c) = self.container else {
+                    return;
+                };
+                let cell = 32.0;
+                let x0 = (w - cell * 9.0) * 0.5;
+                for i in 0..self.game.container_slots(c) {
+                    let bx = x0 + (i % 9) as f32 * cell;
+                    let by = 22.0 + (i / 9) as f32 * cell;
+                    if x >= bx && x <= bx + 30.0 && y >= by && y <= by + 30.0 {
+                        self.game.container_take(c, i);
+                        return;
+                    }
+                }
+                if let Some(i) = hotbar_slot_at(x, y, 136.0) {
+                    self.game.inventory.selected = i;
+                    self.game.container_put_held(c);
+                }
+            }
+            Screen::Furnace => {
+                if x >= w - 52.0 && y <= 18.0 {
+                    self.close_container();
+                    return;
+                }
+                let Some(c) = self.container else {
+                    return;
+                };
+                let slots = [(40.0f32, 26.0f32), (40.0, 82.0), (214.0, 54.0)];
+                for (i, (bx, by)) in slots.iter().enumerate() {
+                    if x >= *bx && x <= *bx + 44.0 && y >= *by && y <= *by + 44.0 {
+                        self.game.container_take(c, i);
+                        return;
+                    }
+                }
+                if let Some(i) = hotbar_slot_at(x, y, 158.0) {
+                    self.game.inventory.selected = i;
+                    self.game.container_put_held(c);
                 }
             }
             Screen::Pause => {

@@ -292,6 +292,14 @@ pub const STATE_LEVEL_SHIFT: u8 = 4;
 pub const STATE_LEVEL_MASK: u8 = 0b0111_0000;
 pub const STATE_FALLING: u8 = 0b1000_0000;
 
+// Door states reuse the same byte but mean different things on a door:
+// bit 2 open, bit 3 upper half, bit 4 hinge side. No other block reads those
+// bits as anything else, because a state only means something to the shape
+// that consumes it.
+pub const DOOR_OPEN: u8 = 0b0100;
+pub const DOOR_UPPER: u8 = 0b1000;
+pub const DOOR_HINGE: u8 = 0b0001_0000;
+
 /// Horizontal normals for the four direction codes.
 pub const DIR_NORMALS: [[i32; 3]; 4] = [[1, 0, 0], [0, 0, 1], [-1, 0, 0], [0, 0, -1]];
 
@@ -343,6 +351,15 @@ const DOOR_DIR: [[UBox; 1]; 4] = [
     [ub([0, 0, 13], [16, 16, 16])],
     [ub([0, 0, 0], [3, 16, 16])],
     [ub([0, 0, 0], [16, 16, 3])],
+];
+
+/// Open door: the panel has swung a quarter turn, so it lies along the side of
+/// the cell next to the wall it was closed against.
+const DOOR_OPEN_DIR: [[UBox; 1]; 4] = [
+    [ub([0, 0, 13], [16, 16, 16])],
+    [ub([13, 0, 0], [16, 16, 16])],
+    [ub([0, 0, 0], [16, 16, 3])],
+    [ub([0, 0, 0], [3, 16, 16])],
 ];
 
 /// Panel flush with the wall it hangs on, for each direction.
@@ -413,7 +430,13 @@ impl Shape {
             }
             Shape::Pane => PANE,
             Shape::Fence => FENCE,
-            Shape::Door => &DOOR_DIR[dir],
+            Shape::Door => {
+                if state & DOOR_OPEN != 0 {
+                    &DOOR_OPEN_DIR[dir]
+                } else {
+                    &DOOR_DIR[dir]
+                }
+            }
             Shape::WallPlate => &PLATE_DIR[dir],
             Shape::Inset => INSET,
         }
@@ -639,6 +662,15 @@ blocks! {
 /// Log states hold an axis, not a direction: 0 = Y, 1 = X, 2 = Z.
 pub fn texture(id: u16, state: u8, face: usize) -> u8 {
     let d = def(id);
+    if matches!(id, b::DOOR_WOOD | b::DOOR_IRON) {
+        // A two-block door shows its lower texture on the lower half and its
+        // windowed upper texture on the top half, whichever cell is meshed.
+        return if state & DOOR_UPPER != 0 {
+            d.tex[FACE_UP]
+        } else {
+            d.tex[FACE_EAST]
+        };
+    }
     if matches!(id, b::LOG_OAK | b::LOG_SPRUCE | b::LOG_BIRCH) {
         let axis = (state & STATE_DIR_MASK) as usize;
         let end = d.tex[FACE_UP];
