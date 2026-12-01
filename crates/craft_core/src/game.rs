@@ -1620,6 +1620,15 @@ impl Game {
         }
     }
 
+    /// Advance block entities while a chest or furnace screen is open. The
+    /// player and mobs stay paused with the UI, but a furnace has to keep
+    /// burning and a lit fuse has to keep running or the screen freezes them.
+    pub fn tick_background(&mut self, dt: f32) {
+        self.tick_furnaces(dt);
+        self.tick_tnt(dt);
+        self.tick_fluids();
+    }
+
     /// Returns whether the block was actually placed, so the caller only
     /// consumes the held stack on success. A refused placement used to eat the
     /// block, which made the hotbar count lie.
