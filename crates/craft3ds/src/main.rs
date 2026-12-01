@@ -86,6 +86,9 @@ enum ScriptCmd {
     ReloadLog { frame: u32 },
     Check { frame: u32, x: i32, y: i32, z: i32 },
     FurnaceState { frame: u32, x: i32, y: i32, z: i32 },
+    /// Dump boats and the riding flag, so a scripted run can prove a mount and
+    /// track the hull across the water instead of inferring it from a picture.
+    VehicleDiag { frame: u32 },
     /// Place a block with a state byte directly, so a headless run can show a
     /// shape in every orientation instead of aiming at its faces one by one.
     Set { frame: u32, x: i32, y: i32, z: i32, block: u16, state: u8 },
@@ -226,6 +229,7 @@ fn load_script() -> Vec<ScriptCmd> {
             ("proof", Some(f), _, _) => out.push(ScriptCmd::Proof { frame: f as u32 }),
             ("diag", Some(f), _, _) => out.push(ScriptCmd::Diag { frame: f as u32 }),
             ("reloadlog", Some(f), _, _) => out.push(ScriptCmd::ReloadLog { frame: f as u32 }),
+            ("bdiag", Some(f), _, _) => out.push(ScriptCmd::VehicleDiag { frame: f as u32 }),
             _ => {}
         }
     }
@@ -813,6 +817,26 @@ impl App {
                 ScriptCmd::Diag { frame } if frame == self.frames => {
                     let line = self.diag_line();
                     self.proof_append(&line);
+                }
+                ScriptCmd::VehicleDiag { frame } if frame == self.frames => {
+                    for (i, b) in self.game.boats.iter().enumerate() {
+                        self.proof_append(&format!(
+                            "boat {i} {:.2} {:.2} {:.2} yaw {:.2}\n",
+                            b.pos.x, b.pos.y, b.pos.z, b.yaw
+                        ));
+                    }
+                    for (i, c) in self.game.minecarts.iter().enumerate() {
+                        self.proof_append(&format!(
+                            "cart {i} {:.2} {:.2} {:.2} axis {} speed {:.2}\n",
+                            c.pos.x, c.pos.y, c.pos.z, c.axis, c.speed
+                        ));
+                    }
+                    self.proof_append(&format!(
+                        "riding {} boat {} count {}\n",
+                        self.game.riding.is_some(),
+                        self.game.riding_boat.is_some(),
+                        self.game.boats.len()
+                    ));
                 }
                 ScriptCmd::ReloadLog { frame } if frame == self.frames => {
                     let coords = self.game.reloaded_coords();
