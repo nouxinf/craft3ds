@@ -825,8 +825,17 @@ impl App {
                     self.game.world.set_block_state(x, y, z, block, state);
                     // A scripted edit is a player-like edit: let liquids beside
                     // it react, otherwise a source placed by the harness never
-                    // starts flowing.
-                    self.game.schedule_fluids_around(x, y, z);
+                    // starts flowing. Build-only stone edits would otherwise
+                    // queue thousands of dry cells and slow the run down.
+                    let mut wet = blocks::is_liquid(block);
+                    for (dx, dy, dz) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+                        if blocks::is_liquid(self.game.world.get_block(x + dx, y + dy, z + dz)) {
+                            wet = true;
+                        }
+                    }
+                    if wet {
+                        self.game.schedule_fluids_around(x, y, z);
+                    }
                 }
                 ScriptCmd::State { frame, x, y, z } if frame == self.frames => {
                     let id = self.game.world.get_block(x, y, z);
@@ -1242,7 +1251,7 @@ impl App {
         let mut input = Input {
             forward: -norm(cy),
             strafe: norm(cx),
-            jump: keys.contains(KeyPad::A) || self.walk,
+            jump: keys.contains(KeyPad::A),
             sneak: keys.contains(KeyPad::R) && keys.contains(KeyPad::DPAD_DOWN),
             attack: keys.contains(KeyPad::L),
             use_item: keys.contains(KeyPad::R) && !keys.contains(KeyPad::DPAD_DOWN),
@@ -1277,9 +1286,9 @@ impl App {
         input.look_dx += self.script_look.0;
         input.look_dy += self.script_look.1;
         if self.script_walk {
-            // Hop while walking so a one-block step does not stop the session.
+            // Hold forward only: a verification walk has to prove that stairs
+            // and slabs step up by themselves, without a hidden jump.
             input.forward = 1.0;
-            input.jump = true;
         }
         self.in_fwd = input.forward;
         self.in_str = input.strafe;
