@@ -233,7 +233,8 @@ const PALETTE_CELL: f32 = 34.0;
 fn palette_cell(i: usize) -> (f32, f32) {
     (
         4.0 + (i % PALETTE_COLS) as f32 * PALETTE_CELL,
-        24.0 + (i / PALETTE_COLS) as f32 * PALETTE_CELL,
+        // Leave room for the tab row above the grid.
+        42.0 + (i / PALETTE_COLS) as f32 * PALETTE_CELL,
     )
 }
 
@@ -253,6 +254,91 @@ fn hotbar_slot_at(x: f32, y: f32, y0: f32) -> Option<usize> {
         }
     }
     None
+}
+
+const CREATIVE_TABS: [&str; 4] = ["BLOCKS", "TOOLS", "FOOD", "MATERIALS"];
+
+static TOOL_ITEMS: &[u16] = &[
+    items::PICK_WOOD,
+    items::PICK_STONE,
+    items::PICK_IRON,
+    items::PICK_GOLD,
+    items::PICK_DIAMOND,
+    items::AXE_WOOD,
+    items::AXE_STONE,
+    items::AXE_IRON,
+    items::SHOVEL_WOOD,
+    items::SHOVEL_STONE,
+    items::SHOVEL_IRON,
+    items::SHOVEL_DIAMOND,
+    items::SWORD_WOOD,
+    items::SWORD_STONE,
+    items::SWORD_IRON,
+    items::SWORD_GOLD,
+    items::SWORD_DIAMOND,
+    items::HOE_WOOD,
+    items::HOE_STONE,
+    items::HOE_IRON,
+    items::BOW,
+    items::ARROW,
+];
+
+static FOOD_ITEMS: &[u16] = &[
+    items::APPLE,
+    items::BREAD,
+    items::PORKCHOP,
+    items::COOKED_PORKCHOP,
+    items::RAW_BEEF,
+    items::STEAK,
+    items::RAW_CHICKEN,
+    items::COOKED_CHICKEN,
+    items::ROTTEN_FLESH,
+    items::MELON_SLICE,
+    items::MUSHROOM_STEW,
+    items::GOLDEN_APPLE,
+    items::SEEDS,
+];
+
+static MATERIAL_ITEMS: &[u16] = &[
+    items::STICK,
+    items::COAL,
+    items::CHARCOAL,
+    items::DIAMOND,
+    items::IRON_INGOT,
+    items::GOLD_INGOT,
+    items::REDSTONE,
+    items::CLAY_BALL,
+    items::BRICK_ITEM,
+    items::FLINT,
+    items::BUCKET,
+    items::WATER_BUCKET,
+    items::LAVA_BUCKET,
+    items::BONE,
+    items::STRING,
+    items::FEATHER,
+    items::GUNPOWDER,
+    items::SLIMEBALL,
+    items::ENDER_PEARL,
+    items::LEATHER,
+    items::WHEAT_ITEM,
+];
+
+fn creative_len(tab: usize) -> usize {
+    match tab {
+        0 => blocks::b::COUNT as usize - 1,
+        1 => TOOL_ITEMS.len(),
+        2 => FOOD_ITEMS.len(),
+        _ => MATERIAL_ITEMS.len(),
+    }
+}
+
+fn creative_item(tab: usize, index: usize) -> u16 {
+    match tab {
+        0 => (index + 1) as u16,
+        1 => TOOL_ITEMS[index],
+        2 => FOOD_ITEMS[index],
+        _ => MATERIAL_ITEMS[index],
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -289,6 +375,7 @@ struct App {
     craft_scroll: usize,
     craft_rows: Vec<ui::RecipeRow>,
     creative_scroll: usize,
+    creative_tab: usize,
     /// Container whose screen is open, if any.
     container: Option<ContainerRef>,
     last_time: u64,
@@ -418,6 +505,7 @@ impl App {
             craft_scroll: 0,
             craft_rows: Vec::new(),
             creative_scroll: 0,
+            creative_tab: 0,
             container: None,
             last_time: gfx::ticks(),
             tick_accum: 0.0,
@@ -501,7 +589,24 @@ impl App {
             // cannot drop into a mode where they can die by pressing a button;
             // scripts still reach survival through the `mode` command.
             let allowed = std::fs::metadata(format!("{SAVE_DIR}/survival.txt")).is_ok();
-            if allowed {
+            if self.game.player.mode == GameMode::Creative {
+                // Pick-block: copy the block under the crosshair into the
+                // selected slot, like the creative palette does.
+                let hit = sim::raycast(
+                    &self.game.world,
+                    self.game.player.eye(),
+                    self.game.player.look_dir(),
+                    5.0,
+                );
+                if let Some(h) = hit {
+                    let id = self.game.world.get_block(h.x, h.y, h.z);
+                    if id != blocks::b::AIR {
+                        self.game
+                            .creative_give(id, items::max_stack(id).max(1));
+                        self.game.message("Picked block");
+                    }
+                }
+            } else if allowed {
                 let mode = if self.game.player.mode == GameMode::Creative {
                     GameMode::Survival
                 } else {
@@ -2271,11 +2376,29 @@ impl App {
     fn build_bottom_creative(&self, p: &mut ui::Painter) {
         let w = gfx::BOTTOM_W as f32;
         p.solid(0.0, 0.0, w, 18.0, PANEL);
-        p.text("CREATIVE BLOCKS", 5.0, 5.0, 1.0, WHITE);
+        p.text("CREATIVE ITEMS", 5.0, 5.0, 1.0, WHITE);
         p.solid(w - 50.0, 2.0, 46.0, 14.0, PANEL_LIGHT);
         p.text("BACK", w - 42.0, 5.0, 1.0, WHITE);
 
-        let total = blocks::b::COUNT as usize - 1;
+        // A tab per family, so blocks are not mixed with tools or food.
+        let tab_w = w / 4.0;
+        for (i, label) in CREATIVE_TABS.iter().enumerate() {
+            let x = i as f32 * tab_w;
+            p.solid(
+                x + 2.0,
+                20.0,
+                tab_w - 4.0,
+                16.0,
+                if i == self.creative_tab {
+                    PANEL_LIGHT
+                } else {
+                    PANEL
+                },
+            );
+            p.text(label, x + 6.0, 24.0, 1.0, WHITE);
+        }
+
+        let total = creative_len(self.creative_tab);
         let scroll = self.creative_scroll.min(max_palette_scroll(total));
         let held = self.game.inventory.held();
         for i in 0..PALETTE_PER_PAGE {
@@ -2283,7 +2406,7 @@ impl App {
             if idx >= total {
                 break;
             }
-            let id = (idx + 1) as u16;
+            let id = creative_item(self.creative_tab, idx);
             let (x, y) = palette_cell(i);
             let sel = id == held.item;
             p.solid(x, y, 32.0, 32.0, if sel { PANEL_LIGHT } else { PANEL });
@@ -2300,7 +2423,7 @@ impl App {
         let hint = if scroll + PALETTE_PER_PAGE < total {
             "TAP HERE FOR MORE"
         } else {
-            "TAP A BLOCK TO PUT 64 IN THE SELECTED SLOT"
+            "TAP AN ITEM TO PUT IT IN THE SELECTED SLOT"
         };
         p.text(
             hint,
@@ -2611,7 +2734,16 @@ impl App {
                     self.screen = Screen::Play;
                     return;
                 }
-                let total = blocks::b::COUNT as usize - 1;
+                if y >= 19.0 && y < 38.0 {
+                    let tab = (x / (w / 4.0)).floor().max(0.0) as usize;
+                    let tab = tab.min(CREATIVE_TABS.len() - 1);
+                    if tab != self.creative_tab {
+                        self.creative_tab = tab;
+                        self.creative_scroll = 0;
+                    }
+                    return;
+                }
+                let total = creative_len(self.creative_tab);
                 let scroll = self.creative_scroll.min(max_palette_scroll(total));
                 for i in 0..PALETTE_PER_PAGE {
                     let idx = scroll + i;
@@ -2620,7 +2752,9 @@ impl App {
                     }
                     let (bx, by) = palette_cell(i);
                     if x >= bx && x <= bx + 32.0 && y >= by && y <= by + 32.0 {
-                        self.game.creative_give((idx + 1) as u16, 64);
+                        let id = creative_item(self.creative_tab, idx);
+                        self.game
+                            .creative_give(id, items::max_stack(id).max(1));
                         return;
                     }
                 }
