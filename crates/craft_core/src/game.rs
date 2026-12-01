@@ -187,6 +187,7 @@ pub struct Game {
     /// holding the button acts on every 1/20 s tick.
     attack_cooldown: f32,
     use_cooldown: f32,
+    use_was_down: bool,
     /// Source of `Entity::id`. Entities are not saved, so this only has to be
     /// unique within a session.
     next_entity_id: u64,
@@ -255,6 +256,7 @@ impl Game {
             last_place_fail: None,
             attack_cooldown: 0.0,
             use_cooldown: 0.0,
+            use_was_down: false,
             next_entity_id: 1,
             detached: HashMap::new(),
             detached_order: VecDeque::new(),
@@ -572,13 +574,20 @@ impl Game {
         if input.use_item {
             self.stats.use_frames += 1;
         }
+        let use_pressed = input.use_item && !self.use_was_down;
+        self.use_was_down = input.use_item;
         if input.use_item && !self.player.dead && self.use_cooldown <= 0.0 {
             // Creative building is a stream: after a block actually lands, the
             // next one only waits a frame, so holding place lays a run of blocks
             // instead of one every quarter second. Everything else (eating, a
             // target that refuses a block, survival) keeps the slower pace.
-            let placed = self.use_held();
-            self.use_cooldown = if placed && self.player.mode == GameMode::Creative {
+            let placed = self.use_held_edge(use_pressed);
+            // Boarding (or leaving) a vehicle must not repeat on the next frame
+            // of the same held use press: the creative build delay is short
+            // enough that a held button would mount and immediately step off.
+            self.use_cooldown = if self.riding_boat.is_some() || self.riding.is_some() {
+                0.25
+            } else if placed && self.player.mode == GameMode::Creative {
                 0.025
             } else {
                 0.25
@@ -1858,17 +1867,25 @@ impl Game {
 
     /// Use the held item: place a block, eat food, or interact.
     /// Use whatever is held at the crosshair, for the touch PLACE button.
-    pub fn use_held(&mut self) -> bool {
+        pub fn use_held(&mut self) -> bool {
+        self.use_held_edge(true)
+    }
+
+    fn use_held_edge(&mut self, pressed: bool) -> bool {
         self.stats.use_calls += 1;
         // A cart is a seat: using while seated steps off, and a cart held in
         // hand is placed on a rail instead of going through block placement.
         let held = self.inventory.held();
         if self.riding.is_some() {
-            self.dismount_cart();
+            if pressed {
+                self.dismount_cart();
+            }
             return true;
         }
         if self.riding_boat.is_some() {
-            self.dismount_boat();
+            if pressed {
+                self.dismount_boat();
+            }
             return true;
         }
         if held.item == items::MINECART {
@@ -2259,6 +2276,12 @@ impl Game {
     }
 
     fn use_boat(&mut self) -> bool {
+        // Looking at a boat is a mount, even while one is still in hand.  Trying
+        // to place first made a slightly-off aim spawn duplicate boats instead
+        // of boarding the one under the crosshair.
+        if self.mount_nearby_boat() {
+            return true;
+        }
         let eye = self.player.eye();
         let dir = self.player.look_dir();
         if let Some(hit) = sim::raycast_liquid(&self.world, eye, dir, 5.0) {
@@ -3674,6 +3697,25 @@ mod tests {
         input.sneak = true;
         g.tick(&input);
         assert!(g.riding.is_none());
+    }
+
+    #[test]
+    fn a_held_boat_mounts_before_it_places_another() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        g.player.mode = GameMode::Creative;
+        g.boats.push(Boat {
+            pos: v3(8.5, 10.9, 6.5),
+            yaw: 0.0,
+        });
+        g.player.body.pos = v3(8.5, 11.0, 8.5);
+        g.player.yaw = -std::f32::consts::FRAC_PI_2;
+        g.player.pitch = -0.65;
+        g.inventory.slots[0] = Stack::new(items::BOAT, 1);
+        g.inventory.selected = 0;
+        assert!(g.use_held(), "using a held boat next to a boat failed");
+        assert_eq!(g.riding_boat, Some(0), "held boat placed instead of mounting");
+        assert_eq!(g.boats.len(), 1, "a duplicate boat was placed");
     }
 
     #[test]
