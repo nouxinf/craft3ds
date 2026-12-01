@@ -420,6 +420,15 @@ impl WorldGen {
     ) {
         let base_x = chunk.cx * CHUNK_W as i32;
         let base_z = chunk.cz * CHUNK_W as i32;
+        // Most of the nine hubs around a chunk are nowhere near it. Bail out
+        // before walking their corridors, or every chunk pays for all of them.
+        if hx + MINESHAFT_REACH < base_x
+            || hx - MINESHAFT_REACH >= base_x + CHUNK_W as i32
+            || hz + MINESHAFT_REACH < base_z
+            || hz - MINESHAFT_REACH >= base_z + CHUNK_W as i32
+        {
+            return;
+        }
         // Main east-west corridor: three wide, three high, with a floor left
         // in place for the rails.
         for x in (hx - MINESHAFT_REACH)..=(hx + MINESHAFT_REACH) {
