@@ -78,12 +78,21 @@ pub struct WorldGen {
     river: Noise,
     cave: Noise,
     cave2: Noise,
+    ravine: Noise,
     trees: Noise,
 }
 
 const CAVE_STEP: usize = 4;
 const CAVE_XZ: usize = 5; // 0,4,8,12,16
 const CAVE_Y: usize = CHUNK_H / CAVE_STEP + 1;
+
+// Ravine profile: how far from the centre line is cut, at the rim and the floor.
+const RAVINE_RIM: f32 = 0.07;
+const RAVINE_FLOOR: f32 = 0.018;
+const RAVINE_BOTTOM: i32 = 8;
+
+const MINESHAFT_REGION: i32 = 8; // chunks
+const MINESHAFT_REACH: i32 = 44; // blocks from the hub along each corridor
 
 impl WorldGen {
     pub fn new(seed: u64) -> WorldGen {
@@ -97,8 +106,14 @@ impl WorldGen {
             river: Noise::new(seed ^ 0x6666),
             cave: Noise::new(seed ^ 0x7777),
             cave2: Noise::new(seed ^ 0x8888),
+            ravine: Noise::new(seed ^ 0x6A6A),
             trees: Noise::new(seed ^ 0x9999),
         }
+    }
+
+    /// Distance from the centre line of a ravine, in noise units.
+    fn ravine_line(&self, x: i32, z: i32) -> f32 {
+        self.ravine.fbm2(x as f32, z as f32, 2, 0.0026).abs()
     }
 
     /// Continuous terrain elevation before biome carving.
@@ -315,6 +330,59 @@ impl WorldGen {
             }
         }
 
+        // --- ravines ------------------------------------------------------
+        // A ravine is the same zero-crossing trick as a cave, but in two
+        // dimensions: a narrow band of the field is cut from the surface down
+        // to the lava layer, widening towards the rim so the walls slope.
+        for z in 0..CHUNK_W {
+            for x in 0..CHUNK_W {
+                let h = surf[z * CHUNK_W + x];
+                if h <= SEA_LEVEL + 6 {
+                    continue;
+                }
+                let wx = base_x + x as i32;
+                let wz = base_z + z as i32;
+                let n = self.ravine_line(wx, wz);
+                if n >= RAVINE_RIM {
+                    continue;
+                }
+                let depth = (h - RAVINE_BOTTOM).max(1) as f32;
+                let mut y = RAVINE_BOTTOM;
+                while y <= h {
+                    let t = ((y - RAVINE_BOTTOM) as f32 / depth).clamp(0.0, 1.0);
+                    let width = RAVINE_FLOOR + (RAVINE_RIM - RAVINE_FLOOR) * t;
+                    if n < width {
+                        let blk = chunk.get(x, y as usize, z);
+                        if blk != b::AIR && blk != b::BEDROCK && blk != b::WATER {
+                            chunk.set(
+                                x,
+                                y as usize,
+                                z,
+                                if y <= RAVINE_BOTTOM + 1 {
+                                    b::LAVA
+                                } else {
+                                    b::AIR
+                                },
+                            );
+                        }
+                    }
+                    y += 1;
+                }
+            }
+        }
+
+        // --- abandoned mineshafts -----------------------------------------
+        let rx = cx.div_euclid(MINESHAFT_REGION);
+        let rz = cz.div_euclid(MINESHAFT_REGION);
+        for mz in (rz - 1)..=(rz + 1) {
+            for mx in (rx - 1)..=(rx + 1) {
+                let Some((hx, hz, hy)) = self.mineshaft_hub(mx, mz) else {
+                    continue;
+                };
+                self.carve_mineshaft(&mut chunk, &surf, hx, hz, hy);
+            }
+        }
+
         // --- ore veins ----------------------------------------------------
         self.generate_ores(&mut chunk, cx, cz);
 
@@ -327,6 +395,75 @@ impl WorldGen {
         chunk.dirty_sections = u32::MAX;
         chunk.modified = false;
         chunk
+    }
+
+    /// The single mineshaft hub in a region of chunks, if this region has one.
+    fn mineshaft_hub(&self, rx: i32, rz: i32) -> Option<(i32, i32, i32)> {
+        let mut rng = Rng::from_pos(self.seed ^ 0x5A5A, rx, 0, rz);
+        if !rng.chance(0.7) {
+            return None;
+        }
+        let span = MINESHAFT_REGION * CHUNK_W as i32;
+        let hx = rx * span + rng.range_i(20, span - 20);
+        let hz = rz * span + rng.range_i(20, span - 20);
+        let hy = rng.range_i(18, 34);
+        Some((hx, hz, hy))
+    }
+
+    fn carve_mineshaft(
+        &self,
+        chunk: &mut Chunk,
+        surf: &[i32; 256],
+        hx: i32,
+        hz: i32,
+        hy: i32,
+    ) {
+        let base_x = chunk.cx * CHUNK_W as i32;
+        let base_z = chunk.cz * CHUNK_W as i32;
+        // Main east-west corridor: three wide, three high, with a floor left
+        // in place for the rails.
+        for x in (hx - MINESHAFT_REACH)..=(hx + MINESHAFT_REACH) {
+            for dz in -1..=1 {
+                for dy in 0..=2 {
+                    mine_carve(chunk, surf, base_x, base_z, x, hy + dy, hz + dz, hy);
+                }
+            }
+            mine_rail(chunk, surf, base_x, base_z, x, hy, hz);
+            if (x - hx).rem_euclid(7) == 0 {
+                for dy in 0..=2 {
+                    mine_place(chunk, base_x, base_z, x, hy + dy, hz - 2, b::PLANKS_OAK);
+                    mine_place(chunk, base_x, base_z, x, hy + dy, hz + 2, b::PLANKS_OAK);
+                }
+                for dz in -1..=1 {
+                    mine_place(chunk, base_x, base_z, x, hy + 2, hz + dz, b::PLANKS_OAK);
+                }
+            }
+            if (x - hx).rem_euclid(11) == 0 {
+                mine_place(chunk, base_x, base_z, x, hy, hz - 1, b::TORCH);
+            }
+        }
+        // Cross corridor on the north-south axis.
+        for z in (hz - MINESHAFT_REACH)..=(hz + MINESHAFT_REACH) {
+            for dx in -1..=1 {
+                for dy in 0..=2 {
+                    mine_carve(chunk, surf, base_x, base_z, hx + dx, hy + dy, z, hy);
+                }
+            }
+            mine_rail(chunk, surf, base_x, base_z, hx, hy, z);
+            if (z - hz).rem_euclid(7) == 0 && z != hz {
+                for dy in 0..=2 {
+                    mine_place(chunk, base_x, base_z, hx - 2, hy + dy, z, b::PLANKS_OAK);
+                    mine_place(chunk, base_x, base_z, hx + 2, hy + dy, z, b::PLANKS_OAK);
+                }
+                for dx in -1..=1 {
+                    mine_place(chunk, base_x, base_z, hx + dx, hy + 2, z, b::PLANKS_OAK);
+                }
+            }
+        }
+        // A few lights in the crossing so a player can find the hub.
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            mine_place(chunk, base_x, base_z, hx + dx, hy, hz + dz, b::TORCH);
+        }
     }
 
     fn generate_ores(&self, chunk: &mut Chunk, cx: i32, cz: i32) {
@@ -385,6 +522,11 @@ impl WorldGen {
             for x in 0..CHUNK_W {
                 let h = surf[z * CHUNK_W + x];
                 if h <= SEA_LEVEL {
+                    continue;
+                }
+                // A ravine may have taken the surface away; do not plant on air.
+                let ground = chunk.get(x, h as usize, z);
+                if ground == b::AIR || ground == b::WATER || ground == b::LAVA {
                     continue;
                 }
                 let biome = biome_of[z * CHUNK_W + x];
@@ -518,6 +660,10 @@ impl WorldGen {
         if ground <= SEA_LEVEL + 1 {
             return;
         }
+        // A ravine opens the surface here, so a tree would hang over the gap.
+        if ground > SEA_LEVEL + 6 && self.ravine_line(wx, wz) < RAVINE_RIM {
+            return;
+        }
         let (log, leaves) = match kind {
             TreeKind::Oak => (b::LOG_OAK, b::LEAVES_OAK),
             TreeKind::Birch => (b::LOG_BIRCH, b::LEAVES_BIRCH),
@@ -558,6 +704,91 @@ impl WorldGen {
                 }
             }
         }
+    }
+}
+
+fn chunk_map(base_x: i32, base_z: i32, x: i32, z: i32) -> Option<(usize, usize)> {
+    let tx = x - base_x;
+    let tz = z - base_z;
+    if tx < 0 || tx >= CHUNK_W as i32 || tz < 0 || tz >= CHUNK_W as i32 {
+        return None;
+    }
+    Some((tx as usize, tz as usize))
+}
+
+fn mine_carve(
+    chunk: &mut Chunk,
+    surf: &[i32; 256],
+    base_x: i32,
+    base_z: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    hy: i32,
+) {
+    let Some((tx, tz)) = chunk_map(base_x, base_z, x, z) else {
+        return;
+    };
+    if y < 1 || y >= CHUNK_H as i32 {
+        return;
+    }
+    // Never open a hole in the ground above a mineshaft.
+    if surf[tz * CHUNK_W + tx] <= hy + 4 {
+        return;
+    }
+    let blk = chunk.get(tx, y as usize, tz);
+    if blk == b::AIR || blk == b::BEDROCK || blk == b::WATER || blk == b::LAVA {
+        return;
+    }
+    chunk.set(tx, y as usize, tz, b::AIR);
+}
+
+fn mine_place(
+    chunk: &mut Chunk,
+    base_x: i32,
+    base_z: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    blk: u16,
+) {
+    let Some((tx, tz)) = chunk_map(base_x, base_z, x, z) else {
+        return;
+    };
+    if y < 0 || y >= CHUNK_H as i32 {
+        return;
+    }
+    let cur = chunk.get(tx, y as usize, tz);
+    if cur == b::BEDROCK || cur == b::WATER || cur == b::LAVA {
+        return;
+    }
+    chunk.set(tx, y as usize, tz, blk);
+}
+
+fn mine_rail(
+    chunk: &mut Chunk,
+    surf: &[i32; 256],
+    base_x: i32,
+    base_z: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    let Some((tx, tz)) = chunk_map(base_x, base_z, x, z) else {
+        return;
+    };
+    if y < 1 || y >= CHUNK_H as i32 {
+        return;
+    }
+    if surf[tz * CHUNK_W + tx] <= y + 4 {
+        return;
+    }
+    let below = chunk.get(tx, (y - 1) as usize, tz);
+    if below == b::AIR || below == b::WATER || below == b::LAVA {
+        return;
+    }
+    if chunk.get(tx, y as usize, tz) == b::AIR {
+        chunk.set(tx, y as usize, tz, b::RAIL);
     }
 }
 
@@ -757,6 +988,12 @@ mod tests {
         let c = g.generate(0, 0);
         for z in 0..16 {
             for x in 0..16 {
+                let wx = x as i32;
+                let wz = z as i32;
+                let h = g.surface_height(wx, wz);
+                if h > SEA_LEVEL + 6 && g.ravine_line(wx, wz) < RAVINE_RIM {
+                    continue; // a ravine is allowed to open this column
+                }
                 let h = c.height_at(x, z);
                 let top = c.get(x, h as usize, z);
                 assert!(
@@ -844,6 +1081,13 @@ mod tests {
                             cx * CHUNK_W as i32 + x as i32,
                             cz * CHUNK_W as i32 + z as i32,
                         );
+                        let wx = cx * CHUNK_W as i32 + x as i32;
+                        let wz = cz * CHUNK_W as i32 + z as i32;
+                        if surf > SEA_LEVEL + 6
+                            && gen.ravine_line(wx, wz) < RAVINE_RIM
+                        {
+                            continue; // ravines are meant to reach the surface
+                        }
                         let mut highest_air = None;
                         for y in (1..surf).rev() {
                             if chunk.get(x, y as usize, z) == blocks::b::AIR {
@@ -865,5 +1109,77 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ravines_open_the_surface_and_cut_deep() {
+        let g = WorldGen::new(2025);
+        let mut spot = None;
+        'search: for z in (-600..600).step_by(6) {
+            for x in (-600..600).step_by(6) {
+                let h = g.surface_height(x, z);
+                if h > SEA_LEVEL + 6 && g.ravine_line(x, z) < RAVINE_RIM {
+                    spot = Some((x, z, h));
+                    break 'search;
+                }
+            }
+        }
+        let (x, z, h) = spot.expect("no ravine in the search area");
+        let c = g.generate(x.div_euclid(16), z.div_euclid(16));
+        let lx = x.rem_euclid(16) as usize;
+        let lz = z.rem_euclid(16) as usize;
+        assert_eq!(
+            c.get(lx, h as usize, lz),
+            b::AIR,
+            "ravine did not open its own rim"
+        );
+        let air = (RAVINE_BOTTOM..=h)
+            .filter(|&y| c.get(lx, y as usize, lz) == b::AIR)
+            .count();
+        assert!(air > 20, "ravine only carved {air} air blocks");
+    }
+
+    #[test]
+    fn mineshafts_have_rails_supports_and_lights() {
+        let g = WorldGen::new(424242);
+        let mut hub = None;
+        'search: for rz in -4..=4 {
+            for rx in -4..=4 {
+                if let Some(h) = g.mineshaft_hub(rx, rz) {
+                    hub = Some(h);
+                    break 'search;
+                }
+            }
+        }
+        let (hx, hz, _hy) = hub.expect("no mineshaft hub in 81 regions");
+        let cx0 = (hx - 10).div_euclid(16);
+        let cx1 = (hx + 10).div_euclid(16);
+        let cz0 = (hz - 10).div_euclid(16);
+        let cz1 = (hz + 10).div_euclid(16);
+        let (mut rails, mut planks, mut torches) = (0, 0, 0);
+        for cx in cx0..=cx1 {
+            for cz in cz0..=cz1 {
+                let c = g.generate(cx, cz);
+                for y in 0..CHUNK_H {
+                    for z in 0..CHUNK_W {
+                        for x in 0..CHUNK_W {
+                            match c.get(x, y, z) {
+                                b::RAIL => {
+                                    rails += 1;
+                                    let below = c.get(x, y.saturating_sub(1), z);
+                                    assert_ne!(below, b::AIR, "rail floating at {x},{y},{z}");
+                                }
+                                b::PLANKS_OAK => planks += 1,
+                                b::TORCH => torches += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(rails > 10, "mineshaft has only {rails} rails");
+        assert!(planks > 0, "mineshaft has no support planks");
+        assert!(torches > 0, "mineshaft has no lights");
     }
 }
