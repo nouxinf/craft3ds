@@ -19,6 +19,7 @@
 .fvec fogcol           ; fog colour, alpha ignored
 
 .constf kconst(0.0, 1.0, 0.0, 0.0)
+.constf c255(0.0039215686, 0.0039215686, 0.0039215686, 0.0039215686)
 .alias zeros kconst.xxxx
 .alias ones  kconst.yyyy
 
@@ -58,7 +59,10 @@
 	min r2.x, ones, r2.x
 
 	; colour = mix(vertexColour, fogColour, fogFactor)
-	mov r5, inclr
+	; Integer attributes arrive 0..255 on this build's path, so normalise the
+	; baked light/AO before mixing with fog; otherwise every face clamps white.
+	mov r1, c255
+	mul r5, inclr, r1
 	add r3, fogcol, -r5
 	mad outclr, r3, r2.x, r5
 
