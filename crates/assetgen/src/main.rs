@@ -490,6 +490,82 @@ fn generate_tile(name: &str) -> Vec<u16> {
         }
         return px;
     }
+    // Rails, wire and repeaters are flat fittings. They used to fall through
+    // to the plant generator, so a rail line read as a row of green grass
+    // blades and redstone wire was nearly invisible.
+    if name == "rail" {
+        let sleeper = rgba4444(118, 78, 40, 255);
+        let sleeper_dark = rgba4444(82, 52, 25, 255);
+        let metal = rgba4444(176, 176, 182, 255);
+        let metal_dark = rgba4444(112, 112, 120, 255);
+        for y in 0..TILE_PX {
+            for x in 0..TILE_PX {
+                let c = if x == 4 || x == 11 {
+                    Some(metal)
+                } else if x == 5 || x == 10 {
+                    Some(metal_dark)
+                } else if y % 4 == 2 || y % 4 == 3 {
+                    if (2..14).contains(&x) {
+                        Some(if y % 4 == 2 { sleeper } else { sleeper_dark })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(c) = c {
+                    px[y * TILE_PX + x] = c;
+                }
+            }
+        }
+        return px;
+    }
+    if name == "redstone_wire" {
+        let wire = rgba4444(210, 32, 32, 255);
+        let bright = rgba4444(255, 92, 72, 255);
+        let dark = rgba4444(125, 18, 20, 255);
+        for y in 0..TILE_PX {
+            for x in 0..TILE_PX {
+                let h = (7..9).contains(&y);
+                let v = (7..9).contains(&x);
+                if h || v {
+                    let c = if (7..9).contains(&x) && (7..9).contains(&y) {
+                        bright
+                    } else if x == 7 || y == 7 {
+                        wire
+                    } else {
+                        dark
+                    };
+                    px[y * TILE_PX + x] = c;
+                }
+            }
+        }
+        return px;
+    }
+    if name == "repeater" {
+        let stone = rgba4444(126, 126, 126, 255);
+        let stone_dark = rgba4444(92, 92, 96, 255);
+        let wire = rgba4444(205, 30, 30, 255);
+        let torch = rgba4444(240, 70, 55, 255);
+        for y in 0..TILE_PX {
+            for x in 0..TILE_PX {
+                let border = x < 1 || y < 1 || x > 14 || y > 14;
+                let c = if border {
+                    stone_dark
+                } else if (4..6).contains(&y) && (2..14).contains(&x) {
+                    wire
+                } else if (10..13).contains(&y) && (4..6).contains(&x) {
+                    torch
+                } else if (10..13).contains(&y) && (11..13).contains(&x) {
+                    torch
+                } else {
+                    stone
+                };
+                px[y * TILE_PX + x] = c;
+            }
+        }
+        return px;
+    }
     // Doors and iron bars are fittings, not foliage. They were caught by the
     // alpha-0 palette branch below and drawn with the plant generator's green
     // fallback, so a placed door read as a vine and bars as grass.
