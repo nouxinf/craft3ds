@@ -105,21 +105,29 @@ fn block_box_intersects(bx: i32, by: i32, bz: i32, ub: UBox, aabb: Aabb) -> bool
 
 /// Move a body with collision response. `dt` is in seconds.
 pub fn move_body(world: &World, body: &mut Body, dt: f32) {
+    let grounded = body.on_ground;
+    move_body_grounded(world, body, dt, grounded);
+}
+
+/// Move a body whose caller has already cleared `on_ground` for this tick.
+/// `grounded` is the state from before gravity, so a walking body still steps
+/// over a low edge while an airborne one does not.
+pub fn move_body_grounded(world: &World, body: &mut Body, dt: f32, grounded: bool) {
     // Sub-step to avoid tunnelling.
     let speed = body.vel.len();
     let steps = ((speed * dt) / 0.25).ceil().max(1.0).min(8.0) as usize;
     let step_dt = dt / steps as f32;
     for _ in 0..steps {
-        move_axis(world, body, body.vel.x * step_dt, 0);
-        move_axis(world, body, body.vel.z * step_dt, 2);
-        move_axis(world, body, body.vel.y * step_dt, 1);
+        move_axis(world, body, body.vel.x * step_dt, 0, grounded);
+        move_axis(world, body, body.vel.z * step_dt, 2, grounded);
+        move_axis(world, body, body.vel.y * step_dt, 1, false);
     }
 }
 
 /// How far a body can rise to walk over a slab or the low half of a stair.
 const STEP_HEIGHT: f32 = 0.55;
 
-fn move_axis(world: &World, body: &mut Body, amount: f32, axis: usize) {
+fn move_axis(world: &World, body: &mut Body, amount: f32, axis: usize, can_step: bool) {
     if amount == 0.0 {
         return;
     }
@@ -158,7 +166,7 @@ fn move_axis(world: &World, body: &mut Body, amount: f32, axis: usize) {
     // it. The first try is at the raised height; it only wins if it gets the
     // body further than the floor-level slide did, so a full block is still a
     // wall (its top is above the raised feet).
-    if axis != 1 && amount != 0.0 && body.on_ground && lo.abs() < amount.abs() * 0.999 {
+    if axis != 1 && amount != 0.0 && can_step && lo.abs() < amount.abs() * 0.999 {
         let raised = v3(start.x, start.y + STEP_HEIGHT, start.z);
         if !collides(world, Aabb::entity(raised, body.width, body.height)) {
             let mut step_lo = 0.0f32;
@@ -405,8 +413,9 @@ impl Player {
         }
 
         let before_y = self.body.pos.y;
+        let was_grounded = self.body.on_ground;
         self.body.on_ground = false;
-        move_body(world, &mut self.body, dt);
+        move_body_grounded(world, &mut self.body, dt, was_grounded);
         self.on_ground = self.body.on_ground;
 
         // Fall damage.
@@ -852,8 +861,9 @@ impl Entity {
             self.body.vel.y = 8.0;
         }
 
+        let was_grounded = self.body.on_ground;
         self.body.on_ground = false;
-        move_body(world, &mut self.body, dt);
+        move_body_grounded(world, &mut self.body, dt, was_grounded);
         self.jumping = !self.body.on_ground;
 
         // Suffocation / void safety.
