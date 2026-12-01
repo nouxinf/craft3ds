@@ -527,7 +527,11 @@ pub fn raycast(world: &World, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<
     let mut t = 0.0f32;
     while t <= max_dist {
         let id = world.get_block(x, y, z);
-        if id != b::AIR && blocks::def(id).solid && !blocks::is_liquid(id) {
+        // Thin and non-solid blocks still have a hit cell: torches, levers,
+        // wires, rails, ladders and plants all have to be selectable, or the
+        // crosshair passes through them and they cannot be used or broken.
+        // Liquids stay transparent to the ray.
+        if id != b::AIR && !blocks::is_liquid(id) {
             return Some(RayHit {
                 x,
                 y,
@@ -1052,6 +1056,19 @@ mod tests {
         assert_eq!(hit.ny, 1);
         let miss = raycast(&w, v3(8.0, 12.0, 8.0), v3(0.0, 1.0, 0.0), 8.0);
         assert!(miss.is_none());
+    }
+
+    #[test]
+    fn raycast_targets_thin_blocks_and_passes_through_water() {
+        let mut w = flat_world(10, b::STONE);
+        w.set_block(8, 11, 8, b::LEVER);
+        let hit = raycast(&w, v3(8.5, 11.5, 10.0), v3(0.0, 0.0, -1.0), 4.0)
+            .expect("lever should be targetable");
+        assert_eq!((hit.x, hit.y, hit.z), (8, 11, 8));
+
+        w.set_block(8, 11, 8, b::WATER);
+        let through = raycast(&w, v3(8.5, 11.5, 10.0), v3(0.0, 0.0, -1.0), 4.0);
+        assert!(through.is_none(), "water must not stop the ray");
     }
 
     #[test]
