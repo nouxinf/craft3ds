@@ -394,11 +394,14 @@ const PLATE_DIR: [[UBox; 1]; 4] = [
 ];
 
 /// Torch leaning out of a wall, for each direction.
-const TORCH_WALL: [[UBox; 1]; 4] = [
-    [ub([11, 3, 6], [15, 13, 10])],
-    [ub([6, 3, 11], [10, 13, 15])],
-    [ub([1, 3, 6], [5, 13, 10])],
-    [ub([6, 3, 1], [10, 13, 5])],
+// A wall torch is two segments: the foot stays near the wall and the flame
+// leans out over the cell, so the silhouette reads as a torch instead of a
+// floor torch pushed to one side.
+const TORCH_WALL: [[UBox; 2]; 4] = [
+    [ub([11, 3, 6], [15, 8, 10]), ub([7, 8, 6], [11, 13, 10])],
+    [ub([6, 3, 11], [10, 8, 15]), ub([6, 8, 7], [10, 13, 11])],
+    [ub([1, 3, 6], [5, 8, 10]), ub([5, 8, 6], [9, 13, 10])],
+    [ub([6, 3, 1], [10, 8, 5]), ub([6, 8, 5], [10, 13, 9])],
 ];
 
 /// Stairs: [flipped][direction], each a bottom half plus the rising step.
