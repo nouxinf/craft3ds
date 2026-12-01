@@ -6,6 +6,7 @@
 .fvec texscale          ; (1, 1, 1, 1); integer attributes arrive already normalised
 
 .constf kconst(0.0, 1.0, 0.0, 0.0)
+.constf c255(0.0039215686, 0.0039215686, 0.0039215686, 0.0039215686)
 .alias ones kconst.yyyy
 
 .out outpos position
@@ -26,7 +27,10 @@
 	dp4 outpos.w, proj[3], r0
 
 	mov outtex0, inuv
-	mov outclr, inclr
+	; Integer attributes arrive as 0..255 on this path; normalise them so the
+	; combiner can use the colour instead of clamping every channel to white.
+	mov r1, c255
+	mul outclr, inclr, r1
 
 	end
 .end

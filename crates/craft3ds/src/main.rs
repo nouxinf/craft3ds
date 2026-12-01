@@ -85,6 +85,7 @@ enum ScriptCmd {
     /// unload, one per line, so the reload path is evidenced by coordinates.
     ReloadLog { frame: u32 },
     Check { frame: u32, x: i32, y: i32, z: i32 },
+    FurnaceState { frame: u32, x: i32, y: i32, z: i32 },
     /// Place a block with a state byte directly, so a headless run can show a
     /// shape in every orientation instead of aiming at its faces one by one.
     Set { frame: u32, x: i32, y: i32, z: i32, block: u16, state: u8 },
@@ -182,6 +183,12 @@ fn load_script() -> Vec<ScriptCmd> {
                 z: it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             }),
             ("check", Some(f), Some(x), Some(y)) => out.push(ScriptCmd::Check {
+                frame: f as u32,
+                x: x as i32,
+                y: y as i32,
+                z: it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            }),
+            ("fstate", Some(f), Some(x), Some(y)) => out.push(ScriptCmd::FurnaceState {
                 frame: f as u32,
                 x: x as i32,
                 y: y as i32,
@@ -770,6 +777,12 @@ impl App {
             self.game.time_of_day =
                 (self.game.time_of_day + dt / (craft_core::game::DAY_TICKS * TICK)).fract();
             self.game.update_daylight();
+            // Keep furnaces and fuses alive behind a container or crafting
+            // screen; the player and mobs stay paused with the UI. The pause
+            // menu itself still freezes everything.
+            if matches!(self.screen, Screen::Chest | Screen::Furnace | Screen::Craft) {
+                self.game.tick_background(dt);
+            }
         }
 
         // An interaction may have asked for a screen (a chest, a furnace or a
@@ -813,6 +826,18 @@ impl App {
                 ScriptCmd::Check { frame, x, y, z } if frame == self.frames => {
                     let id = self.game.world.get_block(x, y, z);
                     self.proof_append(&format!("check {x} {y} {z} {id}\n"));
+                }
+                ScriptCmd::FurnaceState { frame, x, y, z } if frame == self.frames => {
+                    if let Some(f) = self.game.furnaces.get(&(x, y, z)) {
+                        self.proof_append(&format!(
+                            "fstate {x} {y} {z} burn {:.2} max {:.2} cook {:.2} in {}x{} fuel {}x{} out {}x{}\n",
+                            f.burn, f.burn_max, f.cook,
+                            f.input.item, f.input.count, f.fuel.item, f.fuel.count,
+                            f.output.item, f.output.count
+                        ));
+                    } else {
+                        self.proof_append(&format!("fstate {x} {y} {z} missing\n"));
+                    }
                 }
                 ScriptCmd::Set {
                     frame,
@@ -2652,8 +2677,8 @@ impl App {
 
     fn draw_painter_top(&mut self, p: &ui::Painter) {
         let m = ortho(gfx::TOP_W as f32, gfx::TOP_H as f32);
-        // Fills go through the untextured pass: it renders the vertex colour
-        // exactly, while a textured fill sampled the bound atlas instead.
+        // Fills are textured with a white texel and modulated by the vertex
+        // colour (see ui::solid_uv), so one pass covers fills, icons and text.
         self.gfx.flat_begin(&m);
         self.gfx.draw_flat(&p.verts, 0, false);
         self.gfx.draw_flat(&p.tex_verts, 0, false);

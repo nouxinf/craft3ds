@@ -25,7 +25,7 @@ fn solid_uv() -> [f32; 2] {
     // Fills are drawn texture-modulated, so the sampled texel must be pure
     // white: sampling the grey stone tile crushed every dark panel colour to
     // near-invisibility and washed out the rest.
-    let t = tile::STONE as f32;
+    let t = tile::WOOL_WHITE as f32;
     let tx = (t % 16.0) * 16.0 + 8.0;
     let ty = (t / 16.0).floor() * 16.0 + 8.0;
     // Same bottom-up storing as the terrain atlas: flip V to hit this tile.
