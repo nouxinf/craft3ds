@@ -21,6 +21,15 @@ pub const TICK: f32 = 1.0 / 20.0;
 /// instead of stalling a frame, and a still lake costs nothing at all.
 pub const FLUID_BUDGET: usize = 48;
 
+const NEIGHBOURS6: [(i32, i32, i32); 6] = [
+    (1, 0, 0),
+    (-1, 0, 0),
+    (0, 1, 0),
+    (0, -1, 0),
+    (0, 0, 1),
+    (0, 0, -1),
+];
+
 pub const CHEST_SLOTS: usize = 27;
 /// Seconds one item takes to smelt, matching Beta 1.8's ten-second cook.
 const SMELT_SECONDS: f32 = 10.0;
@@ -109,6 +118,8 @@ pub struct Stats {
     pub use_fail: u32,
     /// Liquid cells whose flow state changed this session.
     pub fluid_updates: u32,
+    /// TNT blocks that have gone off this session.
+    pub tnt_exploded: u32,
 }
 
 /// Mid-morning, as a fraction of the 24-hour clock. A fresh world and a resumed
@@ -185,6 +196,8 @@ pub struct Game {
     /// first opened, so a placed-and-never-touched chest costs nothing.
     pub chests: HashMap<(i32, i32, i32), Box<[Stack; CHEST_SLOTS]>>,
     pub furnaces: HashMap<(i32, i32, i32), Furnace>,
+    /// Lit TNT and the seconds left on its fuse.
+    tnt_fuses: HashMap<(i32, i32, i32), f32>,
     /// Set by using a block; the platform layer drains it and opens the screen.
     open_ui: Option<OpenUi>,
 }
@@ -232,6 +245,7 @@ impl Game {
             fluid_changes: Vec::new(),
             chests: HashMap::new(),
             furnaces: HashMap::new(),
+            tnt_fuses: HashMap::new(),
             open_ui: None,
         };
         // Generate the spawn area and find dry land, so the player never starts
@@ -585,6 +599,7 @@ impl Game {
         // Liquid disturbed earlier flows a bounded number of cells per tick.
         self.tick_fluids();
         self.tick_furnaces(dt);
+        self.tick_tnt(dt);
 
         // Messages fade.
         for m in self.messages.iter_mut() {
@@ -748,6 +763,10 @@ impl Game {
         self.relight_at(x, y, z);
         // Removing a block can open a path for a neighbouring liquid.
         self.schedule_fluids_around(x, y, z);
+        // And it can cut a redstone circuit.
+        if self.redstone_near(x, y, z) {
+            self.update_redstone_at(x, y, z);
+        }
         if !creative {
             match def.drop {
                 blocks::Drop::Nothing => {}
@@ -865,6 +884,312 @@ impl Game {
                 }
             }
         }
+    }
+
+    fn redstone_near(&self, x: i32, y: i32, z: i32) -> bool {
+        let is_part = |id: u16| {
+            matches!(
+                id,
+                b::REDSTONE_WIRE | b::REPEATER | b::LEVER | b::REDSTONE_TORCH
+            )
+        };
+        if is_part(self.world.get_block(x, y, z)) {
+            return true;
+        }
+        NEIGHBOURS6.iter().any(|d| {
+            is_part(self.world.get_block(x + d.0, y + d.1, z + d.2))
+        })
+    }
+
+    fn toggle_lever(&mut self, x: i32, y: i32, z: i32) -> bool {
+        if self.world.get_block(x, y, z) != b::LEVER {
+            return false;
+        }
+        let state = self.world.get_state(x, y, z) ^ blocks::LEVER_ON;
+        if self.world.set_block_state(x, y, z, b::LEVER, state) {
+            self.dirty_save = true;
+            self.update_redstone_at(x, y, z);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Recompute the wire/repeater network touching one cell.
+    ///
+    /// A redstone network is small, so a fixed point over its cells is both
+    /// cheaper and easier to reason about than scheduling power updates. Power
+    /// starts at 15 at a lever or torch and loses one per wire; a repeater is a
+    /// diode that only feeds the cell in front of it.
+    fn update_redstone_at(&mut self, x: i32, y: i32, z: i32) {
+        let is_net = |id: u16| matches!(id, b::REDSTONE_WIRE | b::REPEATER);
+        let mut cells: Vec<(i32, i32, i32)> = Vec::new();
+        let mut seen: HashSet<(i32, i32, i32)> = HashSet::new();
+        let mut queue: VecDeque<(i32, i32, i32)> = VecDeque::new();
+        let mut seed = |p: (i32, i32, i32),
+                        cells: &mut Vec<(i32, i32, i32)>,
+                        seen: &mut HashSet<(i32, i32, i32)>,
+                        queue: &mut VecDeque<(i32, i32, i32)>| {
+            if is_net(self.world.get_block(p.0, p.1, p.2)) && seen.insert(p) {
+                cells.push(p);
+                queue.push_back(p);
+            }
+        };
+        seed((x, y, z), &mut cells, &mut seen, &mut queue);
+        for d in NEIGHBOURS6 {
+            seed((x + d.0, y + d.1, z + d.2), &mut cells, &mut seen, &mut queue);
+        }
+        while let Some(p) = queue.pop_front() {
+            for d in NEIGHBOURS6 {
+                let n = (p.0 + d.0, p.1 + d.1, p.2 + d.2);
+                if !self.world.is_loaded(n.0, n.2) {
+                    continue;
+                }
+                if is_net(self.world.get_block(n.0, n.1, n.2)) && seen.insert(n) {
+                    cells.push(n);
+                    queue.push_back(n);
+                }
+            }
+        }
+        if cells.is_empty() {
+            return;
+        }
+
+        let mut power: HashMap<(i32, i32, i32), u8> =
+            cells.iter().map(|p| (*p, 0)).collect();
+        for _ in 0..16 {
+            let snap = power.clone();
+            let mut changed = false;
+            for &p in &cells {
+                let id = self.world.get_block(p.0, p.1, p.2);
+                let state = self.world.get_state(p.0, p.1, p.2);
+                let new = if id == b::REDSTONE_WIRE {
+                    let mut best = 0u8;
+                    for d in NEIGHBOURS6 {
+                        let n = (p.0 + d.0, p.1 + d.1, p.2 + d.2);
+                        let nid = self.world.get_block(n.0, n.1, n.2);
+                        let ns = self.world.get_state(n.0, n.1, n.2);
+                        let v = match nid {
+                            b::LEVER => {
+                                if ns & blocks::LEVER_ON != 0 {
+                                    15
+                                } else {
+                                    0
+                                }
+                            }
+                            b::REDSTONE_TORCH => 15,
+                            b::REDSTONE_WIRE => {
+                                snap.get(&n).copied().unwrap_or(0).saturating_sub(1)
+                            }
+                            b::REPEATER => {
+                                let nrm = blocks::DIR_NORMALS
+                                    [(ns & blocks::STATE_DIR_MASK) as usize];
+                                let front = (n.0 + nrm[0], n.1, n.2 + nrm[2]);
+                                if front == p {
+                                    snap.get(&n).copied().unwrap_or(0)
+                                } else {
+                                    0
+                                }
+                            }
+                            _ => 0,
+                        };
+                        best = best.max(v);
+                    }
+                    best
+                } else {
+                    // Repeater: powered by the cell behind it.
+                    let nrm = blocks::DIR_NORMALS[(state & blocks::STATE_DIR_MASK) as usize];
+                    let back = (p.0 - nrm[0], p.1, p.2 - nrm[2]);
+                    let mut on = false;
+                    for d in NEIGHBOURS6 {
+                        let n = (p.0 + d.0, p.1 + d.1, p.2 + d.2);
+                        if n != back {
+                            continue;
+                        }
+                        let nid = self.world.get_block(n.0, n.1, n.2);
+                        let ns = self.world.get_state(n.0, n.1, n.2);
+                        on = match nid {
+                            b::LEVER => ns & blocks::LEVER_ON != 0,
+                            b::REDSTONE_TORCH => true,
+                            b::REDSTONE_WIRE => snap.get(&n).copied().unwrap_or(0) > 0,
+                            b::REPEATER => snap.get(&n).copied().unwrap_or(0) > 0,
+                            _ => false,
+                        };
+                    }
+                    if on {
+                        15
+                    } else {
+                        0
+                    }
+                };
+                if new != snap[&p] {
+                    changed = true;
+                }
+                power.insert(p, new);
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        for &p in &cells {
+            let id = self.world.get_block(p.0, p.1, p.2);
+            let state = self.world.get_state(p.0, p.1, p.2);
+            let pw = power[&p];
+            if id == b::REDSTONE_WIRE {
+                let want = blocks::wire_state(pw);
+                if want != state && self.world.set_block_state(p.0, p.1, p.2, id, want) {
+                    self.dirty_save = true;
+                }
+            } else if id == b::REPEATER {
+                let want = (state & !blocks::REPEATER_POWERED)
+                    | if pw > 0 {
+                        blocks::REPEATER_POWERED
+                    } else {
+                        0
+                    };
+                if want != state && self.world.set_block_state(p.0, p.1, p.2, id, want) {
+                    self.dirty_save = true;
+                }
+            }
+        }
+
+        // Wire is the only thing that drives mechanisms beside it. Doors are
+        // opened by power and closed again when it goes away.
+        for &p in &cells {
+            if self.world.get_block(p.0, p.1, p.2) != b::REDSTONE_WIRE {
+                continue;
+            }
+            let powered = power[&p] > 0;
+            for d in NEIGHBOURS6 {
+                let n = (p.0 + d.0, p.1 + d.1, p.2 + d.2);
+                match self.world.get_block(n.0, n.1, n.2) {
+                    b::TNT if powered => self.ignite_tnt(n.0, n.1, n.2, 4.0),
+                    b::DOOR_WOOD | b::DOOR_IRON => {
+                        self.set_door_powered(n.0, n.1, n.2, powered)
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn set_door_powered(&mut self, x: i32, y: i32, z: i32, open: bool) {
+        let id = self.world.get_block(x, y, z);
+        if !matches!(id, b::DOOR_WOOD | b::DOOR_IRON) {
+            return;
+        }
+        let state = self.world.get_state(x, y, z);
+        let base_y = if state & blocks::DOOR_UPPER != 0 {
+            y - 1
+        } else {
+            y
+        };
+        let mut changed = false;
+        for dy in 0..2 {
+            let yy = base_y + dy;
+            if self.world.get_block(x, yy, z) != id {
+                continue;
+            }
+            let s = self.world.get_state(x, yy, z);
+            let want = if open {
+                s | blocks::DOOR_OPEN
+            } else {
+                s & !blocks::DOOR_OPEN
+            };
+            if want != s && self.world.set_block_state(x, yy, z, id, want) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.relight_at(x, base_y, z);
+            self.relight_at(x, base_y + 1, z);
+            self.dirty_save = true;
+        }
+    }
+
+    fn ignite_tnt(&mut self, x: i32, y: i32, z: i32, fuse: f32) {
+        if self.world.get_block(x, y, z) == b::TNT {
+            self.tnt_fuses.entry((x, y, z)).or_insert(fuse);
+        }
+    }
+
+    fn tick_tnt(&mut self, dt: f32) {
+        if self.tnt_fuses.is_empty() {
+            return;
+        }
+        let mut boom: Vec<(i32, i32, i32)> = Vec::new();
+        for (pos, fuse) in self.tnt_fuses.iter_mut() {
+            *fuse -= dt;
+            if *fuse <= 0.0 {
+                boom.push(*pos);
+            }
+        }
+        for pos in boom {
+            self.tnt_fuses.remove(&pos);
+            if self.world.get_block(pos.0, pos.1, pos.2) == b::TNT {
+                self.explode(pos.0, pos.1, pos.2, 4.0);
+            }
+        }
+    }
+
+    fn explode(&mut self, cx: i32, cy: i32, cz: i32, radius: f32) {
+        let r = radius.ceil() as i32;
+        let mut touched: Vec<ChunkPos> = Vec::new();
+        let mut chained: Vec<(i32, i32, i32)> = Vec::new();
+        for dy in -r..=r {
+            for dz in -r..=r {
+                for dx in -r..=r {
+                    if (dx * dx + dy * dy + dz * dz) as f32 > radius * radius {
+                        continue;
+                    }
+                    let (x, y, z) = (cx + dx, cy + dy, cz + dz);
+                    if y < 0 || y >= CHUNK_H as i32 || !self.world.is_loaded(x, z) {
+                        continue;
+                    }
+                    let id = self.world.get_block(x, y, z);
+                    if id == b::AIR || id == b::BEDROCK {
+                        continue;
+                    }
+                    // Another charge in range goes off a moment later.
+                    if id == b::TNT && (dx != 0 || dy != 0 || dz != 0) {
+                        chained.push((x, y, z));
+                        continue;
+                    }
+                    if self.world.set_block(x, y, z, b::AIR) {
+                        let pos = ChunkPos::from_block(x, z);
+                        if !touched.contains(&pos) {
+                            touched.push(pos);
+                        }
+                    }
+                }
+            }
+        }
+        for (x, y, z) in chained {
+            self.ignite_tnt(x, y, z, 1.0);
+        }
+        for pos in touched {
+            if let Some(c) = self.world.chunks.get_mut(&pos) {
+                light::relight_chunk(c);
+            }
+            self.world.mark_dirty(pos.0, pos.1);
+        }
+        let centre = v3(cx as f32 + 0.5, cy as f32 + 0.5, cz as f32 + 0.5);
+        for e in self.entities.iter_mut() {
+            let d = e.body.pos.sub(centre).len();
+            if d < radius {
+                e.damage((radius - d) * 4.0);
+            }
+        }
+        if !self.player.dead {
+            let d = self.player.body.pos.sub(centre).len();
+            if d < radius {
+                self.player.damage((radius - d) * 2.0);
+            }
+        }
+        self.stats.tnt_exploded += 1;
+        self.dirty_save = true;
+        self.message("Boom");
     }
 
     /// The screen an interaction asked for, if any. Draining it clears it so a
@@ -1075,6 +1400,7 @@ impl Game {
         let id = self.world.get_block(hit.x, hit.y, hit.z);
         match id {
             b::DOOR_WOOD | b::DOOR_IRON => self.toggle_door(hit.x, hit.y, hit.z),
+            b::LEVER => self.toggle_lever(hit.x, hit.y, hit.z),
             b::CHEST => {
                 self.open_container(ContainerRef {
                     kind: ContainerKind::Chest,
@@ -1278,6 +1604,11 @@ impl Game {
             let q = (self.player.yaw / std::f32::consts::FRAC_PI_2).round() as i32;
             q.rem_euclid(4) as u8
         };
+        // A repeater is a diode, so its direction comes from the player rather
+        // than from the face that was clicked.
+        if block == b::REPEATER {
+            return blocks::make_state(yaw_dir, false, false);
+        }
         let face_dir = match face {
             (1, 0, 0) => Some(0u8),
             (0, 0, 1) => Some(1),
@@ -1463,6 +1794,9 @@ impl Game {
             self.stats.blocks_placed += 1;
             self.relight_at(x, y, z);
             self.schedule_fluids_around(x, y, z);
+            if self.redstone_near(x, y, z) {
+                self.update_redstone_at(x, y, z);
+            }
             self.dirty_save = true;
             true
         } else {
@@ -2791,5 +3125,84 @@ mod tests {
             g.tick_furnaces(0.1);
         }
         assert_eq!(g.world.get_block(8, 10, 8), b::FURNACE);
+    }
+
+    #[test]
+    fn wire_carries_power_from_a_lever_and_fades_with_distance() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        g.world
+            .set_block_state(3, 10, 8, b::LEVER, blocks::LEVER_ON);
+        for x in 4..=6 {
+            g.world.set_block(x, 10, 8, b::REDSTONE_WIRE);
+        }
+        g.update_redstone_at(4, 10, 8);
+        assert_eq!(blocks::wire_power(g.world.get_state(4, 10, 8)), 15);
+        assert_eq!(blocks::wire_power(g.world.get_state(5, 10, 8)), 14);
+        assert_eq!(blocks::wire_power(g.world.get_state(6, 10, 8)), 13);
+        // Turning the lever off drains the whole run.
+        assert!(g.toggle_lever(3, 10, 8));
+        for x in 4..=6 {
+            assert_eq!(
+                blocks::wire_power(g.world.get_state(x, 10, 8)),
+                0,
+                "wire at {x} stayed powered"
+            );
+        }
+    }
+
+    #[test]
+    fn a_repeater_is_a_diode() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        g.world.set_block_state(4, 10, 8, b::LEVER, blocks::LEVER_ON);
+        g.world.set_block(5, 10, 8, b::REDSTONE_WIRE); // back
+        // Facing +X: input from the west, output to the east.
+        g.world.set_block(6, 10, 8, b::REPEATER);
+        g.world.set_block(7, 10, 8, b::REDSTONE_WIRE); // front
+        g.update_redstone_at(5, 10, 8);
+        assert_eq!(blocks::wire_power(g.world.get_state(7, 10, 8)), 15);
+        assert_ne!(
+            g.world.get_state(6, 10, 8) & blocks::REPEATER_POWERED,
+            0,
+            "repeater did not switch on"
+        );
+        // Now drive the front side only: a diode must not feed its back.
+        g.world.set_block(4, 10, 8, b::AIR);
+        g.world.set_block_state(8, 10, 8, b::LEVER, blocks::LEVER_ON);
+        g.update_redstone_at(7, 10, 8);
+        assert_eq!(blocks::wire_power(g.world.get_state(5, 10, 8)), 0);
+        assert_eq!(
+            g.world.get_state(6, 10, 8) & blocks::REPEATER_POWERED,
+            0,
+            "a repeater fed from the front should stay off"
+        );
+    }
+
+    #[test]
+    fn powered_wire_opens_a_door_and_ignites_tnt() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        // Door at x=8, wire at x=7, lever at x=6.
+        g.world.set_block(8, 10, 8, b::DOOR_WOOD);
+        g.world.set_block(8, 11, 8, b::DOOR_WOOD);
+        g.world
+            .set_block_state(8, 11, 8, b::DOOR_WOOD, blocks::DOOR_UPPER);
+        g.world.set_block(7, 10, 8, b::REDSTONE_WIRE);
+        g.world
+            .set_block_state(6, 10, 8, b::LEVER, blocks::LEVER_ON);
+        g.world.set_block(7, 10, 9, b::TNT);
+        let tnt = (7, 10, 9);
+        g.update_redstone_at(7, 10, 8);
+        assert_ne!(g.world.get_state(8, 10, 8) & blocks::DOOR_OPEN, 0);
+        assert_ne!(g.world.get_state(8, 11, 8) & blocks::DOOR_OPEN, 0);
+        assert!(g.tnt_fuses.contains_key(&tnt), "TNT did not light");
+        // Cutting the lever closes the door again.
+        assert!(g.toggle_lever(6, 10, 8));
+        assert_eq!(g.world.get_state(8, 10, 8) & blocks::DOOR_OPEN, 0);
+        // The fuse burns down and the charge removes itself.
+        g.tick_tnt(5.0);
+        assert_eq!(g.world.get_block(tnt.0, tnt.1, tnt.2), b::AIR);
+        assert_eq!(g.stats.tnt_exploded, 1);
     }
 }

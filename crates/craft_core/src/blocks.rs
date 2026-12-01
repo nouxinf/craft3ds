@@ -270,6 +270,8 @@ pub enum Shape {
     Inset,
     /// Stairs: a half slab with a step on the side it rises towards.
     Stairs,
+    /// Flat plate lying on the floor (redstone wire, rails).
+    Flat,
 }
 
 // ---------------------------------------------------------------------------
@@ -299,6 +301,24 @@ pub const STATE_FALLING: u8 = 0b1000_0000;
 pub const DOOR_OPEN: u8 = 0b0100;
 pub const DOOR_UPPER: u8 = 0b1000;
 pub const DOOR_HINGE: u8 = 0b0001_0000;
+
+// Redstone components use the same byte for their own purposes: wire bits
+// 4..7 carry power 0..15, a lever bit 4 is on, and a repeater bit 4 is powered
+// with its delay in bits 5..6.
+pub const LEVER_ON: u8 = 0b0001_0000;
+pub const REPEATER_POWERED: u8 = 0b0001_0000;
+pub const REPEATER_DELAY_SHIFT: u8 = 5;
+pub const REPEATER_DELAY_MASK: u8 = 0b0110_0000;
+
+#[inline]
+pub fn wire_power(state: u8) -> u8 {
+    state >> 4
+}
+
+#[inline]
+pub fn wire_state(power: u8) -> u8 {
+    (power & 15) << 4
+}
 
 /// Horizontal normals for the four direction codes.
 pub const DIR_NORMALS: [[i32; 3]; 4] = [[1, 0, 0], [0, 0, 1], [-1, 0, 0], [0, 0, -1]];
@@ -343,6 +363,7 @@ const POST: &[UBox] = &[ub([6, 0, 6], [10, 10, 10])];
 const PANE: &[UBox] = &[ub([7, 0, 0], [9, 16, 16])];
 const FENCE: &[UBox] = &[ub([6, 0, 6], [10, 24, 10])];
 const INSET: &[UBox] = &[ub([1, 0, 1], [15, 16, 15])];
+const FLAT: &[UBox] = &[ub([0, 0, 0], [16, 1, 16])];
 const NONE: &[UBox] = &[];
 
 /// Flat panel against one side, for each direction.
@@ -439,6 +460,7 @@ impl Shape {
             }
             Shape::WallPlate => &PLATE_DIR[dir],
             Shape::Inset => INSET,
+            Shape::Flat => FLAT,
         }
     }
 
@@ -606,14 +628,14 @@ blocks! {
     FIRE { name: "fire", tex: tex_all(tile::FIRE), shape: Shape::Cross, solid: false, opaque: false, light: 15, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::Nothing },
     MOB_SPAWNER { name: "mob_spawner", tex: tex_all(tile::MOB_SPAWNER), shape: Shape::Cube, solid: true, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 5.0, tool: Tool::Pickaxe, drop: Drop::Nothing },
     CHEST { name: "chest", tex: [tile::CHEST_SIDE, tile::CHEST_SIDE, tile::CHEST_TOP, tile::CHEST_TOP, tile::CHEST_FRONT, tile::CHEST_SIDE], shape: Shape::Cube, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 2.5, tool: Tool::Axe, drop: Drop::SelfBlock },
-    REDSTONE_WIRE { name: "redstone_wire", tex: tex_all(tile::REDSTONE_WIRE), shape: Shape::WallPlate, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::Item(crate::items::REDSTONE) },
+    REDSTONE_WIRE { name: "redstone_wire", tex: tex_all(tile::REDSTONE_WIRE), shape: Shape::Flat, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::Item(crate::items::REDSTONE) },
     CRAFTING_TABLE { name: "crafting_table", tex: [tile::CRAFTING_TABLE_SIDE, tile::CRAFTING_TABLE_FRONT, tile::CRAFTING_TABLE_TOP, tile::PLANKS_OAK, tile::CRAFTING_TABLE_SIDE, tile::CRAFTING_TABLE_FRONT], shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 2.5, tool: Tool::Axe, drop: Drop::SelfBlock },
     WHEAT { name: "wheat", tex: tex_all(tile::WHEAT), shape: Shape::Cross, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::Item(crate::items::SEEDS) },
     FARMLAND { name: "farmland", tex: tex_tsb(tile::FARMLAND, tile::DIRT, tile::DIRT), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.6, tool: Tool::Shovel, drop: Drop::Block(b::DIRT) },
     FURNACE { name: "furnace", tex: [tile::FURNACE_SIDE, tile::FURNACE_SIDE, tile::FURNACE_TOP, tile::FURNACE_TOP, tile::FURNACE_FRONT, tile::FURNACE_SIDE], shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 3.5, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
     FURNACE_LIT { name: "furnace_lit", tex: [tile::FURNACE_SIDE, tile::FURNACE_SIDE, tile::FURNACE_TOP, tile::FURNACE_TOP, tile::FURNACE_FRONT_LIT, tile::FURNACE_SIDE], shape: Shape::Cube, solid: true, opaque: true, light: 13, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 3.5, tool: Tool::Pickaxe, drop: Drop::Block(b::FURNACE) },
     LADDER { name: "ladder", tex: tex_all(tile::LADDER), shape: Shape::WallPlate, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 0.4, tool: Tool::Axe, drop: Drop::SelfBlock },
-    RAIL { name: "rail", tex: tex_all(tile::RAIL), shape: Shape::WallPlate, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.7, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    RAIL { name: "rail", tex: tex_all(tile::RAIL), shape: Shape::Flat, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.7, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
     LEVER { name: "lever", tex: tex_all(tile::LEVER), shape: Shape::Post, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 0.5, tool: Tool::None, drop: Drop::SelfBlock },
     REDSTONE_TORCH { name: "redstone_torch", tex: tex_all(tile::REDSTONE_TORCH), shape: Shape::Post, solid: false, opaque: false, light: 7, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::Item(crate::items::REDSTONE) },
     SNOW_LAYER { name: "snow_layer", tex: tex_all(tile::SNOW), shape: Shape::SlabLower, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: true, liquid: false, hardness: 0.1, tool: Tool::Shovel, drop: Drop::Nothing },
