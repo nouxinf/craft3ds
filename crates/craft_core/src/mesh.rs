@@ -525,15 +525,35 @@ fn emit_liquid(
     for face in [0usize, 1, 4, 5] {
         let n = blocks::FACE_NORMALS[face];
         let nb = world.get_block(wx + n[0], wy + n[1], wz + n[2]);
-        if nb == id || blocks::is_opaque(nb) {
+        if blocks::is_opaque(nb) {
             continue;
+        }
+        let mut y0 = 0u8;
+        if nb == id {
+            // A neighbouring cell of the same liquid only hides this side up
+            // to its own surface. Its top follows the same rules as ours, so a
+            // shallower neighbour exposes a step band instead of leaving a
+            // hole between two flat surfaces.
+            let ns = world.get_state(wx + n[0], wy + n[1], wz + n[2]);
+            let n_above = world.get_block(wx + n[0], wy + 1, wz + n[2]);
+            let n_top = if (blocks::is_liquid(n_above) && n_above == id)
+                || blocks::liquid_falling(ns)
+            {
+                16
+            } else {
+                blocks::liquid_height(ns)
+            };
+            if n_top >= top {
+                continue;
+            }
+            y0 = n_top;
         }
         let dim = if face == 0 || face == 1 {
             [16u8, top, 1u8]
         } else {
             [1, top, 16]
         };
-        emit_face_quad(out, tile, face, lx, ly, lz, [0, 0, 0], dim, light);
+        emit_face_quad(out, tile, face, lx, ly, lz, [0, y0, 0], dim, light);
     }
     // Bottom face.
     let below = world.get_block(wx, wy - 1, wz);
@@ -771,5 +791,33 @@ mod tests {
         w.insert_chunk(c);
         let (_, trans) = build_section(&w, ChunkPos(0, 0), 0, 1.0);
         assert!(!trans.is_empty(), "tall grass produced no geometry");
+    }
+
+    #[test]
+    fn liquid_step_between_levels_is_closed() {
+        let mut w = World::new(1);
+        let mut c = Chunk::new(0, 0);
+        c.set_state(4, 8, 4, b::WATER, blocks::liquid_state(0, false));
+        c.set_state(5, 8, 4, b::WATER, blocks::liquid_state(7, false));
+        c.recalc_height();
+        w.insert_chunk(c);
+        let (_, trans) = build_section(&w, ChunkPos(0, 0), 0, 1.0);
+        // The source's +X face is against the shallow cell. It has to expose a
+        // vertical band from the shallow surface up to the source surface, not
+        // vanish because both cells are water.
+        let mut step_quads = 0;
+        for q in trans.indices.chunks(6) {
+            let vs: Vec<_> = q[..4]
+                .iter()
+                .map(|i| &trans.verts[*i as usize])
+                .collect();
+            let at_edge = vs.iter().all(|v| (v.pos[0] - 5.0).abs() < 0.01);
+            let low = vs.iter().any(|v| v.pos[1] - 8.0 < 3.0 / 16.0);
+            let high = vs.iter().any(|v| v.pos[1] - 8.0 > 13.0 / 16.0);
+            if at_edge && low && high {
+                step_quads += 1;
+            }
+        }
+        assert_eq!(step_quads, 1, "the level step between two water cells is open");
     }
 }
