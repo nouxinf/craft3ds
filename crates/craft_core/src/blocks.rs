@@ -820,7 +820,11 @@ mod tests {
     #[test]
     fn wall_torch_leans_out_of_its_wall() {
         let east = Shape::Post.boxes_state(make_state(0, false, true));
-        assert!(east[0].min[0] >= 10, "a floor torch on the east wall");
+        assert!(east[0].min[0] >= 10, "the foot stays near the east wall");
+        assert!(
+            east[1].min[0] < east[0].min[0],
+            "the tip leans out of the east wall"
+        );
         let floor = Shape::Post.boxes_state(0);
         assert_eq!(floor[0].min[0], 6);
     }
