@@ -64,13 +64,14 @@ pub const ENDER_PEARL: u16 = FIRST_ITEM + 52;
 pub const LEATHER: u16 = FIRST_ITEM + 53;
 pub const WATER_BUCKET: u16 = FIRST_ITEM + 54;
 pub const LAVA_BUCKET: u16 = FIRST_ITEM + 55;
+pub const MINECART: u16 = FIRST_ITEM + 56;
 
 // Drops referenced from the block table.
 pub const SAPLING_OAK_ITEM: u16 = b::SAPLING_OAK;
 pub const SAPLING_SPRUCE_ITEM: u16 = b::SAPLING_SPRUCE;
 pub const SAPLING_BIRCH_ITEM: u16 = b::SAPLING_BIRCH;
 
-pub const LAST_ITEM: u16 = LAVA_BUCKET;
+pub const LAST_ITEM: u16 = MINECART;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ItemKind {
@@ -331,6 +332,13 @@ pub static ITEMS: &[ItemDef] = &[
     ItemDef {
         name: "lava_bucket",
         icon: crate::blocks::ic::LAVA_BUCKET,
+        max_stack: 1,
+        kind: ItemKind::Material,
+        fuel: 0,
+    },
+    ItemDef {
+        name: "minecart",
+        icon: crate::blocks::ic::MINECART,
         max_stack: 1,
         kind: ItemKind::Material,
         fuel: 0,
@@ -966,9 +974,10 @@ mod tests {
         assert_eq!(name_of(DIAMOND), "diamond");
         assert_eq!(name_of(b::STONE), "stone");
         assert_eq!(ITEMS[0].name, "stick");
-        assert_eq!(ITEMS[ITEMS.len() - 1].name, "lava_bucket");
+        assert_eq!(ITEMS[ITEMS.len() - 1].name, "minecart");
         assert_eq!(name_of(WATER_BUCKET), "water_bucket");
         assert_eq!(name_of(LAVA_BUCKET), "lava_bucket");
+        assert_eq!(name_of(MINECART), "minecart");
     }
 
     #[test]

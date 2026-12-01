@@ -139,6 +139,16 @@ const DETACHED_BUDGET: usize = 2 * 1024 * 1024;
 /// keeps its full range.
 const RESUME_PITCH_LIMIT: f32 = 0.18;
 
+/// A minecart is a small platform that only travels on rails. It is kept out of
+/// `entities` because it has no AI, no health and no mob model.
+#[derive(Clone, Debug)]
+pub struct Minecart {
+    pub pos: Vec3,
+    /// 0 runs along X, 1 along Z.
+    pub axis: u8,
+    pub speed: f32,
+}
+
 pub struct Game {
     pub world: World,
     pub gen: WorldGen,
@@ -196,6 +206,9 @@ pub struct Game {
     /// first opened, so a placed-and-never-touched chest costs nothing.
     pub chests: HashMap<(i32, i32, i32), Box<[Stack; CHEST_SLOTS]>>,
     pub furnaces: HashMap<(i32, i32, i32), Furnace>,
+    pub minecarts: Vec<Minecart>,
+    /// Index into `minecarts` while the player is riding one.
+    pub riding: Option<usize>,
     /// Lit TNT and the seconds left on its fuse.
     tnt_fuses: HashMap<(i32, i32, i32), f32>,
     /// Set by using a block; the platform layer drains it and opens the screen.
@@ -245,6 +258,8 @@ impl Game {
             fluid_changes: Vec::new(),
             chests: HashMap::new(),
             furnaces: HashMap::new(),
+            minecarts: Vec::new(),
+            riding: None,
             tnt_fuses: HashMap::new(),
             open_ui: None,
         };
@@ -513,13 +528,17 @@ impl Game {
         }
 
         if !self.player.dead {
-            self.player.tick_move(
-                &self.world,
-                input.forward,
-                input.strafe,
-                input.jump,
-                input.sneak,
-            );
+            if self.riding.is_some() {
+                self.tick_ride(input);
+            } else {
+                self.player.tick_move(
+                    &self.world,
+                    input.forward,
+                    input.strafe,
+                    input.jump,
+                    input.sneak,
+                );
+            }
         }
 
         self.attack_cooldown = (self.attack_cooldown - dt).max(0.0);
@@ -1818,6 +1837,19 @@ impl Game {
     /// Use whatever is held at the crosshair, for the touch PLACE button.
     pub fn use_held(&mut self) -> bool {
         self.stats.use_calls += 1;
+        // A cart is a seat: using while seated steps off, and a cart held in
+        // hand is placed on a rail instead of going through block placement.
+        let held = self.inventory.held();
+        if self.riding.is_some() {
+            self.dismount_cart();
+            return true;
+        }
+        if held.item == items::MINECART {
+            return self.use_minecart();
+        }
+        if !self.player.sneaking && self.mount_nearby_cart() {
+            return true;
+        }
         // A door, chest, furnace or crafting table answers a use press even
         // with an empty hand. Sneaking suppresses the interaction, so a block
         // can still be placed against a container's face.
@@ -1828,7 +1860,6 @@ impl Game {
                 }
             }
         }
-        let held = self.inventory.held();
         if held.is_empty() {
             self.stats.use_fail += 1;
             return false;
@@ -1954,6 +1985,200 @@ impl Game {
             self.schedule_fluids_around(x, y, z);
             true
         }
+    }
+
+    #[inline]
+    fn rail_at(&self, x: i32, y: i32, z: i32) -> bool {
+        self.world.get_block(x, y, z) == b::RAIL
+    }
+
+    fn cart_at(&self, x: i32, y: i32, z: i32) -> bool {
+        self.minecarts.iter().any(|c| {
+            (c.pos.x - (x as f32 + 0.5)).abs() < 0.55
+                && (c.pos.z - (z as f32 + 0.5)).abs() < 0.55
+                && (c.pos.y - (y as f32 + 0.0625)).abs() < 0.64
+        })
+    }
+
+    fn look_cart(&self) -> Option<usize> {
+        let eye = self.player.eye();
+        let dir = self.player.look_dir();
+        let mut best: Option<(f32, usize)> = None;
+        for (i, c) in self.minecarts.iter().enumerate() {
+            let to = v3(c.pos.x, c.pos.y + 0.3, c.pos.z).sub(eye);
+            let d = to.len();
+            if d > 3.0 || d < 0.01 || to.normalized().dot(dir) < 0.92 {
+                continue;
+            }
+            if best.map_or(true, |(bd, _)| d < bd) {
+                best = Some((d, i));
+            }
+        }
+        best.map(|(_, i)| i)
+    }
+
+    fn mount_nearby_cart(&mut self) -> bool {
+        if self.riding.is_some() {
+            return false;
+        }
+        let Some(i) = self.look_cart() else {
+            return false;
+        };
+        if i >= self.minecarts.len() {
+            return false;
+        }
+        let p = self.minecarts[i].pos;
+        self.riding = Some(i);
+        self.player.body.pos = p;
+        self.player.body.vel = Vec3::ZERO;
+        self.player.body.on_ground = true;
+        self.message("Riding a minecart");
+        true
+    }
+
+    fn use_minecart(&mut self) -> bool {
+        if let Some((x, y, z)) = self.rail_target() {
+            if !self.cart_at(x, y, z) {
+                let x_axis = self.rail_at(x + 1, y, z) || self.rail_at(x - 1, y, z);
+                self.minecarts.push(Minecart {
+                    pos: v3(x as f32 + 0.5, y as f32 + 0.0625, z as f32 + 0.5),
+                    axis: if x_axis { 0 } else { 1 },
+                    speed: 0.0,
+                });
+                if self.player.mode != GameMode::Creative {
+                    self.consume_held();
+                }
+                self.message("Minecart placed");
+                self.dirty_save = true;
+                return true;
+            }
+        }
+        if self.mount_nearby_cart() {
+            return true;
+        }
+        self.message("Put a minecart on a rail");
+        self.stats.use_fail += 1;
+        false
+    }
+
+    /// A rail is a flat block the normal block raycast walks straight through,
+    /// so look for one along the aim line and just below it.
+    fn rail_target(&self) -> Option<(i32, i32, i32)> {
+        let eye = self.player.eye();
+        let dir = self.player.look_dir();
+        for step in 1..=20 {
+            let p = eye.add(dir.mul(step as f32 * 0.2));
+            let bx = p.x.floor() as i32;
+            let by = p.y.floor() as i32;
+            let bz = p.z.floor() as i32;
+            if self.rail_at(bx, by, bz) {
+                return Some((bx, by, bz));
+            }
+            if self.rail_at(bx, by - 1, bz) {
+                return Some((bx, by - 1, bz));
+            }
+        }
+        None
+    }
+
+    fn dismount_cart(&mut self) {
+        let Some(i) = self.riding.take() else {
+            return;
+        };
+        if i >= self.minecarts.len() {
+            return;
+        }
+        let p = self.minecarts[i].pos;
+        let y = p.y.floor() as i32;
+        let mut dest = p;
+        for (dx, dz) in [(1.2f32, 0.0f32), (-1.2, 0.0), (0.0, 1.2), (0.0, -1.2)] {
+            let x = p.x + dx;
+            let z = p.z + dz;
+            let bx = x.floor() as i32;
+            let bz = z.floor() as i32;
+            if !blocks::def(self.world.get_block(bx, y, bz)).solid
+                && !blocks::def(self.world.get_block(bx, y + 1, bz)).solid
+            {
+                dest = v3(x, y as f32, z);
+                break;
+            }
+        }
+        self.player.body.pos = dest;
+        self.player.body.vel = Vec3::ZERO;
+        self.message("Stepped off");
+    }
+
+    /// One tick of a ridden cart. The cart only moves along its rail axis, and
+    /// stops at the end of the track instead of sailing off it.
+    fn tick_ride(&mut self, input: &Input) {
+        let Some(i) = self.riding else {
+            return;
+        };
+        if i >= self.minecarts.len() {
+            self.riding = None;
+            return;
+        }
+        if input.sneak {
+            self.dismount_cart();
+            return;
+        }
+        let dt = TICK;
+        let pos = self.minecarts[i].pos;
+        let axis_x = self.minecarts[i].axis == 0;
+        let fx = pos.x.floor() as i32;
+        let fz = pos.z.floor() as i32;
+        // The cart sits 1/16 above the rail block, so the cell below it is the
+        // rail itself (or one below if the cart is between cells).
+        let foot_y = (pos.y - 0.05).floor() as i32;
+        let rail_y = if self.rail_at(fx, foot_y, fz) {
+            foot_y
+        } else if self.rail_at(fx, foot_y - 1, fz) {
+            foot_y - 1
+        } else {
+            foot_y - 1
+        };
+        let on_rail = self.rail_at(fx, rail_y, fz);
+        let mut speed = self.minecarts[i].speed;
+        if on_rail {
+            let look = self.player.look_dir();
+            let wish = if axis_x { look.x } else { look.z };
+            if input.forward.abs() > 0.01 && wish.abs() > 0.1 {
+                speed += input.forward * wish.signum() * 8.0 * dt;
+            } else {
+                speed *= 0.985;
+            }
+        } else {
+            speed *= 0.7;
+        }
+        speed = speed.clamp(-6.0, 6.0);
+        let next = if axis_x {
+            v3(pos.x + speed * dt, pos.y, pos.z)
+        } else {
+            v3(pos.x, pos.y, pos.z + speed * dt)
+        };
+        let nx = next.x.floor() as i32;
+        let nz = next.z.floor() as i32;
+        let ahead_y = if self.rail_at(nx, foot_y, nz) {
+            foot_y
+        } else if self.rail_at(nx, foot_y - 1, nz) {
+            foot_y - 1
+        } else {
+            foot_y - 1
+        };
+        let rail_ahead = self.rail_at(nx, ahead_y, nz);
+        let blocked = blocks::def(self.world.get_block(nx, ahead_y + 1, nz)).solid
+            || blocks::def(self.world.get_block(nx, ahead_y + 2, nz)).solid;
+        if rail_ahead && !blocked {
+            let y = ahead_y as f32 + 0.0625;
+            self.minecarts[i].pos = v3(next.x, y, next.z);
+            self.minecarts[i].speed = speed;
+            self.player.body.pos = v3(next.x, y, next.z);
+        } else {
+            self.minecarts[i].speed = 0.0;
+            self.player.body.pos = self.minecarts[i].pos;
+        }
+        self.player.body.vel = Vec3::ZERO;
+        self.player.body.on_ground = true;
     }
 
     /// Left trigger / touch attack on a mob in front of the player. Returns
@@ -3204,5 +3429,53 @@ mod tests {
         g.tick_tnt(5.0);
         assert_eq!(g.world.get_block(tnt.0, tnt.1, tnt.2), b::AIR);
         assert_eq!(g.stats.tnt_exploded, 1);
+    }
+
+    #[test]
+    fn a_minecart_can_be_placed_on_a_rail() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        for x in 4..=12 {
+            g.world.set_block(x, 10, 8, b::RAIL);
+        }
+        g.player.mode = GameMode::Creative;
+        g.player.body.pos = v3(8.5, 11.0, 8.5);
+        g.player.yaw = 0.0;
+        g.player.pitch = -1.5;
+        g.inventory.slots[0] = Stack::new(items::MINECART, 1);
+        g.inventory.selected = 0;
+        assert!(g.use_held(), "using a minecart on a rail failed");
+        assert_eq!(g.minecarts.len(), 1);
+        assert!((g.minecarts[0].pos.y - 10.0625).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_ridden_minecart_rolls_along_its_rail_and_stops_at_the_end() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        for x in 4..=12 {
+            g.world.set_block(x, 10, 8, b::RAIL);
+        }
+        g.player.mode = GameMode::Creative;
+        g.player.yaw = 0.0; // looking east, along the rail
+        g.minecarts.push(Minecart {
+            pos: v3(6.5, 10.0625, 8.5),
+            axis: 0,
+            speed: 0.0,
+        });
+        g.riding = Some(0);
+        let mut input = Input::default();
+        input.forward = 1.0;
+        for _ in 0..40 {
+            g.tick(&input);
+        }
+        let x = g.minecarts[0].pos.x;
+        assert!(x > 8.0, "cart only reached {x}");
+        assert!(x < 13.0, "cart left the rail at {x}");
+        assert!((g.player.body.pos.x - x).abs() < 0.01, "player left the cart");
+        // Sneaking steps off, and the cart stays where it stopped.
+        input.sneak = true;
+        g.tick(&input);
+        assert!(g.riding.is_none());
     }
 }

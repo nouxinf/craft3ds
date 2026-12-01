@@ -321,6 +321,7 @@ static MATERIAL_ITEMS: &[u16] = &[
     items::ENDER_PEARL,
     items::LEATHER,
     items::WHEAT_ITEM,
+    items::MINECART,
 ];
 
 fn creative_len(tab: usize) -> usize {
@@ -2052,6 +2053,22 @@ impl App {
                 [x - hw, y + h * 0.78, z - hw],
                 [x + hw, y + h, z + hw],
                 head,
+            );
+        }
+        // Minecarts are boxes too, but a squat open one rather than a golem.
+        for cart in &self.game.minecarts {
+            let p = cart.pos;
+            push_box_verts(
+                &mut verts,
+                [p.x - 0.42, p.y + 0.02, p.z - 0.32],
+                [p.x + 0.42, p.y + 0.32, p.z + 0.32],
+                [85, 85, 92, 255],
+            );
+            push_box_verts(
+                &mut verts,
+                [p.x - 0.48, p.y + 0.32, p.z - 0.38],
+                [p.x + 0.48, p.y + 0.58, p.z + 0.38],
+                [135, 135, 142, 255],
             );
         }
         self.gfx.draw_terrain_verts(&verts, [0.0, 0.0, 0.0], false);
