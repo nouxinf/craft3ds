@@ -823,6 +823,10 @@ impl App {
                     state,
                 } if frame == self.frames => {
                     self.game.world.set_block_state(x, y, z, block, state);
+                    // A scripted edit is a player-like edit: let liquids beside
+                    // it react, otherwise a source placed by the harness never
+                    // starts flowing.
+                    self.game.schedule_fluids_around(x, y, z);
                 }
                 ScriptCmd::State { frame, x, y, z } if frame == self.frames => {
                     let id = self.game.world.get_block(x, y, z);
