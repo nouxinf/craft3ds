@@ -11,6 +11,10 @@
 //! * No allocation in per-tick or per-frame paths; buffers are owned and reused.
 //! * Data-oriented layout with contiguous vertical slices.
 
+// The block/tile registry is expanded recursively by a small macro; the tile
+// list has grown past the default expansion budget as Beta 1.8 blocks are added.
+#![recursion_limit = "512"]
+
 pub mod blocks;
 pub mod cache;
 pub mod fluids;

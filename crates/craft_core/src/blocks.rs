@@ -119,6 +119,9 @@ tiles! {
     SIGN => "sign",
     TRAPDOOR => "trapdoor",
     BED => "bed",
+    PAINTING_SMALL => "painting_small",
+    PAINTING_MEDIUM => "painting_medium",
+    PAINTING_LARGE => "painting_large",
     FENCE => "fence",
     PUMPKIN_TOP => "pumpkin_top",
     PUMPKIN_SIDE => "pumpkin_side",
@@ -281,6 +284,8 @@ pub enum Shape {
     Button,
     /// Piston body, optionally extended towards its facing.
     Piston,
+    /// Painting: a flat picture hanging on a wall.
+    Painting,
     /// Door: flat panel against one side.
     Door,
     /// Ladder/vine: flat panel flush with a wall.
@@ -405,6 +410,12 @@ const SIGN_POST: &[UBox] = &[ub([7, 0, 7], [9, 10, 9]), ub([1, 10, 7], [15, 16, 
 const BED: &[UBox] = &[ub([0, 0, 0], [16, 9, 16])];
 const PLATE: &[UBox] = &[ub([1, 0, 1], [15, 1, 15])];
 const BUTTON_FLOOR: &[UBox] = &[ub([5, 0, 5], [11, 2, 11])];
+const PAINTING_FLAT: [[UBox; 1]; 4] = [
+    [ub([15, 1, 1], [16, 15, 15])],
+    [ub([1, 1, 15], [15, 15, 16])],
+    [ub([0, 1, 1], [1, 15, 15])],
+    [ub([1, 1, 0], [15, 15, 1])],
+];
 const PISTON_BODY: &[UBox] = &[ub([0, 0, 0], [16, 16, 16])];
 const PISTON_EXTENDED: &[UBox] = &[ub([0, 0, 0], [16, 16, 16])];
 const BUTTON_WALL: [[UBox; 1]; 4] = [
@@ -522,6 +533,7 @@ impl Shape {
             Shape::Fence => FENCE,
             Shape::Bed => BED,
             Shape::Plate => PLATE,
+            Shape::Painting => &PAINTING_FLAT[dir],
             Shape::Piston => {
                 if state & GATE_OPEN != 0 {
                     PISTON_EXTENDED
@@ -800,6 +812,9 @@ blocks! {
     WOOD_BUTTON { name: "wood_button", tex: tex_all(tile::PLANKS_OAK), shape: Shape::Button, solid: false, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 0.5, tool: Tool::Axe, drop: Drop::SelfBlock },
     PISTON { name: "piston", tex: tex_tsb(tile::PLANKS_OAK, tile::COBBLESTONE, tile::PLANKS_OAK), shape: Shape::Piston, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 1.5, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
     STICKY_PISTON { name: "sticky_piston", tex: tex_tsb(tile::PLANKS_OAK, tile::WOOL_GREEN, tile::PLANKS_OAK), shape: Shape::Piston, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 1.5, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    PAINTING_SMALL { name: "painting_small", tex: tex_all(tile::PAINTING_SMALL), shape: Shape::Painting, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 0.1, tool: Tool::None, drop: Drop::SelfBlock },
+    PAINTING_MEDIUM { name: "painting_medium", tex: tex_all(tile::PAINTING_MEDIUM), shape: Shape::Painting, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 0.1, tool: Tool::None, drop: Drop::SelfBlock },
+    PAINTING_LARGE { name: "painting_large", tex: tex_all(tile::PAINTING_LARGE), shape: Shape::Painting, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 0.1, tool: Tool::None, drop: Drop::SelfBlock },
     SIGN { name: "sign", tex: tex_all(tile::SIGN), shape: Shape::Sign, solid: true, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 1.0, tool: Tool::Axe, drop: Drop::SelfBlock },
 }
 
@@ -807,6 +822,14 @@ blocks! {
 /// block. Snow layers, cake and repeaters also use the lower-slab shape but are
 /// not in this family.
 #[inline]
+/// Paintings, in their three sizes.
+pub fn is_painting(id: u16) -> bool {
+    matches!(
+        id,
+        b::PAINTING_SMALL | b::PAINTING_MEDIUM | b::PAINTING_LARGE
+    )
+}
+
 pub fn is_slab_block(id: u16) -> bool {
     matches!(
         id,

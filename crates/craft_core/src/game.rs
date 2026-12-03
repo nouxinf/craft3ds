@@ -2077,6 +2077,10 @@ impl Game {
                 None => blocks::make_state(yaw_dir, false, false),
             },
             Shape::Piston => blocks::make_state(yaw_dir, false, false),
+            Shape::Painting => match face_dir {
+                Some(d) => blocks::make_state((d + 2) & 3, false, true),
+                None => blocks::make_state(yaw_dir, false, true),
+            },
             Shape::Sign => match face_dir {
                 Some(d) => blocks::make_state((d + 2) & 3, false, true),
                 None => blocks::make_state((yaw_dir + 2) & 3, false, false),
@@ -2366,6 +2370,17 @@ impl Game {
         }
         if block == b::BED {
             return self.place_bed(block, hit);
+        }
+        if blocks::is_painting(block) {
+            let Some(h) = hit else {
+                self.stats.use_fail += 1;
+                return false;
+            };
+            if h.nx == 0 && h.nz == 0 {
+                self.last_place_fail = Some("painting needs a wall");
+                self.stats.use_fail += 1;
+                return false;
+            }
         }
         // Clicking the top or bottom of an existing slab combines the two into
         // a full block instead of trying to place into an occupied cell.
