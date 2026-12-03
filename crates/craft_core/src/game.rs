@@ -217,6 +217,8 @@ pub struct Game {
     pub furnaces: HashMap<(i32, i32, i32), Furnace>,
     /// Player-written sign text, keyed by the block position.
     pub signs: HashMap<(i32, i32, i32), String>,
+    /// Pressure plates currently held down, so leaving one releases it.
+    plates_on: HashSet<(i32, i32, i32)>,
     pub minecarts: Vec<Minecart>,
     /// Index into `minecarts` while the player is riding one.
     pub riding: Option<usize>,
@@ -274,6 +276,7 @@ impl Game {
             chests: HashMap::new(),
             furnaces: HashMap::new(),
             signs: HashMap::new(),
+            plates_on: HashSet::new(),
             minecarts: Vec::new(),
             riding: None,
             boats: Vec::new(),
@@ -642,6 +645,7 @@ impl Game {
         self.stats.mob_steps += stepped;
         self.despawn_and_spawn(dt);
 
+        self.tick_pressure_plates();
         // Liquid disturbed earlier flows a bounded number of cells per tick.
         self.tick_fluids();
         self.tick_furnaces(dt);
@@ -791,6 +795,21 @@ impl Game {
         self.world.set_block(x, y, z, b::AIR);
         self.drop_container(x, y, z, block);
         self.signs.remove(&(x, y, z));
+        // A two-block bed breaks as one piece.
+        if block == b::BED {
+            let dir = (old_state & blocks::STATE_DIR_MASK) as usize;
+            let n = blocks::DIR_NORMALS[dir];
+            let (ox, oz) = if old_state & blocks::STATE_WALL != 0 {
+                (x - n[0], z - n[2])
+            } else {
+                (x + n[0], z + n[2])
+            };
+            if self.world.get_block(ox, y, oz) == b::BED {
+                self.world.set_block(ox, y, oz, b::AIR);
+                self.relight_at(ox, y, oz);
+                self.schedule_fluids_around(ox, y, oz);
+            }
+        }
         // A two-block door breaks as one piece.
         if matches!(block, b::DOOR_WOOD | b::DOOR_IRON) {
             let other_y = if old_state & blocks::DOOR_UPPER != 0 {
@@ -937,7 +956,14 @@ impl Game {
         let is_part = |id: u16| {
             matches!(
                 id,
-                b::REDSTONE_WIRE | b::REPEATER | b::LEVER | b::REDSTONE_TORCH
+                b::REDSTONE_WIRE
+                    | b::REPEATER
+                    | b::LEVER
+                    | b::REDSTONE_TORCH
+                    | b::STONE_PRESSURE_PLATE
+                    | b::WOOD_PRESSURE_PLATE
+                    | b::STONE_BUTTON
+                    | b::WOOD_BUTTON
             )
         };
         if is_part(self.world.get_block(x, y, z)) {
@@ -946,6 +972,63 @@ impl Game {
         NEIGHBOURS6.iter().any(|d| {
             is_part(self.world.get_block(x + d.0, y + d.1, z + d.2))
         })
+    }
+
+    fn tick_pressure_plates(&mut self) {
+        let p = self.player.body.pos;
+        let x = floor_i(p.x);
+        let y = floor_i(p.y + 2.0 / 16.0);
+        let z = floor_i(p.z);
+        let plate = self.world.get_block(x, y, z);
+        let standing = matches!(plate, b::STONE_PRESSURE_PLATE | b::WOOD_PRESSURE_PLATE)
+            && !self.player.flying;
+        let current = if standing { Some((x, y, z)) } else { None };
+        let mut changed: Vec<(i32, i32, i32)> = Vec::new();
+        // Release every plate the player has left, including the one they were
+        // on before stepping directly onto another.
+        for key in self.plates_on.iter().copied().collect::<Vec<_>>() {
+            if Some(key) == current {
+                continue;
+            }
+            let id = self.world.get_block(key.0, key.1, key.2);
+            if !matches!(id, b::STONE_PRESSURE_PLATE | b::WOOD_PRESSURE_PLATE) {
+                continue;
+            }
+            let state = self.world.get_state(key.0, key.1, key.2);
+            if state & blocks::LEVER_ON != 0
+                && self.world.set_block_state(
+                    key.0,
+                    key.1,
+                    key.2,
+                    id,
+                    state & !blocks::LEVER_ON,
+                )
+            {
+                changed.push(key);
+            }
+        }
+        self.plates_on.retain(|key| Some(*key) == current);
+        if let Some(key) = current {
+            let state = self.world.get_state(key.0, key.1, key.2);
+            if state & blocks::LEVER_ON == 0
+                && self.world.set_block_state(
+                    key.0,
+                    key.1,
+                    key.2,
+                    plate,
+                    state | blocks::LEVER_ON,
+                )
+            {
+                self.plates_on.insert(key);
+                changed.push(key);
+            } else {
+                self.plates_on.insert(key);
+            }
+        }
+        for key in changed {
+            self.dirty_save = true;
+            self.update_redstone_at(key.0, key.1, key.2);
+        }
     }
 
     fn toggle_lever(&mut self, x: i32, y: i32, z: i32) -> bool {
@@ -1017,7 +1100,11 @@ impl Game {
                         let nid = self.world.get_block(n.0, n.1, n.2);
                         let ns = self.world.get_state(n.0, n.1, n.2);
                         let v = match nid {
-                            b::LEVER => {
+                            b::LEVER
+                            | b::STONE_BUTTON
+                            | b::WOOD_BUTTON
+                            | b::STONE_PRESSURE_PLATE
+                            | b::WOOD_PRESSURE_PLATE => {
                                 if ns & blocks::LEVER_ON != 0 {
                                     15
                                 } else {
@@ -1056,7 +1143,11 @@ impl Game {
                         let nid = self.world.get_block(n.0, n.1, n.2);
                         let ns = self.world.get_state(n.0, n.1, n.2);
                         on = match nid {
-                            b::LEVER => ns & blocks::LEVER_ON != 0,
+                            b::LEVER
+                            | b::STONE_BUTTON
+                            | b::WOOD_BUTTON
+                            | b::STONE_PRESSURE_PLATE
+                            | b::WOOD_PRESSURE_PLATE => ns & blocks::LEVER_ON != 0,
                             b::REDSTONE_TORCH => true,
                             b::REDSTONE_WIRE => snap.get(&n).copied().unwrap_or(0) > 0,
                             b::REPEATER => snap.get(&n).copied().unwrap_or(0) > 0,
@@ -1473,6 +1564,19 @@ impl Game {
             b::DOOR_WOOD | b::DOOR_IRON => self.toggle_door(hit.x, hit.y, hit.z),
             b::FENCE_GATE => self.toggle_gate(hit.x, hit.y, hit.z),
             b::TRAPDOOR => self.toggle_trapdoor(hit.x, hit.y, hit.z),
+            b::STONE_BUTTON | b::WOOD_BUTTON => {
+                let state = self.world.get_state(hit.x, hit.y, hit.z);
+                let id = self.world.get_block(hit.x, hit.y, hit.z);
+                if self
+                    .world
+                    .set_block_state(hit.x, hit.y, hit.z, id, state ^ blocks::LEVER_ON)
+                {
+                    self.dirty_save = true;
+                    self.update_redstone_at(hit.x, hit.y, hit.z);
+                }
+                true
+            }
+            b::BED => self.use_bed(hit.x, hit.y, hit.z),
             b::SIGN => {
                 self.open_ui = Some(OpenUi::Sign {
                     x: hit.x,
@@ -1600,6 +1704,53 @@ impl Game {
         if self.player.mode != GameMode::Creative {
             self.consume_held();
         }
+        self.dirty_save = true;
+        true
+    }
+
+    /// Place a bed as a foot and a head cell. Beta 1.8 beds are two blocks
+    /// long, so a failed head placement puts the foot back.
+    fn place_bed(&mut self, block: u16, hit: Option<RayHit>) -> bool {
+        let (x, y, z) = match hit {
+            Some(h) => self.placement_cell(h),
+            None => self.place_near_player(),
+        };
+        let state = self.placement_state(block, hit);
+        let dir = (state & blocks::STATE_DIR_MASK) as usize;
+        let n = blocks::DIR_NORMALS[dir];
+        let (hx, hz) = (x + n[0], z + n[2]);
+        if !self.world.is_loaded(hx, hz) {
+            self.last_place_fail = Some("unloaded");
+            return false;
+        }
+        if !self.place_block_state(x, y, z, block, state) {
+            self.last_place_fail = Some("bed foot");
+            return false;
+        }
+        if !self.place_block_state(hx, y, hz, block, state | blocks::STATE_WALL) {
+            self.world.set_block(x, y, z, b::AIR);
+            self.relight_at(x, y, z);
+            self.last_place_fail = Some("bed head");
+            self.stats.use_fail += 1;
+            return false;
+        }
+        if self.player.mode != GameMode::Creative {
+            self.consume_held();
+        }
+        true
+    }
+
+    fn use_bed(&mut self, x: i32, y: i32, z: i32) -> bool {
+        let state = self.world.get_state(x, y, z);
+        let dir = (state & blocks::STATE_DIR_MASK) as usize;
+        let n = blocks::DIR_NORMALS[dir];
+        let (fx, fz) = if state & blocks::STATE_WALL != 0 {
+            (x - n[0], z - n[2])
+        } else {
+            (x, z)
+        };
+        self.spawn = v3(fx as f32 + 0.5, y as f32 + 1.0, fz as f32 + 0.5);
+        self.message("Spawn point set");
         self.dirty_save = true;
         true
     }
@@ -1774,6 +1925,11 @@ impl Game {
         match def.shape {
             Shape::Stairs => blocks::make_state(yaw_dir, ceiling, false),
             Shape::Gate => blocks::make_state(yaw_dir, false, false),
+            Shape::Bed => blocks::make_state(yaw_dir, false, false),
+            Shape::Button => match face_dir {
+                Some(d) => blocks::make_state((d + 2) & 3, false, true),
+                None => blocks::make_state(yaw_dir, false, false),
+            },
             Shape::Sign => match face_dir {
                 Some(d) => blocks::make_state((d + 2) & 3, false, true),
                 None => blocks::make_state((yaw_dir + 2) & 3, false, false),
@@ -2060,6 +2216,9 @@ impl Game {
         // A door needs two cells, so it has its own placement path.
         if matches!(block, b::DOOR_WOOD | b::DOOR_IRON) {
             return self.place_door(block, hit);
+        }
+        if block == b::BED {
+            return self.place_bed(block, hit);
         }
         // Clicking the top or bottom of an existing slab combines the two into
         // a full block instead of trying to place into an occupied cell.
@@ -3265,6 +3424,23 @@ mod tests {
         g.set_sign_text(x, y, z, "hello builder".to_string());
         let loaded = Game::from_bytes(&g.to_bytes()).expect("reload");
         assert_eq!(loaded.sign_text(x, y, z), "hello builder");
+    }
+
+    #[test]
+    fn bed_places_two_cells_and_breaks_as_one() {
+        let mut g = Game::new(21);
+        let (x, z) = (8, 8);
+        let y = g.world.surface_y(x, z).expect("surface") + 1;
+        g.player.yaw = 0.0;
+        g.world.set_block(x, y, z, b::AIR);
+        g.world.set_block(x + 1, y, z, b::AIR);
+        g.player.mode = GameMode::Creative;
+        assert!(g.place_bed(b::BED, Some(RayHit { x, y: y - 1, z, nx: 0, ny: 1, nz: 0 })));
+        assert_eq!(g.world.get_block(x, y, z), b::BED);
+        assert_eq!(g.world.get_block(x + 1, y, z), b::BED);
+        assert_ne!(g.world.get_state(x + 1, y, z) & blocks::STATE_WALL, 0);
+        g.break_block(x, y, z);
+        assert_eq!(g.world.get_block(x + 1, y, z), b::AIR);
     }
 
     #[test]
