@@ -157,6 +157,15 @@ pub struct Boat {
     pub yaw: f32,
 }
 
+/// A simple arrow projectile. It is not a full mob-like entity: it only needs
+/// a position, velocity and a lifetime, and it is resolved against blocks and
+/// mobs every tick.
+pub struct Arrow {
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub life: f32,
+}
+
 pub struct Game {
     pub world: World,
     pub gen: WorldGen,
@@ -229,6 +238,8 @@ pub struct Game {
     /// Index into `minecarts` while the player is riding one.
     pub riding: Option<usize>,
     pub boats: Vec<Boat>,
+    /// Arrows in flight.
+    pub arrows: Vec<Arrow>,
     /// Index into `boats` while the player is riding one.
     pub riding_boat: Option<usize>,
     /// Lit TNT and the seconds left on its fuse.
@@ -289,6 +300,7 @@ impl Game {
             minecarts: Vec::new(),
             riding: None,
             boats: Vec::new(),
+            arrows: Vec::new(),
             riding_boat: None,
             tnt_fuses: HashMap::new(),
             open_ui: None,
@@ -660,6 +672,7 @@ impl Game {
         self.tick_furnaces(dt);
         self.tick_tnt(dt);
 
+        self.tick_arrows(dt);
         self.tick_portal(dt);
         // Messages fade.
         for m in self.messages.iter_mut() {
@@ -1126,6 +1139,66 @@ impl Game {
             }
         }
         true
+    }
+
+    fn shoot_arrow(&mut self) -> bool {
+        let Some(slot) = self
+            .inventory
+            .slots
+            .iter_mut()
+            .find(|s| s.item == items::ARROW && s.count > 0)
+        else {
+            self.message("No arrows");
+            self.stats.use_fail += 1;
+            return false;
+        };
+        slot.count -= 1;
+        if slot.count == 0 {
+            *slot = Stack::EMPTY;
+        }
+        let dir = self.player.look_dir();
+        self.arrows.push(Arrow {
+            pos: self.player.eye().add(dir.mul(0.6)),
+            vel: dir.mul(24.0),
+            life: 5.0,
+        });
+        self.message("Arrow shot");
+        self.dirty_save = true;
+        true
+    }
+
+    fn tick_arrows(&mut self, dt: f32) {
+        if self.arrows.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < self.arrows.len() {
+            let (pos, life) = {
+                let a = &mut self.arrows[i];
+                a.vel.y -= 12.0 * dt;
+                a.pos = a.pos.add(a.vel.mul(dt));
+                a.life -= dt;
+                (a.pos, a.life)
+            };
+            let mut remove = life <= 0.0;
+            if blocks::def(self.world.get_block(floor_i(pos.x), floor_i(pos.y), floor_i(pos.z))).solid {
+                remove = true;
+            }
+            if !remove {
+                for e in self.entities.iter_mut().filter(|e| e.alive) {
+                    if e.body.pos.sub(pos).len() < 0.6 {
+                        e.damage(5.0);
+                        remove = true;
+                        break;
+                    }
+                }
+            }
+            if remove {
+                self.arrows.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
     }
 
     fn tick_portal(&mut self, dt: f32) {
@@ -2477,6 +2550,9 @@ impl Game {
         ) {
             return self.use_bucket(held.item);
         }
+        if held.item == items::BOW {
+            return self.shoot_arrow();
+        }
         // Armor equips straight from the hotbar, swapping what was worn back
         // into the selected slot.
         if let Some(ItemKind::Armor { slot, .. }) = items::item_def(held.item).map(|d| d.kind) {
@@ -3743,6 +3819,18 @@ mod tests {
         let pz = g.player.body.pos.z as i32;
         g.place_block(px, py, pz, b::STONE);
         assert_eq!(g.world.get_block(px, py, pz), b::AIR, "placed inside player");
+    }
+
+    #[test]
+    fn bow_consumes_an_arrow_and_spawns_a_projectile() {
+        let mut g = Game::new(51);
+        g.inventory.slots[0] = Stack::new(items::BOW, 1);
+        g.inventory.slots[1] = Stack::new(items::ARROW, 3);
+        g.inventory.selected = 0;
+        assert!(g.use_held());
+        assert_eq!(g.arrows.len(), 1);
+        assert_eq!(g.inventory.slots[1].count, 2);
+        assert!(g.arrows[0].vel.len() > 10.0);
     }
 
     #[test]

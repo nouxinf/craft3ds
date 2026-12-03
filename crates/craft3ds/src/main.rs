@@ -2174,6 +2174,16 @@ impl App {
                 [135, 135, 142, 255],
             );
         }
+        // Arrows: a short dark streak, enough to see a shot in flight.
+        for arrow in &self.game.arrows {
+            let p = arrow.pos;
+            push_box_verts(
+                &mut verts,
+                [p.x - 0.04, p.y - 0.04, p.z - 0.04],
+                [p.x + 0.04, p.y + 0.04, p.z + 0.04],
+                [60, 45, 25, 255],
+            );
+        }
         // Boats: a low wooden hull with a lighter rim.
         for boat in &self.game.boats {
             let p = boat.pos;
