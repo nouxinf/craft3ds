@@ -279,6 +279,8 @@ pub enum Shape {
     Plate,
     /// Button: a small panel on a floor or wall.
     Button,
+    /// Piston body, optionally extended towards its facing.
+    Piston,
     /// Door: flat panel against one side.
     Door,
     /// Ladder/vine: flat panel flush with a wall.
@@ -403,6 +405,8 @@ const SIGN_POST: &[UBox] = &[ub([7, 0, 7], [9, 10, 9]), ub([1, 10, 7], [15, 16, 
 const BED: &[UBox] = &[ub([0, 0, 0], [16, 9, 16])];
 const PLATE: &[UBox] = &[ub([1, 0, 1], [15, 1, 15])];
 const BUTTON_FLOOR: &[UBox] = &[ub([5, 0, 5], [11, 2, 11])];
+const PISTON_BODY: &[UBox] = &[ub([0, 0, 0], [16, 16, 16])];
+const PISTON_EXTENDED: &[UBox] = &[ub([0, 0, 0], [16, 16, 16])];
 const BUTTON_WALL: [[UBox; 1]; 4] = [
     [ub([14, 4, 5], [16, 12, 11])],
     [ub([5, 4, 14], [11, 12, 16])],
@@ -518,6 +522,13 @@ impl Shape {
             Shape::Fence => FENCE,
             Shape::Bed => BED,
             Shape::Plate => PLATE,
+            Shape::Piston => {
+                if state & GATE_OPEN != 0 {
+                    PISTON_EXTENDED
+                } else {
+                    PISTON_BODY
+                }
+            }
             Shape::Button => {
                 if state & STATE_WALL != 0 {
                     &BUTTON_WALL[dir]
@@ -787,6 +798,8 @@ blocks! {
     WOOD_PRESSURE_PLATE { name: "wood_pressure_plate", tex: tex_all(tile::PLANKS_OAK), shape: Shape::Plate, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 0.5, tool: Tool::Axe, drop: Drop::SelfBlock },
     STONE_BUTTON { name: "stone_button", tex: tex_all(tile::STONE), shape: Shape::Button, solid: false, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 0.5, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
     WOOD_BUTTON { name: "wood_button", tex: tex_all(tile::PLANKS_OAK), shape: Shape::Button, solid: false, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 0.5, tool: Tool::Axe, drop: Drop::SelfBlock },
+    PISTON { name: "piston", tex: tex_tsb(tile::PLANKS_OAK, tile::COBBLESTONE, tile::PLANKS_OAK), shape: Shape::Piston, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 1.5, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    STICKY_PISTON { name: "sticky_piston", tex: tex_tsb(tile::PLANKS_OAK, tile::WOOL_GREEN, tile::PLANKS_OAK), shape: Shape::Piston, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 1.5, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
     SIGN { name: "sign", tex: tex_all(tile::SIGN), shape: Shape::Sign, solid: true, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 1.0, tool: Tool::Axe, drop: Drop::SelfBlock },
 }
 

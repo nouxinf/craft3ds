@@ -964,6 +964,8 @@ impl Game {
                     | b::WOOD_PRESSURE_PLATE
                     | b::STONE_BUTTON
                     | b::WOOD_BUTTON
+                    | b::PISTON
+                    | b::STICKY_PISTON
             )
         };
         if is_part(self.world.get_block(x, y, z)) {
@@ -972,6 +974,148 @@ impl Game {
         NEIGHBOURS6.iter().any(|d| {
             is_part(self.world.get_block(x + d.0, y + d.1, z + d.2))
         })
+    }
+
+    /// Follow redstone power into the pistons next to an update. Pistons are
+    /// not part of the wire graph, so they are checked as consumers after the
+    /// wire values settle.
+    fn update_pistons_around(&mut self, x: i32, y: i32, z: i32) {
+        let mut candidates = vec![(x, y, z)];
+        for d in NEIGHBOURS6 {
+            candidates.push((x + d.0, y + d.1, z + d.2));
+        }
+        for (px, py, pz) in candidates {
+            let id = self.world.get_block(px, py, pz);
+            if !matches!(id, b::PISTON | b::STICKY_PISTON) {
+                continue;
+            }
+            let powered = self.piston_powered_at(px, py, pz);
+            let state = self.world.get_state(px, py, pz);
+            let was_powered = state & blocks::LEVER_ON != 0;
+            if powered && !was_powered {
+                self.set_piston_powered(px, py, pz, id, state, true);
+            } else if !powered && was_powered {
+                self.set_piston_powered(px, py, pz, id, state, false);
+            }
+        }
+    }
+
+    fn piston_powered_at(&self, x: i32, y: i32, z: i32) -> bool {
+        for d in NEIGHBOURS6 {
+            let (nx, ny, nz) = (x + d.0, y + d.1, z + d.2);
+            let id = self.world.get_block(nx, ny, nz);
+            let state = self.world.get_state(nx, ny, nz);
+            let on = match id {
+                b::LEVER
+                | b::STONE_BUTTON
+                | b::WOOD_BUTTON
+                | b::STONE_PRESSURE_PLATE
+                | b::WOOD_PRESSURE_PLATE => state & blocks::LEVER_ON != 0,
+                b::REDSTONE_TORCH => true,
+                b::REDSTONE_WIRE | b::REPEATER => blocks::wire_power(state) > 0,
+                _ => false,
+            };
+            if on {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn can_move_piston_block(&self, id: u16) -> bool {
+        id != b::AIR
+            && !blocks::is_liquid(id)
+            && blocks::def(id).hardness >= 0.0
+            && !matches!(
+                id,
+                b::OBSIDIAN
+                    | b::BEDROCK
+                    | b::CHEST
+                    | b::FURNACE
+                    | b::FURNACE_LIT
+                    | b::PISTON
+                    | b::STICKY_PISTON
+            )
+    }
+
+    fn set_piston_powered(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        id: u16,
+        state: u8,
+        powered: bool,
+    ) {
+        if powered {
+            if !self.piston_extend(x, y, z, id, state) {
+                return;
+            }
+        } else if !self.piston_retract(x, y, z, id, state) {
+            return;
+        }
+        let mut new_state = state & !blocks::LEVER_ON;
+        if powered {
+            new_state |= blocks::LEVER_ON | blocks::GATE_OPEN;
+        }
+        if self.world.set_block_state(x, y, z, id, new_state) {
+            self.dirty_save = true;
+        }
+    }
+
+    fn piston_extend(&mut self, x: i32, y: i32, z: i32, _id: u16, state: u8) -> bool {
+        let dir = (state & blocks::STATE_DIR_MASK) as usize;
+        let n = blocks::DIR_NORMALS[dir];
+        let mut blocks: Vec<(i32, i32, i32, u16, u8)> = Vec::new();
+        let mut air: Option<(i32, i32, i32)> = None;
+        for step in 1..=12 {
+            let p = (x + n[0] * step, y, z + n[2] * step);
+            if !self.world.is_loaded(p.0, p.2) {
+                return false;
+            }
+            let bid = self.world.get_block(p.0, p.1, p.2);
+            if bid == b::AIR {
+                air = Some(p);
+                break;
+            }
+            if !self.can_move_piston_block(bid) {
+                return false;
+            }
+            blocks.push((p.0, p.1, p.2, bid, self.world.get_state(p.0, p.1, p.2)));
+        }
+        let Some(air) = air else { return false };
+        // Move the farthest block into the empty cell first, then work back
+        // towards the piston so no source cell is overwritten prematurely.
+        for (bx, by, bz, bid, bstate) in blocks.into_iter().rev() {
+            let tx = bx + n[0];
+            let tz = bz + n[2];
+            if !self.world.set_block_state(tx, by, tz, bid, bstate) {
+                return false;
+            }
+            self.world.set_block(bx, by, bz, b::AIR);
+        }
+        let _ = air;
+        self.dirty_save = true;
+        true
+    }
+
+    fn piston_retract(&mut self, x: i32, y: i32, z: i32, id: u16, state: u8) -> bool {
+        if id == b::STICKY_PISTON {
+            let dir = (state & blocks::STATE_DIR_MASK) as usize;
+            let n = blocks::DIR_NORMALS[dir];
+            let p = (x + n[0] * 2, y, z + n[2] * 2);
+            let target = (x + n[0], y, z + n[2]);
+            let bid = self.world.get_block(p.0, p.1, p.2);
+            if self.can_move_piston_block(bid)
+                && self.world.get_block(target.0, target.1, target.2) == b::AIR
+            {
+                let bstate = self.world.get_state(p.0, p.1, p.2);
+                self.world.set_block_state(target.0, target.1, target.2, bid, bstate);
+                self.world.set_block(p.0, p.1, p.2, b::AIR);
+                self.dirty_save = true;
+            }
+        }
+        true
     }
 
     fn tick_pressure_plates(&mut self) {
@@ -1082,6 +1226,7 @@ impl Game {
             }
         }
         if cells.is_empty() {
+            self.update_pistons_around(x, y, z);
             return;
         }
 
@@ -1170,6 +1315,7 @@ impl Game {
             }
         }
 
+        self.update_pistons_around(x, y, z);
         for &p in &cells {
             let id = self.world.get_block(p.0, p.1, p.2);
             let state = self.world.get_state(p.0, p.1, p.2);
@@ -1930,6 +2076,7 @@ impl Game {
                 Some(d) => blocks::make_state((d + 2) & 3, false, true),
                 None => blocks::make_state(yaw_dir, false, false),
             },
+            Shape::Piston => blocks::make_state(yaw_dir, false, false),
             Shape::Sign => match face_dir {
                 Some(d) => blocks::make_state((d + 2) & 3, false, true),
                 None => blocks::make_state((yaw_dir + 2) & 3, false, false),
@@ -3424,6 +3571,28 @@ mod tests {
         g.set_sign_text(x, y, z, "hello builder".to_string());
         let loaded = Game::from_bytes(&g.to_bytes()).expect("reload");
         assert_eq!(loaded.sign_text(x, y, z), "hello builder");
+    }
+
+    #[test]
+    fn piston_pushes_a_row_and_sticky_pulls_it_back() {
+        let mut g = Game::new(31);
+        let y = 20;
+        for x in 7..14 {
+            g.world.set_block(x, y, 8, b::AIR);
+        }
+        g.world.set_block(8, y, 8, b::STICKY_PISTON);
+        g.world.set_block(9, y, 8, b::STONE);
+        g.world.set_block(10, y, 8, b::DIRT);
+        g.set_piston_powered(8, y, 8, b::STICKY_PISTON, 0, true);
+        assert_eq!(g.world.get_block(9, y, 8), b::AIR);
+        assert_eq!(g.world.get_block(10, y, 8), b::STONE);
+        assert_eq!(g.world.get_block(11, y, 8), b::DIRT);
+        assert_ne!(g.world.get_state(8, y, 8) & blocks::GATE_OPEN, 0);
+        let state = g.world.get_state(8, y, 8);
+        g.set_piston_powered(8, y, 8, b::STICKY_PISTON, state, false);
+        assert_eq!(g.world.get_block(9, y, 8), b::STONE);
+        assert_eq!(g.world.get_block(10, y, 8), b::AIR);
+        assert_eq!(g.world.get_block(11, y, 8), b::DIRT);
     }
 
     #[test]

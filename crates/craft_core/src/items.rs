@@ -681,6 +681,7 @@ pub static SHAPED: &[ShapedRecipe] = &[
     ShapedRecipe { pattern: [[b::PLANKS_OAK, b::PLANKS_OAK, 0], [0, 0, 0], [0, 0, 0]], w: 2, h: 1, result: Stack { item: b::WOOD_PRESSURE_PLATE, count: 1, damage: 0 } },
     ShapedRecipe { pattern: [[b::STONE, 0, 0], [0, 0, 0], [0, 0, 0]], w: 1, h: 1, result: Stack { item: b::STONE_BUTTON, count: 1, damage: 0 } },
     ShapedRecipe { pattern: [[b::PLANKS_OAK, 0, 0], [0, 0, 0], [0, 0, 0]], w: 1, h: 1, result: Stack { item: b::WOOD_BUTTON, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[b::PLANKS_OAK, b::PLANKS_OAK, b::PLANKS_OAK], [b::COBBLESTONE, IRON_INGOT, b::COBBLESTONE], [b::COBBLESTONE, REDSTONE, b::COBBLESTONE]], w: 3, h: 3, result: Stack { item: b::PISTON, count: 1, damage: 0 } },
     // Bow
     ShapedRecipe { pattern: [[0, S, STRING], [S, 0, STRING], [0, S, STRING]], w: 3, h: 3, result: Stack { item: BOW, count: 1, damage: 0 } },
     ShapedRecipe { pattern: [[FLINT, 0, 0], [S, 0, 0], [FEATHER, 0, 0]], w: 1, h: 3, result: Stack { item: ARROW, count: 4, damage: 0 } },
@@ -699,6 +700,7 @@ pub static SHAPED: &[ShapedRecipe] = &[
 ];
 
 pub static SHAPELESS: &[ShapelessRecipe] = &[
+    ShapelessRecipe { ingredients: &[b::PISTON, SLIMEBALL], result: Stack { item: b::STICKY_PISTON, count: 1, damage: 0 } },
     ShapelessRecipe {
         ingredients: &[b::BROWN_MUSHROOM, b::RED_MUSHROOM],
         result: Stack {
