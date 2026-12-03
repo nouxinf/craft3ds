@@ -264,6 +264,8 @@ pub enum Shape {
     Pane,
     /// Fence: centre post plus two rails.
     Fence,
+    /// Fence gate: a panel that swings open around one side.
+    Gate,
     /// Door: flat panel against one side.
     Door,
     /// Ladder/vine: flat panel flush with a wall.
@@ -296,6 +298,11 @@ pub const STATE_LEVEL_SHIFT: u8 = 4;
 pub const STATE_LEVEL_MASK: u8 = 0b0111_0000;
 pub const STATE_FALLING: u8 = 0b1000_0000;
 
+// Slabs reuse the state byte to remember a double slab. Bit 7 is otherwise
+// only used by flowing liquids, and a slab is never a liquid, so the same bit
+// can mean "full block" on the slab shapes.
+pub const SLAB_DOUBLE: u8 = 0b1000_0000;
+
 // Door states reuse the same byte but mean different things on a door:
 // bit 2 open, bit 3 upper half, bit 4 hinge side. No other block reads those
 // bits as anything else, because a state only means something to the shape
@@ -303,6 +310,9 @@ pub const STATE_FALLING: u8 = 0b1000_0000;
 pub const DOOR_OPEN: u8 = 0b0100;
 pub const DOOR_UPPER: u8 = 0b1000;
 pub const DOOR_HINGE: u8 = 0b0001_0000;
+
+// A fence gate uses bit 7 for its swung-open state, like a door's open bit.
+pub const GATE_OPEN: u8 = 0b1000_0000;
 
 // Redstone components use the same byte for their own purposes: wire bits
 // 4..7 carry power 0..15, a lever bit 4 is on, and a repeater bit 4 is powered
@@ -364,6 +374,16 @@ const UPPER: &[UBox] = &[ub([0, 8, 0], [16, 16, 16])];
 const POST: &[UBox] = &[ub([6, 0, 6], [10, 10, 10])];
 const PANE: &[UBox] = &[ub([7, 0, 0], [9, 16, 16])];
 const FENCE: &[UBox] = &[ub([6, 0, 6], [10, 24, 10])];
+const GATE_CLOSED_X: &[UBox] = &[ub([0, 0, 6], [16, 16, 10])];
+const GATE_CLOSED_Z: &[UBox] = &[ub([6, 0, 0], [10, 16, 16])];
+const GATE_OPEN_X: &[UBox] = &[
+    ub([0, 0, 6], [2, 16, 10]),
+    ub([14, 0, 6], [16, 16, 10]),
+];
+const GATE_OPEN_Z: &[UBox] = &[
+    ub([6, 0, 0], [10, 16, 2]),
+    ub([6, 0, 14], [10, 16, 16]),
+];
 const INSET: &[UBox] = &[ub([1, 0, 1], [15, 16, 15])];
 const FLAT: &[UBox] = &[ub([0, 0, 0], [16, 1, 16])];
 const NONE: &[UBox] = &[];
@@ -437,6 +457,9 @@ impl Shape {
             Shape::Cube => FULL,
             Shape::Liquid | Shape::Cross => NONE,
             Shape::SlabLower | Shape::SlabUpper => {
+                if state & SLAB_DOUBLE != 0 {
+                    return FULL;
+                }
                 // The state wins over the block id, so one slab block covers both
                 // halves and old `stone_slab_top` columns still read correctly.
                 let upper = (self == Shape::SlabUpper) != flipped;
@@ -456,6 +479,16 @@ impl Shape {
             }
             Shape::Pane => PANE,
             Shape::Fence => FENCE,
+            Shape::Gate => {
+                let along_x = dir % 2 == 0;
+                if state & GATE_OPEN != 0 {
+                    if along_x { GATE_OPEN_X } else { GATE_OPEN_Z }
+                } else if along_x {
+                    GATE_CLOSED_X
+                } else {
+                    GATE_CLOSED_Z
+                }
+            }
             Shape::Door => {
                 if state & DOOR_OPEN != 0 {
                     &DOOR_OPEN_DIR[dir]
@@ -622,8 +655,10 @@ blocks! {
     DIAMOND_BLOCK { name: "diamond_block", tex: tex_all(tile::DIAMOND_BLOCK), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 5.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
     DIAMOND_ORE { name: "diamond_ore", tex: tex_all(tile::DIAMOND_ORE), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 3.0, tool: Tool::Pickaxe, drop: Drop::Item(crate::items::DIAMOND) },
     REDSTONE_ORE { name: "redstone_ore", tex: tex_all(tile::REDSTONE_ORE), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 3.0, tool: Tool::Pickaxe, drop: Drop::Item(crate::items::REDSTONE) },
-    STONE_SLAB { name: "stone_slab", tex: tex_all(tile::STONE), shape: Shape::SlabLower, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
-    STONE_SLAB_TOP { name: "stone_slab_top", tex: tex_all(tile::STONE), shape: Shape::SlabUpper, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Pickaxe, drop: Drop::Block(b::STONE_SLAB) },
+    STONE_SLAB { name: "cobblestone_slab", tex: tex_all(tile::COBBLESTONE), shape: Shape::SlabLower, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    // Legacy alias from the first save format: old worlds keep their top-half
+    // columns, but new placements use the state bit on the lower-slab id.
+    STONE_SLAB_TOP { name: "stone_slab_top", tex: tex_all(tile::COBBLESTONE), shape: Shape::SlabUpper, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Pickaxe, drop: Drop::Block(b::STONE_SLAB) },
     BRICK { name: "brick", tex: tex_all(tile::BRICK), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
     TNT { name: "tnt", tex: tex_tsb(tile::TNT_TOP, tile::TNT_SIDE, tile::TNT_BOTTOM), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::SelfBlock },
     BOOKSHELF { name: "bookshelf", tex: tex_tsb(tile::PLANKS_OAK, tile::BOOKSHELF, tile::PLANKS_OAK), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 1.5, tool: Tool::Axe, drop: Drop::SelfBlock },
@@ -666,7 +701,7 @@ blocks! {
     VINE { name: "vine", tex: tex_all(tile::VINE), shape: Shape::WallPlate, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.2, tool: Tool::Shears, drop: Drop::Nothing },
     IRON_BARS { name: "iron_bars", tex: tex_all(tile::IRON_BARS), shape: Shape::Pane, solid: true, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 5.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
     GLASS_PANE { name: "glass_pane", tex: tex_all(tile::GLASS_PANE), shape: Shape::Pane, solid: true, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 0.3, tool: Tool::None, drop: Drop::Nothing },
-    FENCE_GATE { name: "fence_gate", tex: tex_all(tile::FENCE), shape: Shape::Fence, solid: true, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Axe, drop: Drop::SelfBlock },
+    FENCE_GATE { name: "fence_gate", tex: tex_all(tile::FENCE), shape: Shape::Gate, solid: true, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Axe, drop: Drop::SelfBlock },
     HUGE_MUSHROOM_BROWN { name: "huge_mushroom_brown", tex: tex_tsb(tile::MUSHROOM_BLOCK_SKIN, tile::MUSHROOM_BLOCK_SKIN, tile::MUSHROOM_BLOCK_INSIDE), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.2, tool: Tool::Axe, drop: Drop::SelfBlock },
     HUGE_MUSHROOM_RED { name: "huge_mushroom_red", tex: tex_tsb(tile::MUSHROOM_BLOCK_SKIN, tile::MUSHROOM_BLOCK_SKIN, tile::MUSHROOM_BLOCK_INSIDE), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.2, tool: Tool::Axe, drop: Drop::SelfBlock },
     TALL_GRASS { name: "tall_grass", tex: tex_all(tile::TALL_GRASS), shape: Shape::Cross, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::Nothing },
@@ -680,6 +715,26 @@ blocks! {
     OAK_STAIRS { name: "oak_stairs", tex: tex_all(tile::PLANKS_OAK), shape: Shape::Stairs, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Axe, drop: Drop::SelfBlock },
     BRICK_STAIRS { name: "brick_stairs", tex: tex_all(tile::BRICK), shape: Shape::Stairs, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
     STONE_BRICK_STAIRS { name: "stone_brick_stairs", tex: tex_all(tile::STONE_BRICKS), shape: Shape::Stairs, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 1.5, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    WOOD_SLAB { name: "wood_slab", tex: tex_all(tile::PLANKS_OAK), shape: Shape::SlabLower, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Axe, drop: Drop::SelfBlock },
+    SANDSTONE_SLAB { name: "sandstone_slab", tex: tex_tsb(tile::SANDSTONE_TOP, tile::SANDSTONE_SIDE, tile::SANDSTONE_BOTTOM), shape: Shape::SlabLower, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 0.8, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    BRICK_SLAB { name: "brick_slab", tex: tex_all(tile::BRICK), shape: Shape::SlabLower, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    STONE_BRICK_SLAB { name: "stone_brick_slab", tex: tex_all(tile::STONE_BRICKS), shape: Shape::SlabLower, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 1.5, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+}
+
+/// Slab blocks whose state bit 7 means they have been combined into a full
+/// block. Snow layers, cake and repeaters also use the lower-slab shape but are
+/// not in this family.
+#[inline]
+pub fn is_slab_block(id: u16) -> bool {
+    matches!(
+        id,
+        b::STONE_SLAB
+            | b::STONE_SLAB_TOP
+            | b::WOOD_SLAB
+            | b::SANDSTONE_SLAB
+            | b::BRICK_SLAB
+            | b::STONE_BRICK_SLAB
+    )
 }
 
 /// Texture tile for one face of a block, honouring its state.
@@ -815,6 +870,20 @@ mod tests {
         assert_eq!(Shape::SlabLower.boxes_state(STATE_FLIP)[0].min[1], 8);
         // The old top-slab block still reads as the upper half.
         assert_eq!(Shape::SlabUpper.boxes_state(0)[0].min[1], 8);
+        // Combining two slabs fills the cell, for collision and rendering.
+        let full = Shape::SlabLower.boxes_state(SLAB_DOUBLE);
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].min[1], 0);
+        assert_eq!(full[0].max[1], 16);
+    }
+
+    #[test]
+    fn released_gate_has_a_clear_centre() {
+        let closed = Shape::Gate.boxes_state(0);
+        let open = Shape::Gate.boxes_state(GATE_OPEN);
+        assert_eq!(closed.len(), 1);
+        assert_eq!(open.len(), 2);
+        assert!(open[0].max[0] <= 2 && open[1].min[0] >= 14);
     }
 
     #[test]

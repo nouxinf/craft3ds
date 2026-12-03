@@ -1442,6 +1442,7 @@ impl Game {
         let id = self.world.get_block(hit.x, hit.y, hit.z);
         match id {
             b::DOOR_WOOD | b::DOOR_IRON => self.toggle_door(hit.x, hit.y, hit.z),
+            b::FENCE_GATE => self.toggle_gate(hit.x, hit.y, hit.z),
             b::LEVER => self.toggle_lever(hit.x, hit.y, hit.z),
             b::CHEST => {
                 self.open_container(ContainerRef {
@@ -1475,6 +1476,21 @@ impl Game {
         }
     }
 
+    fn toggle_gate(&mut self, x: i32, y: i32, z: i32) -> bool {
+        let state = self.world.get_state(x, y, z);
+        let changed = self.world.set_block_state(
+            x,
+            y,
+            z,
+            b::FENCE_GATE,
+            state ^ blocks::GATE_OPEN,
+        );
+        if changed {
+            self.dirty_save = true;
+        }
+        changed
+    }
+
     fn toggle_door(&mut self, x: i32, y: i32, z: i32) -> bool {
         let id = self.world.get_block(x, y, z);
         let state = self.world.get_state(x, y, z);
@@ -1498,6 +1514,41 @@ impl Game {
             self.dirty_save = true;
         }
         changed
+    }
+
+    /// Combine a clicked slab's exposed top or bottom with a matching slab held
+    /// in hand. Only the same material combines, as in Beta 1.8.
+    fn try_double_slab(&mut self, block: u16, hit: Option<RayHit>) -> bool {
+        let Some(h) = hit else { return false };
+        if h.ny == 0 || self.world.get_block(h.x, h.y, h.z) != block {
+            return false;
+        }
+        let state = self.world.get_state(h.x, h.y, h.z);
+        if state & blocks::SLAB_DOUBLE != 0 {
+            return false;
+        }
+        let full = crate::math::Aabb::new(
+            v3(h.x as f32, h.y as f32, h.z as f32),
+            v3(h.x as f32 + 1.0, h.y as f32 + 1.0, h.z as f32 + 1.0),
+        );
+        if full.intersects(self.player.body.aabb()) {
+            self.last_place_fail = Some("player");
+            return false;
+        }
+        if !self
+            .world
+            .set_block_state(h.x, h.y, h.z, block, state | blocks::SLAB_DOUBLE)
+        {
+            return false;
+        }
+        self.last_placed = Some((h.x, h.y, h.z, block));
+        self.stats.blocks_placed += 1;
+        self.relight_at(h.x, h.y, h.z);
+        if self.player.mode != GameMode::Creative {
+            self.consume_held();
+        }
+        self.dirty_save = true;
+        true
     }
 
     /// Place a door as a lower and an upper half, sharing facing and hinge.
@@ -1669,6 +1720,7 @@ impl Game {
         };
         match def.shape {
             Shape::Stairs => blocks::make_state(yaw_dir, ceiling, false),
+            Shape::Gate => blocks::make_state(yaw_dir, false, false),
             Shape::SlabLower | Shape::SlabUpper => blocks::make_state(0, ceiling, false),
             // A torch or ladder goes into the cell in front of the clicked
             // wall, so it hangs on that wall's side: the direction is the
@@ -1950,6 +2002,11 @@ impl Game {
         // A door needs two cells, so it has its own placement path.
         if matches!(block, b::DOOR_WOOD | b::DOOR_IRON) {
             return self.place_door(block, hit);
+        }
+        // Clicking the top or bottom of an existing slab combines the two into
+        // a full block instead of trying to place into an occupied cell.
+        if blocks::is_slab_block(block) && self.try_double_slab(block, hit) {
+            return true;
         }
         let (x, y, z) = match hit {
             Some(h) => self.placement_cell(h),

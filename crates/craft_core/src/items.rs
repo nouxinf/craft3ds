@@ -668,7 +668,12 @@ pub static SHAPED: &[ShapedRecipe] = &[
     ShapedRecipe { pattern: [[b::PLANKS_OAK, b::PLANKS_OAK, 0], [b::PLANKS_OAK, b::PLANKS_OAK, 0], [b::PLANKS_OAK, b::PLANKS_OAK, 0]], w: 2, h: 3, result: Stack { item: b::DOOR_WOOD, count: 1, damage: 0 } },
     ShapedRecipe { pattern: [[S, 0, S], [S, S, S], [S, 0, S]], w: 3, h: 3, result: Stack { item: b::LADDER, count: 2, damage: 0 } },
     ShapedRecipe { pattern: [[b::PLANKS_OAK, S, b::PLANKS_OAK], [b::PLANKS_OAK, S, b::PLANKS_OAK], [0, 0, 0]], w: 3, h: 2, result: Stack { item: b::FENCE_OAK, count: 2, damage: 0 } },
-    ShapedRecipe { pattern: [[b::STONE, b::STONE, b::STONE], [0, 0, 0], [0, 0, 0]], w: 3, h: 1, result: Stack { item: b::STONE_SLAB, count: 6, damage: 0 } },
+    ShapedRecipe { pattern: [[b::COBBLESTONE, b::COBBLESTONE, b::COBBLESTONE], [0, 0, 0], [0, 0, 0]], w: 3, h: 1, result: Stack { item: b::STONE_SLAB, count: 6, damage: 0 } },
+    ShapedRecipe { pattern: [[b::PLANKS_OAK, b::PLANKS_OAK, b::PLANKS_OAK], [0, 0, 0], [0, 0, 0]], w: 3, h: 1, result: Stack { item: b::WOOD_SLAB, count: 6, damage: 0 } },
+    ShapedRecipe { pattern: [[b::SANDSTONE, b::SANDSTONE, b::SANDSTONE], [0, 0, 0], [0, 0, 0]], w: 3, h: 1, result: Stack { item: b::SANDSTONE_SLAB, count: 6, damage: 0 } },
+    ShapedRecipe { pattern: [[b::BRICK, b::BRICK, b::BRICK], [0, 0, 0], [0, 0, 0]], w: 3, h: 1, result: Stack { item: b::BRICK_SLAB, count: 6, damage: 0 } },
+    ShapedRecipe { pattern: [[b::STONE_BRICKS, b::STONE_BRICKS, b::STONE_BRICKS], [0, 0, 0], [0, 0, 0]], w: 3, h: 1, result: Stack { item: b::STONE_BRICK_SLAB, count: 6, damage: 0 } },
+    ShapedRecipe { pattern: [[S, b::PLANKS_OAK, S], [S, b::PLANKS_OAK, S], [0, 0, 0]], w: 3, h: 2, result: Stack { item: b::FENCE_GATE, count: 1, damage: 0 } },
     // Bow
     ShapedRecipe { pattern: [[0, S, STRING], [S, 0, STRING], [0, S, STRING]], w: 3, h: 3, result: Stack { item: BOW, count: 1, damage: 0 } },
     ShapedRecipe { pattern: [[FLINT, 0, 0], [S, 0, 0], [FEATHER, 0, 0]], w: 1, h: 3, result: Stack { item: ARROW, count: 4, damage: 0 } },
