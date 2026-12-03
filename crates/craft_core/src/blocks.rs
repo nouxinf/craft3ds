@@ -393,10 +393,10 @@ const PLATE_DIR: [[UBox; 1]; 4] = [
     [ub([0, 0, 0], [16, 16, 1])],
 ];
 
-/// Torch leaning out of a wall, for each direction.
-// A wall torch is two segments: the foot stays near the wall and the flame
-// leans out over the cell, so the silhouette reads as a torch instead of a
-// floor torch pushed to one side.
+/// Wall torch collision, for each direction.
+// Two coarse boxes keep the foot near the wall and cover the leaning flame.
+// The mesher draws the visible torch as one smooth sheared cuboid, so these
+// boxes define collision only and must stay stable for the player's footing.
 const TORCH_WALL: [[UBox; 2]; 4] = [
     [ub([11, 3, 6], [15, 8, 10]), ub([7, 8, 6], [11, 13, 10])],
     [ub([6, 3, 11], [10, 8, 15]), ub([6, 8, 7], [10, 13, 11])],

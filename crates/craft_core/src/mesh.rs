@@ -142,6 +142,12 @@ pub fn build_section(
                     Shape::Pane => {
                         emit_pane(world, target, id, wx, wy, wz, lx, ly, lz, daylight)
                     }
+                    Shape::Post
+                        if state & blocks::STATE_WALL != 0
+                            && matches!(id, b::TORCH | b::REDSTONE_TORCH) =>
+                    {
+                        emit_wall_torch(world, target, id, state, wx, wy, wz, lx, ly, lz, daylight)
+                    }
                     shape => {
                         for ub in shape.boxes_state(state) {
                             emit_box(
@@ -168,6 +174,17 @@ fn tile_uv(tile: u8, u: u8, v: u8) -> [u8; 2] {
     // atlas is sampled with a flipped V axis.
     let py = 255 - py;
     [px as u8, py as u8]
+}
+
+/// Exact atlas pixel for a texel inside a tile.
+#[inline]
+fn tile_texel(tile: u8, x: u8, y: u8) -> [u8; 2] {
+    let tx = (tile % ATLAS_TILES) as u16 * 16;
+    let ty = (tile / ATLAS_TILES) as u16 * 16;
+    [
+        (tx + x.min(15) as u16) as u8,
+        (255 - (ty + y.min(15) as u16)) as u8,
+    ]
 }
 
 #[inline]
@@ -309,6 +326,148 @@ fn emit_box(
         tiles[face] = blocks::texture(id, state, face);
     }
     emit_box_lit(out, tiles, lx, ly, lz, min, max, light);
+}
+
+/// A wall torch is one sheared cuboid rather than the two stacked boxes its
+/// collision uses. Its 2x2 body is textured down the centre of the torch sprite,
+/// from the brown shaft to the bright head, so the silhouette is one solid
+/// angled stick from every side instead of two transparent-face stripes.
+#[allow(clippy::too_many_arguments)]
+fn emit_wall_torch(
+    world: &World,
+    out: &mut MeshData,
+    id: u16,
+    state: u8,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    lx: usize,
+    ly: usize,
+    lz: usize,
+    daylight: f32,
+) {
+    let tile = blocks::def(id).tex[0];
+    let light = block_light_at(world, wx, wy, wz, daylight);
+    let normal = blocks::DIR_NORMALS[(state & blocks::STATE_DIR_MASK) as usize];
+    let base = [
+        8.0 + normal[0] as f32 * 5.0,
+        3.0,
+        8.0 + normal[2] as f32 * 5.0,
+    ];
+    let tip = [
+        8.0 + normal[0] as f32 * 1.0,
+        13.0,
+        8.0 + normal[2] as f32 * 1.0,
+    ];
+    let lean = [-normal[0] as f32, -normal[2] as f32];
+    let across = if normal[0] != 0 {
+        [0.0, 1.0]
+    } else {
+        [1.0, 0.0]
+    };
+    let offset = |along_lean: f32, along_across: f32| {
+        [
+            lean[0] * along_lean + across[0] * along_across,
+            lean[1] * along_lean + across[1] * along_across,
+        ]
+    };
+    let offsets = [
+        offset(-1.0, -1.0),
+        offset(1.0, -1.0),
+        offset(1.0, 1.0),
+        offset(-1.0, 1.0),
+    ];
+    let mut foot = [[0.0; 3]; 4];
+    let mut tip_corners = [[0.0; 3]; 4];
+    for (i, d) in offsets.iter().enumerate() {
+        foot[i] = [base[0] + d[0], base[1], base[2] + d[1]];
+        tip_corners[i] = [tip[0] + d[0], tip[1], tip[2] + d[1]];
+    }
+
+    // The centre line of the sprite is opaque from the head down the shaft.
+    // Stretching it along the body keeps the whole render surface solid.
+    let foot_uv = tile_texel(tile, 8, 15);
+    let head_uv = tile_texel(tile, 8, 4);
+    let side_uv = [foot_uv, foot_uv, head_uv, head_uv];
+    let outward = [
+        [-across[0], 0.0, -across[1]],
+        [lean[0], 0.0, lean[1]],
+        [across[0], 0.0, across[1]],
+        [-lean[0], 0.0, -lean[1]],
+    ];
+    for i in 0..4 {
+        let next = (i + 1) & 3;
+        emit_quad_positions(
+            out,
+            lx,
+            ly,
+            lz,
+            [foot[i], foot[next], tip_corners[next], tip_corners[i]],
+            side_uv,
+            light,
+            outward[i],
+        );
+    }
+    emit_quad_positions(
+        out,
+        lx,
+        ly,
+        lz,
+        tip_corners,
+        [tile_texel(tile, 8, 5); 4],
+        light,
+        [0.0, 1.0, 0.0],
+    );
+    emit_quad_positions(
+        out,
+        lx,
+        ly,
+        lz,
+        [foot[3], foot[2], foot[1], foot[0]],
+        [tile_texel(tile, 8, 14); 4],
+        light,
+        [0.0, -1.0, 0.0],
+    );
+}
+
+/// One quad with arbitrary block-local positions. The winding is corrected
+/// against `outward`, so sheared faces cannot disappear under back-face culling.
+#[allow(clippy::too_many_arguments)]
+fn emit_quad_positions(
+    out: &mut MeshData,
+    lx: usize,
+    ly: usize,
+    lz: usize,
+    mut pos: [[f32; 3]; 4],
+    mut uv: [[u8; 2]; 4],
+    light: u8,
+    outward: [f32; 3],
+) {
+    let e1 = [pos[1][0] - pos[0][0], pos[1][1] - pos[0][1], pos[1][2] - pos[0][2]];
+    let e2 = [pos[2][0] - pos[0][0], pos[2][1] - pos[0][1], pos[2][2] - pos[0][2]];
+    let normal = [
+        e1[1] * e2[2] - e1[2] * e2[1],
+        e1[2] * e2[0] - e1[0] * e2[2],
+        e1[0] * e2[1] - e1[1] * e2[0],
+    ];
+    if normal[0] * outward[0] + normal[1] * outward[1] + normal[2] * outward[2] < 0.0 {
+        pos.swap(1, 3);
+        uv.swap(1, 3);
+    }
+    let s = shade(light, 3);
+    for i in 0..4 {
+        let t = uv[i];
+        out.verts.push(Vertex {
+            pos: [
+                lx as f32 + pos[i][0] / 16.0,
+                ly as f32 + pos[i][1] / 16.0,
+                lz as f32 + pos[i][2] / 16.0,
+            ],
+            uv: [t[0] as f32 / 255.0, t[1] as f32 / 255.0],
+            col: [s, s, s, 255],
+        });
+    }
+    push_quad_indices(out);
 }
 
 /// Six faces of one box, with an explicit tile per face and one light value.
@@ -780,6 +939,37 @@ mod tests {
                 assert!((0.0..=16.0).contains(p));
             }
         }
+    }
+
+    #[test]
+    fn wall_torch_mesh_is_one_slanted_cuboid() {
+        let mut w = World::new(1);
+        let mut c = Chunk::new(0, 0);
+        let state = crate::blocks::make_state(0, false, true);
+        c.set_state(4, 8, 4, b::TORCH, state);
+        c.recalc_height();
+        w.insert_chunk(c);
+        let (_, trans) = build_section(&w, ChunkPos(0, 0), 0, 1.0);
+        // One closed cuboid: six quads, eight unique corners, no stepped boxes.
+        assert_eq!(trans.indices.len() / 6, 6, "wall torch must be one body");
+        assert_eq!(trans.verts.len(), 24);
+
+        let foot_min_x = trans
+            .verts
+            .iter()
+            .filter(|v| v.pos[1] < 8.5)
+            .map(|v| v.pos[0])
+            .fold(f32::MAX, f32::min);
+        let tip_min_x = trans
+            .verts
+            .iter()
+            .filter(|v| v.pos[1] > 8.5)
+            .map(|v| v.pos[0])
+            .fold(f32::MAX, f32::min);
+        assert!(
+            tip_min_x < foot_min_x - 0.2,
+            "tip does not lean away from the wall: foot x {foot_min_x}, tip x {tip_min_x}"
+        );
     }
 
     #[test]
