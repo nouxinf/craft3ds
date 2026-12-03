@@ -116,6 +116,8 @@ tiles! {
     SUGAR_CANE => "sugar_cane",
     JUKEBOX_TOP => "jukebox_top",
     JUKEBOX_SIDE => "jukebox_side",
+    SIGN => "sign",
+    TRAPDOOR => "trapdoor",
     FENCE => "fence",
     PUMPKIN_TOP => "pumpkin_top",
     PUMPKIN_SIDE => "pumpkin_side",
@@ -266,6 +268,8 @@ pub enum Shape {
     Fence,
     /// Fence gate: a panel that swings open around one side.
     Gate,
+    /// Trapdoor: a hinged panel in the floor or ceiling.
+    Trapdoor,
     /// Door: flat panel against one side.
     Door,
     /// Ladder/vine: flat panel flush with a wall.
@@ -384,6 +388,14 @@ const GATE_OPEN_Z: &[UBox] = &[
     ub([6, 0, 0], [10, 16, 2]),
     ub([6, 0, 14], [10, 16, 16]),
 ];
+const TRAP_BOTTOM: &[UBox] = &[ub([0, 0, 0], [16, 3, 16])];
+const TRAP_TOP: &[UBox] = &[ub([0, 13, 0], [16, 16, 16])];
+const TRAP_OPEN: [[UBox; 1]; 4] = [
+    [ub([0, 0, 0], [3, 16, 16])],
+    [ub([0, 0, 13], [16, 16, 16])],
+    [ub([13, 0, 0], [16, 16, 16])],
+    [ub([0, 0, 0], [16, 16, 3])],
+];
 const INSET: &[UBox] = &[ub([1, 0, 1], [15, 16, 15])];
 const FLAT: &[UBox] = &[ub([0, 0, 0], [16, 1, 16])];
 const NONE: &[UBox] = &[];
@@ -479,6 +491,15 @@ impl Shape {
             }
             Shape::Pane => PANE,
             Shape::Fence => FENCE,
+            Shape::Trapdoor => {
+                if state & GATE_OPEN != 0 {
+                    &TRAP_OPEN[dir]
+                } else if state & STATE_FLIP != 0 {
+                    TRAP_TOP
+                } else {
+                    TRAP_BOTTOM
+                }
+            }
             Shape::Gate => {
                 let along_x = dir % 2 == 0;
                 if state & GATE_OPEN != 0 {
@@ -719,6 +740,7 @@ blocks! {
     SANDSTONE_SLAB { name: "sandstone_slab", tex: tex_tsb(tile::SANDSTONE_TOP, tile::SANDSTONE_SIDE, tile::SANDSTONE_BOTTOM), shape: Shape::SlabLower, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 0.8, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
     BRICK_SLAB { name: "brick_slab", tex: tex_all(tile::BRICK), shape: Shape::SlabLower, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
     STONE_BRICK_SLAB { name: "stone_brick_slab", tex: tex_all(tile::STONE_BRICKS), shape: Shape::SlabLower, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 1.5, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    TRAPDOOR { name: "trapdoor", tex: tex_all(tile::TRAPDOOR), shape: Shape::Trapdoor, solid: true, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 3.0, tool: Tool::Axe, drop: Drop::SelfBlock },
 }
 
 /// Slab blocks whose state bit 7 means they have been combined into a full
@@ -884,6 +906,15 @@ mod tests {
         assert_eq!(closed.len(), 1);
         assert_eq!(open.len(), 2);
         assert!(open[0].max[0] <= 2 && open[1].min[0] >= 14);
+    }
+
+    #[test]
+    fn trapdoor_opens_from_floor_and_ceiling() {
+        assert_eq!(Shape::Trapdoor.boxes_state(0)[0].max[1], 3);
+        assert_eq!(Shape::Trapdoor.boxes_state(STATE_FLIP)[0].min[1], 13);
+        let open = Shape::Trapdoor.boxes_state(GATE_OPEN);
+        assert_eq!(open[0].min[1], 0);
+        assert_eq!(open[0].max[1], 16);
     }
 
     #[test]

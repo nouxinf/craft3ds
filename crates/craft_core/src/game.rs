@@ -1443,6 +1443,7 @@ impl Game {
         match id {
             b::DOOR_WOOD | b::DOOR_IRON => self.toggle_door(hit.x, hit.y, hit.z),
             b::FENCE_GATE => self.toggle_gate(hit.x, hit.y, hit.z),
+            b::TRAPDOOR => self.toggle_trapdoor(hit.x, hit.y, hit.z),
             b::LEVER => self.toggle_lever(hit.x, hit.y, hit.z),
             b::CHEST => {
                 self.open_container(ContainerRef {
@@ -1483,6 +1484,21 @@ impl Game {
             y,
             z,
             b::FENCE_GATE,
+            state ^ blocks::GATE_OPEN,
+        );
+        if changed {
+            self.dirty_save = true;
+        }
+        changed
+    }
+
+    fn toggle_trapdoor(&mut self, x: i32, y: i32, z: i32) -> bool {
+        let state = self.world.get_state(x, y, z);
+        let changed = self.world.set_block_state(
+            x,
+            y,
+            z,
+            b::TRAPDOOR,
             state ^ blocks::GATE_OPEN,
         );
         if changed {
@@ -1721,6 +1737,7 @@ impl Game {
         match def.shape {
             Shape::Stairs => blocks::make_state(yaw_dir, ceiling, false),
             Shape::Gate => blocks::make_state(yaw_dir, false, false),
+            Shape::Trapdoor => blocks::make_state(yaw_dir, ceiling, false),
             Shape::SlabLower | Shape::SlabUpper => blocks::make_state(0, ceiling, false),
             // A torch or ladder goes into the cell in front of the clicked
             // wall, so it hangs on that wall's side: the direction is the
