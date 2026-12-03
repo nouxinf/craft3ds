@@ -346,6 +346,7 @@ static MATERIAL_ITEMS: &[u16] = &[
     items::PAPER,
     items::BOOK,
     items::SUGAR,
+    items::RECORD,
     items::MINECART,
     items::BOAT,
 ];

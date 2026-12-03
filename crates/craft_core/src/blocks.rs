@@ -119,6 +119,7 @@ tiles! {
     SIGN => "sign",
     TRAPDOOR => "trapdoor",
     BED => "bed",
+    NOTE_BLOCK => "note_block",
     PAINTING_SMALL => "painting_small",
     PAINTING_MEDIUM => "painting_medium",
     PAINTING_LARGE => "painting_large",
@@ -267,6 +268,7 @@ itemtiles! {
     CHEST_DIAMOND => "item_chest_diamond",
     LEGS_DIAMOND => "item_legs_diamond",
     BOOTS_DIAMOND => "item_boots_diamond",
+    RECORD => "item_record",
 }
 
 /// A cuboid in sixteenths of a block, used for collision and for rendering
@@ -315,6 +317,8 @@ pub enum Shape {
     Piston,
     /// Painting: a flat picture hanging on a wall.
     Painting,
+    /// Cake: a flat block whose height drops with each slice.
+    Cake,
     /// Door: flat panel against one side.
     Door,
     /// Ladder/vine: flat panel flush with a wall.
@@ -437,6 +441,16 @@ const TRAP_BOTTOM: &[UBox] = &[ub([0, 0, 0], [16, 3, 16])];
 const TRAP_TOP: &[UBox] = &[ub([0, 13, 0], [16, 16, 16])];
 const SIGN_POST: &[UBox] = &[ub([7, 0, 7], [9, 10, 9]), ub([1, 10, 7], [15, 16, 9])];
 const BED: &[UBox] = &[ub([0, 0, 0], [16, 9, 16])];
+const CAKE_BITES: [[UBox; 1]; 7] = [
+    [ub([1, 0, 1], [15, 8, 15])],
+    [ub([1, 0, 1], [15, 7, 15])],
+    [ub([1, 0, 1], [15, 6, 15])],
+    [ub([1, 0, 1], [15, 5, 15])],
+    [ub([1, 0, 1], [15, 4, 15])],
+    [ub([1, 0, 1], [15, 3, 15])],
+    [ub([1, 0, 1], [15, 2, 15])],
+];
+const CAKE_BITES_MASK: u8 = 0b111;
 const PLATE: &[UBox] = &[ub([1, 0, 1], [15, 1, 15])];
 const BUTTON_FLOOR: &[UBox] = &[ub([5, 0, 5], [11, 2, 11])];
 const PAINTING_FLAT: [[UBox; 1]; 4] = [
@@ -561,6 +575,7 @@ impl Shape {
             Shape::Pane => PANE,
             Shape::Fence => FENCE,
             Shape::Bed => BED,
+            Shape::Cake => &CAKE_BITES[(state & CAKE_BITES_MASK) as usize],
             Shape::Plate => PLATE,
             Shape::Painting => &PAINTING_FLAT[dir],
             Shape::Piston => {
@@ -806,7 +821,7 @@ blocks! {
     GLOWSTONE { name: "glowstone", tex: tex_all(tile::GLOWSTONE), shape: Shape::Cube, solid: true, opaque: true, light: 15, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.3, tool: Tool::None, drop: Drop::SelfBlock },
     PORTAL { name: "portal", tex: tex_all(tile::PORTAL), shape: Shape::Cube, solid: false, opaque: false, light: 11, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: -1.0, tool: Tool::None, drop: Drop::Nothing },
     JACK_O_LANTERN { name: "jack_o_lantern", tex: [tile::PUMPKIN_SIDE, tile::PUMPKIN_SIDE, tile::PUMPKIN_TOP, tile::PUMPKIN_TOP, tile::PUMPKIN_FACE, tile::PUMPKIN_SIDE], shape: Shape::Cube, solid: true, opaque: true, light: 15, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 1.0, tool: Tool::Axe, drop: Drop::SelfBlock },
-    CAKE { name: "cake", tex: tex_tsb(tile::CAKE_TOP, tile::CAKE_SIDE, tile::CAKE_SIDE), shape: Shape::SlabLower, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 0.5, tool: Tool::None, drop: Drop::Nothing },
+    CAKE { name: "cake", tex: tex_tsb(tile::CAKE_TOP, tile::CAKE_SIDE, tile::CAKE_SIDE), shape: Shape::Cake, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 0.5, tool: Tool::None, drop: Drop::Nothing },
     REPEATER { name: "repeater", tex: tex_all(tile::REPEATER), shape: Shape::SlabLower, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::SelfBlock },
     STONE_BRICKS { name: "stone_bricks", tex: tex_all(tile::STONE_BRICKS), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 1.5, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
     MOSSY_STONE_BRICKS { name: "mossy_stone_bricks", tex: tex_all(tile::MOSSY_STONE_BRICKS), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 1.5, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
@@ -844,6 +859,7 @@ blocks! {
     PAINTING_SMALL { name: "painting_small", tex: tex_all(tile::PAINTING_SMALL), shape: Shape::Painting, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 0.1, tool: Tool::None, drop: Drop::SelfBlock },
     PAINTING_MEDIUM { name: "painting_medium", tex: tex_all(tile::PAINTING_MEDIUM), shape: Shape::Painting, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 0.1, tool: Tool::None, drop: Drop::SelfBlock },
     PAINTING_LARGE { name: "painting_large", tex: tex_all(tile::PAINTING_LARGE), shape: Shape::Painting, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 0.1, tool: Tool::None, drop: Drop::SelfBlock },
+    NOTE_BLOCK { name: "note_block", tex: tex_all(tile::NOTE_BLOCK), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.8, tool: Tool::Axe, drop: Drop::SelfBlock },
     SIGN { name: "sign", tex: tex_all(tile::SIGN), shape: Shape::Sign, solid: true, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 1.0, tool: Tool::Axe, drop: Drop::SelfBlock },
 }
 

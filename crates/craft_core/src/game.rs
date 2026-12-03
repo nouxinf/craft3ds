@@ -1754,10 +1754,47 @@ impl Game {
                 self.open_ui = Some(OpenUi::Crafting);
                 true
             }
+            b::NOTE_BLOCK => {
+                let state = self.world.get_state(hit.x, hit.y, hit.z);
+                let next = (state + 1) & 0x1F;
+                if self.world.set_block_state(hit.x, hit.y, hit.z, b::NOTE_BLOCK, next) {
+                    self.message("Note block pitch changed");
+                    self.dirty_save = true;
+                }
+                true
+            }
+            b::CAKE => {
+                let bites = self.world.get_state(hit.x, hit.y, hit.z) & 0x7;
+                if bites < 6 {
+                    self.player.hunger = (self.player.hunger + 1.0).min(20.0);
+                    let next = bites + 1;
+                    if next >= 6 {
+                        self.world.set_block(hit.x, hit.y, hit.z, b::AIR);
+                        self.relight_at(hit.x, hit.y, hit.z);
+                    } else {
+                        self.world
+                            .set_block_state(hit.x, hit.y, hit.z, b::CAKE, next);
+                    }
+                    self.message("Ate a slice of cake");
+                    self.dirty_save = true;
+                }
+                true
+            }
             b::JUKEBOX => {
-                // There is no audio pipeline in this port yet, but the block
-                // has to answer a use press rather than swallow it.
-                self.message("The jukebox has no records yet");
+                let held = self.inventory.held();
+                if held.item == items::RECORD {
+                    self.world.set_block_state(
+                        hit.x,
+                        hit.y,
+                        hit.z,
+                        b::JUKEBOX,
+                        blocks::LEVER_ON,
+                    );
+                    self.message("Playing a record");
+                    self.dirty_save = true;
+                } else {
+                    self.message("The jukebox has no record");
+                }
                 true
             }
             _ => false,

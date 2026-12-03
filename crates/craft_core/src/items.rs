@@ -100,13 +100,14 @@ pub const AXE_DIAMOND: u16 = FIRST_ITEM + 88;
 pub const SHOVEL_GOLD: u16 = FIRST_ITEM + 89;
 pub const HOE_GOLD: u16 = FIRST_ITEM + 90;
 pub const HOE_DIAMOND: u16 = FIRST_ITEM + 91;
+pub const RECORD: u16 = FIRST_ITEM + 92;
 
 // Drops referenced from the block table.
 pub const SAPLING_OAK_ITEM: u16 = b::SAPLING_OAK;
 pub const SAPLING_SPRUCE_ITEM: u16 = b::SAPLING_SPRUCE;
 pub const SAPLING_BIRCH_ITEM: u16 = b::SAPLING_BIRCH;
 
-pub const LAST_ITEM: u16 = HOE_DIAMOND;
+pub const LAST_ITEM: u16 = RECORD;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ItemKind {
@@ -439,6 +440,7 @@ pub static ITEMS: &[ItemDef] = &[
     tool("shovel_gold", crate::blocks::ic::SHOVEL_WOOD, Tool::Shovel, 2, 33, 2),
     tool("hoe_gold", crate::blocks::ic::HOE_WOOD, Tool::None, 2, 33, 1),
     tool("hoe_diamond", crate::blocks::ic::HOE_WOOD, Tool::None, 4, 1562, 1),
+    material("record", crate::blocks::ic::RECORD),
 ];
 
 pub fn item_def(id: u16) -> Option<&'static ItemDef> {
@@ -777,6 +779,8 @@ pub static SHAPED: &[ShapedRecipe] = &[
     ShapedRecipe { pattern: [[b::PLANKS_OAK, 0, 0], [b::PLANKS_OAK, 0, 0], [b::PLANKS_OAK, 0, 0]], w: 1, h: 3, result: Stack { item: BOWL, count: 1, damage: 0 } },
     ShapedRecipe { pattern: [[b::SUGAR_CANE, b::SUGAR_CANE, b::SUGAR_CANE], [0, 0, 0], [0, 0, 0]], w: 3, h: 1, result: Stack { item: PAPER, count: 3, damage: 0 } },
     ShapedRecipe { pattern: [[IRON_INGOT, 0, IRON_INGOT], [0, IRON_INGOT, 0], [0, 0, 0]], w: 3, h: 2, result: Stack { item: SHEARS, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[b::PLANKS_OAK, b::PLANKS_OAK, b::PLANKS_OAK], [b::PLANKS_OAK, REDSTONE, b::PLANKS_OAK], [b::PLANKS_OAK, b::PLANKS_OAK, b::PLANKS_OAK]], w: 3, h: 3, result: Stack { item: b::NOTE_BLOCK, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[WHEAT_ITEM, WHEAT_ITEM, WHEAT_ITEM], [SUGAR, SUGAR, SUGAR], [0, 0, 0]], w: 3, h: 2, result: Stack { item: b::CAKE, count: 1, damage: 0 } },
     // Storage blocks
     ShapedRecipe { pattern: [[IRON_INGOT, IRON_INGOT, IRON_INGOT], [IRON_INGOT, IRON_INGOT, IRON_INGOT], [IRON_INGOT, IRON_INGOT, IRON_INGOT]], w: 3, h: 3, result: Stack { item: b::IRON_BLOCK, count: 1, damage: 0 } },
     ShapedRecipe { pattern: [[GOLD_INGOT, GOLD_INGOT, GOLD_INGOT], [GOLD_INGOT, GOLD_INGOT, GOLD_INGOT], [GOLD_INGOT, GOLD_INGOT, GOLD_INGOT]], w: 3, h: 3, result: Stack { item: b::GOLD_BLOCK, count: 1, damage: 0 } },
@@ -1123,7 +1127,7 @@ mod tests {
         assert_eq!(name_of(DIAMOND), "diamond");
         assert_eq!(name_of(b::STONE), "stone");
         assert_eq!(ITEMS[0].name, "stick");
-        assert_eq!(ITEMS[ITEMS.len() - 1].name, "hoe_diamond");
+        assert_eq!(ITEMS[ITEMS.len() - 1].name, "record");
         assert_eq!(name_of(WATER_BUCKET), "water_bucket");
         assert_eq!(name_of(LAVA_BUCKET), "lava_bucket");
         assert_eq!(name_of(MINECART), "minecart");
