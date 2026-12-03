@@ -78,6 +78,7 @@ pub struct ContainerRef {
 pub enum OpenUi {
     Crafting,
     Container(ContainerRef),
+    Sign { x: i32, y: i32, z: i32 },
 }
 
 #[derive(Clone, Debug)]
@@ -214,6 +215,8 @@ pub struct Game {
     /// first opened, so a placed-and-never-touched chest costs nothing.
     pub chests: HashMap<(i32, i32, i32), Box<[Stack; CHEST_SLOTS]>>,
     pub furnaces: HashMap<(i32, i32, i32), Furnace>,
+    /// Player-written sign text, keyed by the block position.
+    pub signs: HashMap<(i32, i32, i32), String>,
     pub minecarts: Vec<Minecart>,
     /// Index into `minecarts` while the player is riding one.
     pub riding: Option<usize>,
@@ -270,6 +273,7 @@ impl Game {
             fluid_changes: Vec::new(),
             chests: HashMap::new(),
             furnaces: HashMap::new(),
+            signs: HashMap::new(),
             minecarts: Vec::new(),
             riding: None,
             boats: Vec::new(),
@@ -786,6 +790,7 @@ impl Game {
         let old_state = self.world.get_state(x, y, z);
         self.world.set_block(x, y, z, b::AIR);
         self.drop_container(x, y, z, block);
+        self.signs.remove(&(x, y, z));
         // A two-block door breaks as one piece.
         if matches!(block, b::DOOR_WOOD | b::DOOR_IRON) {
             let other_y = if old_state & blocks::DOOR_UPPER != 0 {
@@ -1240,6 +1245,30 @@ impl Game {
         self.open_ui.take()
     }
 
+    pub fn sign_text(&self, x: i32, y: i32, z: i32) -> &str {
+        self.signs
+            .get(&(x, y, z))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn set_sign_text(&mut self, x: i32, y: i32, z: i32, text: String) {
+        if self.world.get_block(x, y, z) != b::SIGN {
+            return;
+        }
+        let text: String = text
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        if text.is_empty() {
+            self.signs.remove(&(x, y, z));
+        } else {
+            self.signs.insert((x, y, z), text);
+        }
+        self.dirty_save = true;
+    }
+
     fn open_container(&mut self, c: ContainerRef) {
         match c.kind {
             ContainerKind::Chest => {
@@ -1444,6 +1473,14 @@ impl Game {
             b::DOOR_WOOD | b::DOOR_IRON => self.toggle_door(hit.x, hit.y, hit.z),
             b::FENCE_GATE => self.toggle_gate(hit.x, hit.y, hit.z),
             b::TRAPDOOR => self.toggle_trapdoor(hit.x, hit.y, hit.z),
+            b::SIGN => {
+                self.open_ui = Some(OpenUi::Sign {
+                    x: hit.x,
+                    y: hit.y,
+                    z: hit.z,
+                });
+                true
+            }
             b::LEVER => self.toggle_lever(hit.x, hit.y, hit.z),
             b::CHEST => {
                 self.open_container(ContainerRef {
@@ -1737,6 +1774,10 @@ impl Game {
         match def.shape {
             Shape::Stairs => blocks::make_state(yaw_dir, ceiling, false),
             Shape::Gate => blocks::make_state(yaw_dir, false, false),
+            Shape::Sign => match face_dir {
+                Some(d) => blocks::make_state((d + 2) & 3, false, true),
+                None => blocks::make_state((yaw_dir + 2) & 3, false, false),
+            },
             Shape::Trapdoor => blocks::make_state(yaw_dir, ceiling, false),
             Shape::SlabLower | Shape::SlabUpper => blocks::make_state(0, ceiling, false),
             // A torch or ladder goes into the cell in front of the clicked
@@ -2649,7 +2690,7 @@ impl Game {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"C3DS");
-        out.push(3); // format version: adds chest and furnace contents
+        out.push(4); // format version: adds chest/furnace contents and signs
         out.extend_from_slice(&self.seed.to_le_bytes());
         out.extend_from_slice(&self.time_of_day.to_le_bytes());
         out.extend_from_slice(&self.stats.blocks_broken.to_le_bytes());
@@ -2730,6 +2771,16 @@ impl Game {
             out.extend_from_slice(&f.burn.to_le_bytes());
             out.extend_from_slice(&f.burn_max.to_le_bytes());
             out.extend_from_slice(&f.cook.to_le_bytes());
+        }
+        let signs: Vec<(&(i32, i32, i32), &String)> = self.signs.iter().collect();
+        out.extend_from_slice(&(signs.len() as u32).to_le_bytes());
+        for ((x, y, z), text) in signs {
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&y.to_le_bytes());
+            out.extend_from_slice(&z.to_le_bytes());
+            let bytes = text.as_bytes();
+            out.extend_from_slice(&(bytes.len().min(u16::MAX as usize) as u16).to_le_bytes());
+            out.extend_from_slice(&bytes[..bytes.len().min(u16::MAX as usize)]);
         }
         out
     }
@@ -2848,6 +2899,17 @@ impl Game {
                         cook,
                     },
                 );
+            }
+        }
+        if version >= 4 {
+            let n = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+            for _ in 0..n {
+                let x = i32::from_le_bytes(take(4)?.try_into().ok()?);
+                let y = i32::from_le_bytes(take(4)?.try_into().ok()?);
+                let z = i32::from_le_bytes(take(4)?.try_into().ok()?);
+                let len = u16::from_le_bytes(take(2)?.try_into().ok()?) as usize;
+                let text = String::from_utf8_lossy(take(len)?).into_owned();
+                game.signs.insert((x, y, z), text);
             }
         }
         // The save file holds block data only: both light channels have to be
@@ -3192,6 +3254,17 @@ mod tests {
         let pz = g.player.body.pos.z as i32;
         g.place_block(px, py, pz, b::STONE);
         assert_eq!(g.world.get_block(px, py, pz), b::AIR, "placed inside player");
+    }
+
+    #[test]
+    fn sign_text_survives_a_save() {
+        let mut g = Game::new(17);
+        let (x, z) = (8, 8);
+        let y = g.world.surface_y(x, z).expect("surface") + 1;
+        g.world.set_block(x, y, z, b::SIGN);
+        g.set_sign_text(x, y, z, "hello builder".to_string());
+        let loaded = Game::from_bytes(&g.to_bytes()).expect("reload");
+        assert_eq!(loaded.sign_text(x, y, z), "hello builder");
     }
 
     #[test]

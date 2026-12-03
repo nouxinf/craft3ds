@@ -270,6 +270,8 @@ pub enum Shape {
     Gate,
     /// Trapdoor: a hinged panel in the floor or ceiling.
     Trapdoor,
+    /// Sign: a standing post or a board hung on a wall.
+    Sign,
     /// Door: flat panel against one side.
     Door,
     /// Ladder/vine: flat panel flush with a wall.
@@ -390,6 +392,13 @@ const GATE_OPEN_Z: &[UBox] = &[
 ];
 const TRAP_BOTTOM: &[UBox] = &[ub([0, 0, 0], [16, 3, 16])];
 const TRAP_TOP: &[UBox] = &[ub([0, 13, 0], [16, 16, 16])];
+const SIGN_POST: &[UBox] = &[ub([7, 0, 7], [9, 10, 9]), ub([1, 10, 7], [15, 16, 9])];
+const SIGN_WALL: [[UBox; 1]; 4] = [
+    [ub([14, 8, 0], [16, 16, 16])],
+    [ub([0, 8, 14], [16, 16, 16])],
+    [ub([0, 8, 0], [2, 16, 16])],
+    [ub([0, 8, 0], [16, 16, 2])],
+];
 const TRAP_OPEN: [[UBox; 1]; 4] = [
     [ub([0, 0, 0], [3, 16, 16])],
     [ub([0, 0, 13], [16, 16, 16])],
@@ -491,6 +500,13 @@ impl Shape {
             }
             Shape::Pane => PANE,
             Shape::Fence => FENCE,
+            Shape::Sign => {
+                if state & STATE_WALL != 0 {
+                    &SIGN_WALL[dir]
+                } else {
+                    SIGN_POST
+                }
+            }
             Shape::Trapdoor => {
                 if state & GATE_OPEN != 0 {
                     &TRAP_OPEN[dir]
@@ -741,6 +757,7 @@ blocks! {
     BRICK_SLAB { name: "brick_slab", tex: tex_all(tile::BRICK), shape: Shape::SlabLower, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 2.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
     STONE_BRICK_SLAB { name: "stone_brick_slab", tex: tex_all(tile::STONE_BRICKS), shape: Shape::SlabLower, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: 1.5, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
     TRAPDOOR { name: "trapdoor", tex: tex_all(tile::TRAPDOOR), shape: Shape::Trapdoor, solid: true, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 3.0, tool: Tool::Axe, drop: Drop::SelfBlock },
+    SIGN { name: "sign", tex: tex_all(tile::SIGN), shape: Shape::Sign, solid: true, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 1.0, tool: Tool::Axe, drop: Drop::SelfBlock },
 }
 
 /// Slab blocks whose state bit 7 means they have been combined into a full

@@ -362,6 +362,8 @@ enum Screen {
     Creative,
     Chest,
     Furnace,
+    /// Text entry for a placed sign.
+    Sign,
     Pause,
 }
 
@@ -391,6 +393,9 @@ struct App {
     creative_tab: usize,
     /// Container whose screen is open, if any.
     container: Option<ContainerRef>,
+    /// Sign being edited and its working text.
+    sign_pos: Option<(i32, i32, i32)>,
+    sign_text: String,
     last_time: u64,
     tick_accum: f32,
     fps: f32,
@@ -520,6 +525,8 @@ impl App {
             creative_scroll: 0,
             creative_tab: 0,
             container: None,
+            sign_pos: None,
+            sign_text: String::new(),
             last_time: gfx::ticks(),
             tick_accum: 0.0,
             fps: 0.0,
@@ -645,6 +652,7 @@ impl App {
                 Screen::Play => self.open_inventory(),
                 Screen::Creative | Screen::Craft => self.screen = Screen::Play,
                 Screen::Chest | Screen::Furnace => self.close_container(),
+                Screen::Sign => self.finish_sign(),
                 Screen::Pause => {}
             }
         }
@@ -806,6 +814,11 @@ impl App {
                             ContainerKind::Chest => Screen::Chest,
                             ContainerKind::Furnace => Screen::Furnace,
                         };
+                    }
+                    OpenUi::Sign { x, y, z } => {
+                        self.sign_pos = Some((x, y, z));
+                        self.sign_text = self.game.sign_text(x, y, z).to_string();
+                        self.screen = Screen::Sign;
                     }
                 }
             }
@@ -1152,6 +1165,7 @@ impl App {
             Screen::Creative => "palette",
             Screen::Chest => "chest",
             Screen::Furnace => "furnace",
+            Screen::Sign => "sign",
             Screen::Pause => "pause",
         };
         let mut line = format!(
@@ -1972,6 +1986,7 @@ impl App {
             Screen::Creative => self.build_bottom_creative(&mut bottom),
             Screen::Chest => self.build_bottom_chest(&mut bottom),
             Screen::Furnace => self.build_bottom_furnace(&mut bottom),
+            Screen::Sign => self.build_bottom_sign(&mut bottom),
             Screen::Pause => self.build_bottom_pause(&mut bottom),
         }
         self.draw_painter_bottom(&bottom);
@@ -2262,6 +2277,43 @@ impl App {
 
         // Messages, newest last.
         let mut my = 6.0;
+        // A sign's text is shown while it is under the crosshair. The board
+        // itself is textured wood; keeping the words in this readable overlay
+        // avoids a tiny 3D font pass while still making the sign useful.
+        if let Some(hit) = sim::raycast(
+            &self.game.world,
+            self.game.player.eye(),
+            self.game.player.look_dir(),
+            5.0,
+        ) {
+            if self.game.world.get_block(hit.x, hit.y, hit.z) == blocks::b::SIGN {
+                let text = self.game.sign_text(hit.x, hit.y, hit.z);
+                if !text.is_empty() {
+                    let box_w = 210.0;
+                    let bx = (gfx::TOP_W as f32 - box_w) * 0.5;
+                    p.solid(bx, 34.0, box_w, 50.0, [20, 20, 25, 210]);
+                    p.frame_rect(bx, 34.0, box_w, 50.0, 1.0, [190, 190, 190, 220]);
+                    let mut line = String::new();
+                    let mut row = 0;
+                    for ch in text.chars().chain(std::iter::once('\n')) {
+                        if ch == '\n' || line.chars().count() >= 30 {
+                            p.text(&line, bx + 6.0, 40.0 + row as f32 * 11.0, 0.9, WHITE);
+                            line.clear();
+                            row += 1;
+                            if row >= 4 || ch == '\n' {
+                                if ch == '\n' { break; }
+                                break;
+                            }
+                            if ch == '\n' { continue; }
+                        }
+                        if ch != '\n' {
+                            line.push(ch);
+                        }
+                    }
+                }
+            }
+        }
+
         for (msg, _) in self.game.messages.iter() {
             p.text_shadow(msg, 6.0, my, 1.0, WHITE);
             my += 10.0;
@@ -2530,6 +2582,47 @@ impl App {
         );
     }
 
+    fn build_bottom_sign(&self, p: &mut ui::Painter) {
+        let w = gfx::BOTTOM_W as f32;
+        p.solid(0.0, 0.0, w, 18.0, PANEL);
+        p.text("SIGN TEXT", 6.0, 5.0, 1.0, WHITE);
+        p.solid(5.0, 20.0, w - 10.0, 30.0, PANEL_LIGHT);
+        // Two lines of the sign's text, with the caret at the end.
+        for line in 0..2 {
+            let start = line * 30;
+            let end = (start + 30).min(self.sign_text.len());
+            if start < self.sign_text.len() {
+                let text = &self.sign_text[start..end];
+                p.text(text, 9.0, 24.0 + line as f32 * 11.0, 0.9, WHITE);
+            }
+        }
+        let caret_x = 9.0 + (self.sign_text.len().min(60) % 30) as f32 * 5.4;
+        let caret_y = 24.0 + (self.sign_text.len().min(60) / 30) as f32 * 11.0;
+        p.solid(caret_x, caret_y, 2.0, 9.0, YELLOW);
+        const ROWS: [&str; 4] = ["ABCDEFGHIJ", "KLMNOPQRST", "UVWXYZ0123", "456789 ._-"];
+        for (row, chars) in ROWS.iter().enumerate() {
+            for (col, ch) in chars.chars().enumerate() {
+                let x = 5.0 + col as f32 * 31.0;
+                let y = 56.0 + row as f32 * 30.0;
+                p.solid(x, y, 28.0, 26.0, PANEL);
+                p.text(&ch.to_string(), x + 10.0, y + 8.0, 1.0, WHITE);
+            }
+        }
+        p.solid(5.0, 180.0, 120.0, 30.0, PANEL_LIGHT);
+        p.text("SPACE", 38.0, 190.0, 1.0, WHITE);
+        p.solid(130.0, 180.0, 70.0, 30.0, PANEL_LIGHT);
+        p.text("DEL", 148.0, 190.0, 1.0, WHITE);
+        p.solid(w - 110.0, 180.0, 105.0, 30.0, [80, 120, 80, 230]);
+        p.text("DONE", w - 88.0, 190.0, 1.0, WHITE);
+        p.text(
+            "TAP LETTERS, THEN DONE",
+            6.0,
+            gfx::BOTTOM_H as f32 - 11.0,
+            1.0,
+            [165, 165, 185, 255],
+        );
+    }
+
     fn build_bottom_chest(&self, p: &mut ui::Painter) {
         let w = gfx::BOTTOM_W as f32;
         p.solid(0.0, 0.0, w, 18.0, PANEL);
@@ -2736,6 +2829,13 @@ impl App {
         self.screen = Screen::Play;
     }
 
+    fn finish_sign(&mut self) {
+        if let Some((x, y, z)) = self.sign_pos.take() {
+            self.game.set_sign_text(x, y, z, self.sign_text.clone());
+        }
+        self.screen = Screen::Play;
+    }
+
     fn handle_touch(&mut self, x: f32, y: f32) {
         let w = gfx::BOTTOM_W as f32;
         match self.screen {
@@ -2884,6 +2984,32 @@ impl App {
                 if let Some(i) = hotbar_slot_at(x, y, 136.0) {
                     self.game.inventory.selected = i;
                     self.game.container_put_held(c);
+                }
+            }
+            Screen::Sign => {
+                if y >= 180.0 {
+                    if x >= w - 112.0 {
+                        self.finish_sign();
+                    } else if x >= 130.0 {
+                        self.sign_text.pop();
+                    } else if x >= 5.0 {
+                        if self.sign_text.len() < 64 {
+                            self.sign_text.push(' ');
+                        }
+                    }
+                    return;
+                }
+                if y >= 56.0 && y < 174.0 {
+                    const ROWS: [&str; 4] = ["ABCDEFGHIJ", "KLMNOPQRST", "UVWXYZ0123", "456789 ._-"];
+                    let row = ((y - 56.0) / 30.0) as usize;
+                    let col = ((x - 5.0) / 31.0) as usize;
+                    if row < ROWS.len() && col < 10 {
+                        if let Some(ch) = ROWS[row].chars().nth(col) {
+                            if self.sign_text.len() < 64 {
+                                self.sign_text.push(ch);
+                            }
+                        }
+                    }
                 }
             }
             Screen::Furnace => {
