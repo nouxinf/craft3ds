@@ -267,7 +267,7 @@ fn hotbar_slot_at(x: f32, y: f32, y0: f32) -> Option<usize> {
     None
 }
 
-const CREATIVE_TABS: [&str; 4] = ["BLOCKS", "TOOLS", "FOOD", "MATERIALS"];
+const CREATIVE_TABS: [&str; 5] = ["BLOCKS", "TOOLS", "FOOD", "MATERIALS", "ARMOR"];
 
 static TOOL_ITEMS: &[u16] = &[
     items::PICK_WOOD,
@@ -278,10 +278,13 @@ static TOOL_ITEMS: &[u16] = &[
     items::AXE_WOOD,
     items::AXE_STONE,
     items::AXE_IRON,
+    items::AXE_GOLD,
+    items::AXE_DIAMOND,
     items::SHOVEL_WOOD,
     items::SHOVEL_STONE,
     items::SHOVEL_IRON,
     items::SHOVEL_DIAMOND,
+    items::SHOVEL_GOLD,
     items::SWORD_WOOD,
     items::SWORD_STONE,
     items::SWORD_IRON,
@@ -290,6 +293,10 @@ static TOOL_ITEMS: &[u16] = &[
     items::HOE_WOOD,
     items::HOE_STONE,
     items::HOE_IRON,
+    items::HOE_GOLD,
+    items::HOE_DIAMOND,
+    items::SHEARS,
+    items::FLINT_STEEL,
     items::BOW,
     items::ARROW,
 ];
@@ -307,7 +314,9 @@ static FOOD_ITEMS: &[u16] = &[
     items::MELON_SLICE,
     items::MUSHROOM_STEW,
     items::GOLDEN_APPLE,
-    items::SEEDS,
+    items::COOKIE,
+    items::RAW_FISH,
+    items::COOKED_FISH,
 ];
 
 static MATERIAL_ITEMS: &[u16] = &[
@@ -332,8 +341,21 @@ static MATERIAL_ITEMS: &[u16] = &[
     items::ENDER_PEARL,
     items::LEATHER,
     items::WHEAT_ITEM,
+    items::SEEDS,
+    items::BOWL,
+    items::PAPER,
+    items::BOOK,
+    items::SUGAR,
     items::MINECART,
     items::BOAT,
+];
+
+const ARMOR_ITEMS: &[u16] = &[
+    items::HELMET_LEATHER, items::CHEST_LEATHER, items::LEGS_LEATHER, items::BOOTS_LEATHER,
+    items::HELMET_CHAIN, items::CHEST_CHAIN, items::LEGS_CHAIN, items::BOOTS_CHAIN,
+    items::HELMET_IRON, items::CHEST_IRON, items::LEGS_IRON, items::BOOTS_IRON,
+    items::HELMET_GOLD, items::CHEST_GOLD, items::LEGS_GOLD, items::BOOTS_GOLD,
+    items::HELMET_DIAMOND, items::CHEST_DIAMOND, items::LEGS_DIAMOND, items::BOOTS_DIAMOND,
 ];
 
 fn creative_len(tab: usize) -> usize {
@@ -341,7 +363,8 @@ fn creative_len(tab: usize) -> usize {
         0 => blocks::b::COUNT as usize - 1,
         1 => TOOL_ITEMS.len(),
         2 => FOOD_ITEMS.len(),
-        _ => MATERIAL_ITEMS.len(),
+        3 => MATERIAL_ITEMS.len(),
+        _ => ARMOR_ITEMS.len(),
     }
 }
 
@@ -350,7 +373,8 @@ fn creative_item(tab: usize, index: usize) -> u16 {
         0 => (index + 1) as u16,
         1 => TOOL_ITEMS[index],
         2 => FOOD_ITEMS[index],
-        _ => MATERIAL_ITEMS[index],
+        3 => MATERIAL_ITEMS[index],
+        _ => ARMOR_ITEMS[index],
     }
 }
 
@@ -2529,7 +2553,7 @@ impl App {
         p.text("BACK", w - 42.0, 5.0, 1.0, WHITE);
 
         // A tab per family, so blocks are not mixed with tools or food.
-        let tab_w = w / 4.0;
+        let tab_w = w / CREATIVE_TABS.len() as f32;
         for (i, label) in CREATIVE_TABS.iter().enumerate() {
             let x = i as f32 * tab_w;
             p.solid(
@@ -2931,7 +2955,7 @@ impl App {
                     return;
                 }
                 if y >= 19.0 && y < 38.0 {
-                    let tab = (x / (w / 4.0)).floor().max(0.0) as usize;
+                    let tab = (x / (w / CREATIVE_TABS.len() as f32)).floor().max(0.0) as usize;
                     let tab = tab.min(CREATIVE_TABS.len() - 1);
                     if tab != self.creative_tab {
                         self.creative_tab = tab;

@@ -66,13 +66,47 @@ pub const WATER_BUCKET: u16 = FIRST_ITEM + 54;
 pub const LAVA_BUCKET: u16 = FIRST_ITEM + 55;
 pub const MINECART: u16 = FIRST_ITEM + 56;
 pub const BOAT: u16 = FIRST_ITEM + 57;
+pub const COOKIE: u16 = FIRST_ITEM + 58;
+pub const RAW_FISH: u16 = FIRST_ITEM + 59;
+pub const COOKED_FISH: u16 = FIRST_ITEM + 60;
+pub const BOWL: u16 = FIRST_ITEM + 61;
+pub const PAPER: u16 = FIRST_ITEM + 62;
+pub const BOOK: u16 = FIRST_ITEM + 63;
+pub const SUGAR: u16 = FIRST_ITEM + 64;
+pub const SHEARS: u16 = FIRST_ITEM + 65;
+pub const FLINT_STEEL: u16 = FIRST_ITEM + 66;
+pub const HELMET_LEATHER: u16 = FIRST_ITEM + 67;
+pub const CHEST_LEATHER: u16 = FIRST_ITEM + 68;
+pub const LEGS_LEATHER: u16 = FIRST_ITEM + 69;
+pub const BOOTS_LEATHER: u16 = FIRST_ITEM + 70;
+pub const HELMET_CHAIN: u16 = FIRST_ITEM + 71;
+pub const CHEST_CHAIN: u16 = FIRST_ITEM + 72;
+pub const LEGS_CHAIN: u16 = FIRST_ITEM + 73;
+pub const BOOTS_CHAIN: u16 = FIRST_ITEM + 74;
+pub const HELMET_IRON: u16 = FIRST_ITEM + 75;
+pub const CHEST_IRON: u16 = FIRST_ITEM + 76;
+pub const LEGS_IRON: u16 = FIRST_ITEM + 77;
+pub const BOOTS_IRON: u16 = FIRST_ITEM + 78;
+pub const HELMET_GOLD: u16 = FIRST_ITEM + 79;
+pub const CHEST_GOLD: u16 = FIRST_ITEM + 80;
+pub const LEGS_GOLD: u16 = FIRST_ITEM + 81;
+pub const BOOTS_GOLD: u16 = FIRST_ITEM + 82;
+pub const HELMET_DIAMOND: u16 = FIRST_ITEM + 83;
+pub const CHEST_DIAMOND: u16 = FIRST_ITEM + 84;
+pub const LEGS_DIAMOND: u16 = FIRST_ITEM + 85;
+pub const BOOTS_DIAMOND: u16 = FIRST_ITEM + 86;
+pub const AXE_GOLD: u16 = FIRST_ITEM + 87;
+pub const AXE_DIAMOND: u16 = FIRST_ITEM + 88;
+pub const SHOVEL_GOLD: u16 = FIRST_ITEM + 89;
+pub const HOE_GOLD: u16 = FIRST_ITEM + 90;
+pub const HOE_DIAMOND: u16 = FIRST_ITEM + 91;
 
 // Drops referenced from the block table.
 pub const SAPLING_OAK_ITEM: u16 = b::SAPLING_OAK;
 pub const SAPLING_SPRUCE_ITEM: u16 = b::SAPLING_SPRUCE;
 pub const SAPLING_BIRCH_ITEM: u16 = b::SAPLING_BIRCH;
 
-pub const LAST_ITEM: u16 = BOAT;
+pub const LAST_ITEM: u16 = HOE_DIAMOND;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ItemKind {
@@ -86,6 +120,12 @@ pub enum ItemKind {
     Food {
         hunger: u8,
         saturation: f32,
+    },
+    /// Equippable armor. `slot` is 0 helmet, 1 chest, 2 legs, 3 boots.
+    Armor {
+        slot: u8,
+        points: u8,
+        durability: u16,
     },
     Material,
 }
@@ -120,6 +160,20 @@ const fn tool(name: &'static str, icon: u8, tool: Tool, tier: u8, dur: u16, atk:
             tier,
             durability: dur,
             attack: atk,
+        },
+        fuel: 0,
+    }
+}
+
+const fn armor(name: &'static str, icon: u8, slot: u8, points: u8, dur: u16) -> ItemDef {
+    ItemDef {
+        name,
+        icon,
+        max_stack: 1,
+        kind: ItemKind::Armor {
+            slot,
+            points,
+            durability: dur,
         },
         fuel: 0,
     }
@@ -351,6 +405,40 @@ pub static ITEMS: &[ItemDef] = &[
         kind: ItemKind::Material,
         fuel: 0,
     },
+    food("cookie", crate::blocks::ic::COOKIE, 2, 0.4),
+    food("raw_fish", crate::blocks::ic::RAW_FISH, 2, 0.4),
+    food("cooked_fish", crate::blocks::ic::COOKED_FISH, 5, 6.0),
+    ItemDef { name: "bowl", icon: crate::blocks::ic::BOWL, max_stack: 1, kind: ItemKind::Material, fuel: 0 },
+    material("paper", crate::blocks::ic::PAPER),
+    material("book", crate::blocks::ic::BOOK),
+    material("sugar", crate::blocks::ic::SUGAR),
+    tool("shears", crate::blocks::ic::SHEARS, Tool::Shears, 0, 238, 1),
+    ItemDef { name: "flint_and_steel", icon: crate::blocks::ic::FLINT_STEEL, max_stack: 1, kind: ItemKind::Tool { tool: Tool::None, tier: 0, durability: 64, attack: 1 }, fuel: 0 },
+    armor("leather_helmet", crate::blocks::ic::HELMET_LEATHER, 0, 1, 55),
+    armor("leather_chestplate", crate::blocks::ic::CHEST_LEATHER, 1, 3, 80),
+    armor("leather_leggings", crate::blocks::ic::LEGS_LEATHER, 2, 2, 75),
+    armor("leather_boots", crate::blocks::ic::BOOTS_LEATHER, 3, 1, 65),
+    armor("chain_helmet", crate::blocks::ic::HELMET_CHAIN, 0, 2, 165),
+    armor("chain_chestplate", crate::blocks::ic::CHEST_CHAIN, 1, 5, 240),
+    armor("chain_leggings", crate::blocks::ic::LEGS_CHAIN, 2, 4, 225),
+    armor("chain_boots", crate::blocks::ic::BOOTS_CHAIN, 3, 1, 195),
+    armor("iron_helmet", crate::blocks::ic::HELMET_IRON, 0, 2, 165),
+    armor("iron_chestplate", crate::blocks::ic::CHEST_IRON, 1, 6, 240),
+    armor("iron_leggings", crate::blocks::ic::LEGS_IRON, 2, 5, 225),
+    armor("iron_boots", crate::blocks::ic::BOOTS_IRON, 3, 2, 195),
+    armor("gold_helmet", crate::blocks::ic::HELMET_GOLD, 0, 2, 77),
+    armor("gold_chestplate", crate::blocks::ic::CHEST_GOLD, 1, 5, 112),
+    armor("gold_leggings", crate::blocks::ic::LEGS_GOLD, 2, 3, 105),
+    armor("gold_boots", crate::blocks::ic::BOOTS_GOLD, 3, 1, 91),
+    armor("diamond_helmet", crate::blocks::ic::HELMET_DIAMOND, 0, 3, 363),
+    armor("diamond_chestplate", crate::blocks::ic::CHEST_DIAMOND, 1, 8, 528),
+    armor("diamond_leggings", crate::blocks::ic::LEGS_DIAMOND, 2, 6, 495),
+    armor("diamond_boots", crate::blocks::ic::BOOTS_DIAMOND, 3, 3, 429),
+    tool("axe_gold", crate::blocks::ic::AXE_WOOD, Tool::Axe, 2, 33, 3),
+    tool("axe_diamond", crate::blocks::ic::AXE_WOOD, Tool::Axe, 4, 1562, 6),
+    tool("shovel_gold", crate::blocks::ic::SHOVEL_WOOD, Tool::Shovel, 2, 33, 2),
+    tool("hoe_gold", crate::blocks::ic::HOE_WOOD, Tool::None, 2, 33, 1),
+    tool("hoe_diamond", crate::blocks::ic::HOE_WOOD, Tool::None, 4, 1562, 1),
 ];
 
 pub fn item_def(id: u16) -> Option<&'static ItemDef> {
@@ -655,6 +743,40 @@ pub static SHAPED: &[ShapedRecipe] = &[
     ShapedRecipe { pattern: [[DIAMOND, DIAMOND, DIAMOND], [0, S, 0], [0, S, 0]], w: 3, h: 3, result: Stack { item: PICK_DIAMOND, count: 1, damage: 0 } },
     ShapedRecipe { pattern: [[DIAMOND, 0, 0], [DIAMOND, 0, 0], [S, 0, 0]], w: 1, h: 3, result: Stack { item: SWORD_DIAMOND, count: 1, damage: 0 } },
     ShapedRecipe { pattern: [[DIAMOND, 0, 0], [S, 0, 0], [S, 0, 0]], w: 1, h: 3, result: Stack { item: SHOVEL_DIAMOND, count: 1, damage: 0 } },
+    // Missing gold and diamond tool tiers
+    ShapedRecipe { pattern: [[GOLD_INGOT, GOLD_INGOT, 0], [GOLD_INGOT, S, 0], [0, S, 0]], w: 2, h: 3, result: Stack { item: AXE_GOLD, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[DIAMOND, DIAMOND, 0], [DIAMOND, S, 0], [0, S, 0]], w: 2, h: 3, result: Stack { item: AXE_DIAMOND, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[GOLD_INGOT, 0, 0], [S, 0, 0], [S, 0, 0]], w: 1, h: 3, result: Stack { item: SHOVEL_GOLD, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[GOLD_INGOT, GOLD_INGOT, 0], [0, S, 0], [0, S, 0]], w: 2, h: 3, result: Stack { item: HOE_GOLD, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[DIAMOND, DIAMOND, 0], [0, S, 0], [0, S, 0]], w: 2, h: 3, result: Stack { item: HOE_DIAMOND, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[GOLD_INGOT, GOLD_INGOT, GOLD_INGOT], [0, S, 0], [0, S, 0]], w: 3, h: 3, result: Stack { item: PICK_GOLD, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[GOLD_INGOT, 0, 0], [GOLD_INGOT, 0, 0], [S, 0, 0]], w: 1, h: 3, result: Stack { item: SWORD_GOLD, count: 1, damage: 0 } },
+    // Armor: leather, chain, iron, gold and diamond
+    ShapedRecipe { pattern: [[LEATHER, LEATHER, LEATHER], [LEATHER, 0, LEATHER], [0, 0, 0]], w: 3, h: 2, result: Stack { item: HELMET_LEATHER, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[LEATHER, 0, LEATHER], [LEATHER, LEATHER, LEATHER], [LEATHER, LEATHER, LEATHER]], w: 3, h: 3, result: Stack { item: CHEST_LEATHER, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[LEATHER, LEATHER, LEATHER], [LEATHER, 0, LEATHER], [LEATHER, 0, LEATHER]], w: 3, h: 3, result: Stack { item: LEGS_LEATHER, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[LEATHER, 0, LEATHER], [LEATHER, 0, LEATHER], [0, 0, 0]], w: 3, h: 2, result: Stack { item: BOOTS_LEATHER, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[IRON_INGOT, IRON_INGOT, IRON_INGOT], [IRON_INGOT, 0, IRON_INGOT], [0, 0, 0]], w: 3, h: 2, result: Stack { item: HELMET_CHAIN, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[IRON_INGOT, 0, IRON_INGOT], [IRON_INGOT, IRON_INGOT, IRON_INGOT], [IRON_INGOT, IRON_INGOT, IRON_INGOT]], w: 3, h: 3, result: Stack { item: CHEST_CHAIN, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[IRON_INGOT, IRON_INGOT, IRON_INGOT], [IRON_INGOT, 0, IRON_INGOT], [IRON_INGOT, 0, IRON_INGOT]], w: 3, h: 3, result: Stack { item: LEGS_CHAIN, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[IRON_INGOT, 0, IRON_INGOT], [IRON_INGOT, 0, IRON_INGOT], [0, 0, 0]], w: 3, h: 2, result: Stack { item: BOOTS_CHAIN, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[IRON_INGOT, IRON_INGOT, IRON_INGOT], [IRON_INGOT, 0, IRON_INGOT], [0, 0, 0]], w: 3, h: 2, result: Stack { item: HELMET_IRON, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[IRON_INGOT, 0, IRON_INGOT], [IRON_INGOT, IRON_INGOT, IRON_INGOT], [IRON_INGOT, IRON_INGOT, IRON_INGOT]], w: 3, h: 3, result: Stack { item: CHEST_IRON, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[IRON_INGOT, IRON_INGOT, IRON_INGOT], [IRON_INGOT, 0, IRON_INGOT], [IRON_INGOT, 0, IRON_INGOT]], w: 3, h: 3, result: Stack { item: LEGS_IRON, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[IRON_INGOT, 0, IRON_INGOT], [IRON_INGOT, 0, IRON_INGOT], [0, 0, 0]], w: 3, h: 2, result: Stack { item: BOOTS_IRON, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[GOLD_INGOT, GOLD_INGOT, GOLD_INGOT], [GOLD_INGOT, 0, GOLD_INGOT], [0, 0, 0]], w: 3, h: 2, result: Stack { item: HELMET_GOLD, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[GOLD_INGOT, 0, GOLD_INGOT], [GOLD_INGOT, GOLD_INGOT, GOLD_INGOT], [GOLD_INGOT, GOLD_INGOT, GOLD_INGOT]], w: 3, h: 3, result: Stack { item: CHEST_GOLD, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[GOLD_INGOT, GOLD_INGOT, GOLD_INGOT], [GOLD_INGOT, 0, GOLD_INGOT], [GOLD_INGOT, 0, GOLD_INGOT]], w: 3, h: 3, result: Stack { item: LEGS_GOLD, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[GOLD_INGOT, 0, GOLD_INGOT], [GOLD_INGOT, 0, GOLD_INGOT], [0, 0, 0]], w: 3, h: 2, result: Stack { item: BOOTS_GOLD, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[DIAMOND, DIAMOND, DIAMOND], [DIAMOND, 0, DIAMOND], [0, 0, 0]], w: 3, h: 2, result: Stack { item: HELMET_DIAMOND, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[DIAMOND, 0, DIAMOND], [DIAMOND, DIAMOND, DIAMOND], [DIAMOND, DIAMOND, DIAMOND]], w: 3, h: 3, result: Stack { item: CHEST_DIAMOND, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[DIAMOND, DIAMOND, DIAMOND], [DIAMOND, 0, DIAMOND], [DIAMOND, 0, DIAMOND]], w: 3, h: 3, result: Stack { item: LEGS_DIAMOND, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[DIAMOND, 0, DIAMOND], [DIAMOND, 0, DIAMOND], [0, 0, 0]], w: 3, h: 2, result: Stack { item: BOOTS_DIAMOND, count: 1, damage: 0 } },
+    // Utility and food items
+    ShapedRecipe { pattern: [[WHEAT_ITEM, WHEAT_ITEM, 0], [SUGAR, 0, 0], [0, 0, 0]], w: 2, h: 2, result: Stack { item: COOKIE, count: 8, damage: 0 } },
+    ShapedRecipe { pattern: [[b::PLANKS_OAK, 0, 0], [b::PLANKS_OAK, 0, 0], [b::PLANKS_OAK, 0, 0]], w: 1, h: 3, result: Stack { item: BOWL, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[b::SUGAR_CANE, b::SUGAR_CANE, b::SUGAR_CANE], [0, 0, 0], [0, 0, 0]], w: 3, h: 1, result: Stack { item: PAPER, count: 3, damage: 0 } },
+    ShapedRecipe { pattern: [[IRON_INGOT, 0, IRON_INGOT], [0, IRON_INGOT, 0], [0, 0, 0]], w: 3, h: 2, result: Stack { item: SHEARS, count: 1, damage: 0 } },
     // Storage blocks
     ShapedRecipe { pattern: [[IRON_INGOT, IRON_INGOT, IRON_INGOT], [IRON_INGOT, IRON_INGOT, IRON_INGOT], [IRON_INGOT, IRON_INGOT, IRON_INGOT]], w: 3, h: 3, result: Stack { item: b::IRON_BLOCK, count: 1, damage: 0 } },
     ShapedRecipe { pattern: [[GOLD_INGOT, GOLD_INGOT, GOLD_INGOT], [GOLD_INGOT, GOLD_INGOT, GOLD_INGOT], [GOLD_INGOT, GOLD_INGOT, GOLD_INGOT]], w: 3, h: 3, result: Stack { item: b::GOLD_BLOCK, count: 1, damage: 0 } },
@@ -702,6 +824,9 @@ pub static SHAPED: &[ShapedRecipe] = &[
 
 pub static SHAPELESS: &[ShapelessRecipe] = &[
     ShapelessRecipe { ingredients: &[b::PISTON, SLIMEBALL], result: Stack { item: b::STICKY_PISTON, count: 1, damage: 0 } },
+    ShapelessRecipe { ingredients: &[b::SUGAR_CANE], result: Stack { item: SUGAR, count: 1, damage: 0 } },
+    ShapelessRecipe { ingredients: &[PAPER, PAPER, PAPER, LEATHER], result: Stack { item: BOOK, count: 1, damage: 0 } },
+    ShapelessRecipe { ingredients: &[FLINT, IRON_INGOT], result: Stack { item: FLINT_STEEL, count: 1, damage: 0 } },
     ShapelessRecipe {
         ingredients: &[b::BROWN_MUSHROOM, b::RED_MUSHROOM],
         result: Stack {
@@ -852,6 +977,7 @@ pub static SMELTING: &[(u16, u16)] = &[
     (PORKCHOP, COOKED_PORKCHOP),
     (RAW_BEEF, STEAK),
     (RAW_CHICKEN, COOKED_CHICKEN),
+    (RAW_FISH, COOKED_FISH),
     (b::NETHERRACK, b::NETHERRACK),
 ];
 
@@ -997,7 +1123,7 @@ mod tests {
         assert_eq!(name_of(DIAMOND), "diamond");
         assert_eq!(name_of(b::STONE), "stone");
         assert_eq!(ITEMS[0].name, "stick");
-        assert_eq!(ITEMS[ITEMS.len() - 1].name, "boat");
+        assert_eq!(ITEMS[ITEMS.len() - 1].name, "hoe_diamond");
         assert_eq!(name_of(WATER_BUCKET), "water_bucket");
         assert_eq!(name_of(LAVA_BUCKET), "lava_bucket");
         assert_eq!(name_of(MINECART), "minecart");

@@ -2338,6 +2338,11 @@ impl Game {
         ) {
             return self.use_bucket(held.item);
         }
+        // Armor equips straight from the hotbar, swapping what was worn back
+        // into the selected slot.
+        if let Some(ItemKind::Armor { slot, .. }) = items::item_def(held.item).map(|d| d.kind) {
+            return self.equip_held_armor(held.item, slot as usize);
+        }
         // Eating.
         if let Some((hunger, sat)) = items::is_food(held.item) {
             if self.player.hunger < 20.0 || held.item == items::GOLDEN_APPLE {
@@ -2403,6 +2408,22 @@ impl Game {
             self.stats.use_fail += 1;
             false
         }
+    }
+
+    fn equip_held_armor(&mut self, item: u16, slot: usize) -> bool {
+        if slot >= self.player.armor.len() {
+            return false;
+        }
+        let old = std::mem::replace(&mut self.player.armor[slot], item);
+        let current = &mut self.inventory.slots[self.inventory.selected];
+        if old == 0 {
+            *current = Stack::EMPTY;
+        } else {
+            *current = Stack::new(old, 1);
+        }
+        self.message("Armor equipped");
+        self.dirty_save = true;
+        true
     }
 
     fn consume_held(&mut self) {
@@ -3011,7 +3032,7 @@ impl Game {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"C3DS");
-        out.push(4); // format version: adds chest/furnace contents and signs
+        out.push(5); // format version: adds chest/furnace contents, signs and armor
         out.extend_from_slice(&self.seed.to_le_bytes());
         out.extend_from_slice(&self.time_of_day.to_le_bytes());
         out.extend_from_slice(&self.stats.blocks_broken.to_le_bytes());
@@ -3102,6 +3123,9 @@ impl Game {
             let bytes = text.as_bytes();
             out.extend_from_slice(&(bytes.len().min(u16::MAX as usize) as u16).to_le_bytes());
             out.extend_from_slice(&bytes[..bytes.len().min(u16::MAX as usize)]);
+        }
+        for item in self.player.armor {
+            out.extend_from_slice(&item.to_le_bytes());
         }
         out
     }
@@ -3231,6 +3255,11 @@ impl Game {
                 let len = u16::from_le_bytes(take(2)?.try_into().ok()?) as usize;
                 let text = String::from_utf8_lossy(take(len)?).into_owned();
                 game.signs.insert((x, y, z), text);
+            }
+        }
+        if version >= 5 {
+            for item in game.player.armor.iter_mut() {
+                *item = u16::from_le_bytes(take(2)?.try_into().ok()?);
             }
         }
         // The save file holds block data only: both light channels have to be
@@ -3575,6 +3604,19 @@ mod tests {
         let pz = g.player.body.pos.z as i32;
         g.place_block(px, py, pz, b::STONE);
         assert_eq!(g.world.get_block(px, py, pz), b::AIR, "placed inside player");
+    }
+
+    #[test]
+    fn armor_equips_and_survives_a_save() {
+        let mut g = Game::new(41);
+        g.inventory.slots[0] = Stack::new(items::HELMET_IRON, 1);
+        g.inventory.selected = 0;
+        assert!(g.use_held(), "using an armor item should equip it");
+        assert_eq!(g.player.armor[0], items::HELMET_IRON);
+        assert!(g.inventory.slots[0].is_empty());
+        let loaded = Game::from_bytes(&g.to_bytes()).expect("reload");
+        assert_eq!(loaded.player.armor[0], items::HELMET_IRON);
+        assert!(loaded.player.armor_points() >= 2);
     }
 
     #[test]

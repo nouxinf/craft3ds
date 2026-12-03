@@ -252,6 +252,8 @@ pub struct Player {
     pub saturation: f32,
     pub exhaustion: f32,
     pub xp: u32,
+    /// Equipped armor item ids: helmet, chest, legs, boots.
+    pub armor: [u16; 4],
     pub mode: GameMode,
     pub flying: bool,
     pub sprinting: bool,
@@ -280,6 +282,7 @@ impl Player {
             saturation: 5.0,
             exhaustion: 0.0,
             xp: 0,
+            armor: [0; 4],
             // Survival is not worth playing yet: there is no way to earn gear
             // and a death just ends the session, so a new player starts in
             // creative where nothing can kill them.
@@ -324,12 +327,27 @@ impl Player {
         if self.mode == GameMode::Creative || self.dead || self.hurt_time > 0.0 {
             return false;
         }
+        let points = self.armor_points();
+        // Beta 1.8 armor absorbs 4% per defense point, capped at 80%.
+        let absorbed = (points as f32 * 0.04).min(0.8);
+        let amount = amount * (1.0 - absorbed);
         self.health = (self.health - amount).max(0.0);
         self.hurt_time = 0.35;
         if self.health <= 0.0 {
             self.dead = true;
         }
         true
+    }
+
+    pub fn armor_points(&self) -> u8 {
+        self.armor
+            .iter()
+            .filter_map(|id| crate::items::item_def(*id))
+            .map(|d| match d.kind {
+                crate::items::ItemKind::Armor { points, .. } => points,
+                _ => 0,
+            })
+            .sum()
     }
 
     pub fn heal(&mut self, amount: f32) {
