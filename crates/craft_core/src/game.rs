@@ -219,6 +219,12 @@ pub struct Game {
     pub signs: HashMap<(i32, i32, i32), String>,
     /// Pressure plates currently held down, so leaving one releases it.
     plates_on: HashSet<(i32, i32, i32)>,
+    /// Pocket Nether room state: whether the player is inside and where to
+    /// return, plus a short cooldown so the destination portal does not bounce
+    /// them straight back.
+    in_nether: bool,
+    return_pos: Vec3,
+    portal_cooldown: f32,
     pub minecarts: Vec<Minecart>,
     /// Index into `minecarts` while the player is riding one.
     pub riding: Option<usize>,
@@ -277,6 +283,9 @@ impl Game {
             furnaces: HashMap::new(),
             signs: HashMap::new(),
             plates_on: HashSet::new(),
+            in_nether: false,
+            return_pos: v3(0.0, 0.0, 0.0),
+            portal_cooldown: 0.0,
             minecarts: Vec::new(),
             riding: None,
             boats: Vec::new(),
@@ -651,6 +660,7 @@ impl Game {
         self.tick_furnaces(dt);
         self.tick_tnt(dt);
 
+        self.tick_portal(dt);
         // Messages fade.
         for m in self.messages.iter_mut() {
             m.1 -= dt;
@@ -1116,6 +1126,98 @@ impl Game {
             }
         }
         true
+    }
+
+    fn tick_portal(&mut self, dt: f32) {
+        self.portal_cooldown = (self.portal_cooldown - dt).max(0.0);
+        if self.portal_cooldown > 0.0 {
+            return;
+        }
+        let p = self.player.body.pos;
+        let in_portal = [
+            (floor_i(p.x), floor_i(p.y + 0.5), floor_i(p.z)),
+            (floor_i(p.x), floor_i(p.y + 1.6), floor_i(p.z)),
+        ]
+        .iter()
+        .any(|(x, y, z)| self.world.get_block(*x, *y, *z) == b::PORTAL);
+        if !in_portal {
+            return;
+        }
+        self.portal_cooldown = 2.0;
+        if self.in_nether {
+            self.player.body.pos = self.return_pos;
+            self.in_nether = false;
+            self.message("Returned from the Nether");
+        } else {
+            self.return_pos = p;
+            self.build_nether_room();
+            self.in_nether = true;
+            self.player.body.pos = v3(4096.5, 6.0, 4093.5);
+            self.message("Entered the Nether");
+        }
+        self.player.body.vel = v3(0.0, 0.0, 0.0);
+        self.dirty_save = true;
+    }
+
+    /// A compact, self-contained Nether room. A full second dimension would
+    /// need a second chunk store and its own generator; this pocket keeps the
+    /// portal usable and every block in the same save without that cost.
+    fn build_nether_room(&mut self) {
+        let (cx, cz) = (4096 >> 4, 4096 >> 4);
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                self.generate_chunk(ChunkPos(cx + dx, cz + dz));
+            }
+        }
+        for y in 5..=15 {
+            for z in 4089..=4103 {
+                for x in 4089..=4103 {
+                    self.world.set_block(x, y, z, b::AIR);
+                }
+            }
+        }
+        for z in 4089..=4103 {
+            for x in 4089..=4103 {
+                self.world.set_block(x, 5, z, b::NETHERRACK);
+                self.world.set_block(x, 14, z, b::NETHERRACK);
+            }
+        }
+        for y in 6..=13 {
+            for z in 4089..=4103 {
+                self.world.set_block(4089, y, z, b::NETHERRACK);
+                self.world.set_block(4103, y, z, b::NETHERRACK);
+            }
+            for x in 4089..=4103 {
+                self.world.set_block(x, y, 4089, b::NETHERRACK);
+                self.world.set_block(x, y, 4103, b::NETHERRACK);
+            }
+        }
+        // Lava pool, soul sand bank, glowstone ceiling and the return portal.
+        for z in 4094..=4098 {
+            for x in 4094..=4098 {
+                self.world.set_block(x, 6, z, b::LAVA);
+            }
+        }
+        for (x, z) in [(4092, 4092), (4093, 4092), (4100, 4100)] {
+            self.world.set_block(x, 6, z, b::SOUL_SAND);
+            self.world.set_block(x, 13, z, b::GLOWSTONE);
+        }
+        for y in 6..=9 {
+            self.world.set_block(4094, y, 4091, b::PORTAL);
+            self.world.set_block(4095, y, 4091, b::PORTAL);
+        }
+        for y in 5..=10 {
+            for x in 4093..=4096 {
+                if self.world.get_block(x, y, 4091) == b::AIR {
+                    self.world.set_block(x, y, 4091, b::OBSIDIAN);
+                }
+            }
+        }
+        for y in 6..=9 {
+            self.world.set_block(4094, y, 4091, b::PORTAL);
+            self.world.set_block(4095, y, 4091, b::PORTAL);
+        }
+        self.relight_at(4094, 8, 4094);
     }
 
     fn tick_pressure_plates(&mut self) {
