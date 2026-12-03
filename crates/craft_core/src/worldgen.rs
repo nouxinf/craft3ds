@@ -94,6 +94,14 @@ const RAVINE_BOTTOM: i32 = 8;
 const MINESHAFT_REGION: i32 = 8; // chunks
 const MINESHAFT_REACH: i32 = 44; // blocks from the hub along each corridor
 
+// Structures are anchored in world space rather than chunk space. A chunk
+// checks the region it belongs to and the eight around it, then writes only
+// the pieces that overlap it. That keeps every border identical without
+// generating neighbouring chunks.
+const VILLAGE_REGION: i32 = 12; // chunks (192 blocks)
+const STRONGHOLD_REGION: i32 = 24; // chunks (384 blocks)
+const DUNGEON_REGION: i32 = 6; // chunks (96 blocks)
+
 impl WorldGen {
     pub fn new(seed: u64) -> WorldGen {
         WorldGen {
@@ -388,6 +396,12 @@ impl WorldGen {
 
         // --- surface decoration ------------------------------------------
         self.decorate(&mut chunk, &surf, &biome_of);
+
+        // Structures go after decoration so a house clears the trees that
+        // would otherwise grow through its floor. Every structure is derived
+        // from a world-space anchor, so a chunk only has to write the part of
+        // the plan that falls inside itself and neighbours agree at borders.
+        self.generate_structures(&mut chunk, cx, cz);
 
         chunk.recalc_height();
         chunk.generated = true;
@@ -714,6 +728,442 @@ impl WorldGen {
             }
         }
     }
+
+    // ------------------------------------------------------------------
+    // Villages, strongholds and dungeons
+    // ------------------------------------------------------------------
+
+    /// World-space site for one village region. Returning `None` for an
+    /// invalid site is intentional: villages only appear on dry, walkable
+    /// ground, and every chunk can make the same decision without neighbours.
+    fn village_site(&self, rx: i32, rz: i32) -> Option<(i32, i32, i32)> {
+        let mut rng = Rng::from_pos(self.seed ^ 0x71A6E, rx, 0, rz);
+        if !rng.chance(0.78) {
+            return None;
+        }
+        let span = VILLAGE_REGION * CHUNK_W as i32;
+        let x = rx * span + rng.range_i(42, span - 42);
+        let z = rz * span + rng.range_i(42, span - 42);
+        let h = self.surface_height(x, z);
+        let biome = self.biome_at(x, z);
+        if h <= SEA_LEVEL + 1 || matches!(biome, Biome::Ocean | Biome::River) {
+            return None;
+        }
+        Some((x, z, h))
+    }
+
+    fn stronghold_site(&self, rx: i32, rz: i32) -> Option<(i32, i32, i32)> {
+        let mut rng = Rng::from_pos(self.seed ^ 0x57A06, rx, 0, rz);
+        if !rng.chance(0.82) {
+            return None;
+        }
+        let span = STRONGHOLD_REGION * CHUNK_W as i32;
+        let x = rx * span + span / 2 + rng.range_i(-90, 90);
+        let z = rz * span + span / 2 + rng.range_i(-90, 90);
+        let h = self.surface_height(x, z);
+        let y = rng.range_i(24, 36);
+        if h < y + 14 {
+            return None;
+        }
+        Some((x, z, y))
+    }
+
+    fn dungeon_site(&self, rx: i32, rz: i32) -> Option<(i32, i32, i32)> {
+        let mut rng = Rng::from_pos(self.seed ^ 0xD069E0, rx, 0, rz);
+        if !rng.chance(0.62) {
+            return None;
+        }
+        let span = DUNGEON_REGION * CHUNK_W as i32;
+        let x = rx * span + rng.range_i(18, span - 18);
+        let z = rz * span + rng.range_i(18, span - 18);
+        let h = self.surface_height(x, z);
+        let y = h - rng.range_i(18, 36);
+        if y < 10 || h - y < 12 {
+            return None;
+        }
+        Some((x, z, y))
+    }
+
+    fn generate_structures(&self, chunk: &mut Chunk, cx: i32, cz: i32) {
+        let vx = cx.div_euclid(VILLAGE_REGION);
+        let vz = cz.div_euclid(VILLAGE_REGION);
+        for rz in (vz - 1)..=(vz + 1) {
+            for rx in (vx - 1)..=(vx + 1) {
+                self.apply_village(chunk, rx, rz);
+            }
+        }
+        // A stronghold or dungeon is small compared with its region and its
+        // anchor is inset far enough that it cannot reach a neighbouring
+        // region, so only the region containing this chunk has to be checked.
+        self.apply_stronghold(
+            chunk,
+            cx.div_euclid(STRONGHOLD_REGION),
+            cz.div_euclid(STRONGHOLD_REGION),
+        );
+        self.apply_dungeon(
+            chunk,
+            cx.div_euclid(DUNGEON_REGION),
+            cz.div_euclid(DUNGEON_REGION),
+        );
+    }
+
+    fn apply_village(&self, chunk: &mut Chunk, rx: i32, rz: i32) {
+        let Some((vx, vz, vy)) = self.village_site(rx, rz) else {
+            return;
+        };
+        let base_x = chunk.cx * CHUNK_W as i32;
+        let base_z = chunk.cz * CHUNK_W as i32;
+        // The village's reach is bounded by the lots below; skip regions that
+        // cannot touch this chunk before doing any work.
+        if vx + 62 < base_x || vx - 62 >= base_x + CHUNK_W as i32
+            || vz + 62 < base_z || vz - 62 >= base_z + CHUNK_W as i32
+        {
+            return;
+        }
+        let biome = self.biome_at(vx, vz);
+        let (wall, roof) = match biome {
+            Biome::Desert => (b::SANDSTONE, b::SANDSTONE),
+            _ => (b::PLANKS_OAK, b::PLANKS_OAK),
+        };
+        let mut layout = Rng::from_pos(self.seed ^ 0x71A6E, vx, 1, vz);
+        self.village_well(chunk, base_x, base_z, vx, vz, vy);
+
+        // Fixed lots keep houses apart; the RNG only jitters their size and
+        // which side the door faces.
+        let lots = [(-32, -27), (20, -31), (-35, 18), (22, 22), (0, -42), (0, 36)];
+        for (i, (ox, oz)) in lots.iter().enumerate() {
+            let w = 7 + layout.range_i(0, 2);
+            let d = 7 + layout.range_i(0, 2);
+            let x = vx + ox - w / 2;
+            let z = vz + oz - d / 2;
+            let side = if ox.abs() > oz.abs() {
+                if *ox > 0 { 2 } else { 0 }
+            } else if *oz > 0 {
+                3
+            } else {
+                1
+            };
+            self.village_house(
+                chunk, base_x, base_z, x, z, w, d, vy, wall, roof, side,
+            );
+            if i == 0 || i == 3 {
+                self.village_lamp(chunk, base_x, base_z, x - 2, z - 2, vy);
+            }
+        }
+        self.village_farm(chunk, base_x, base_z, vx - 18, vz + 27, vy);
+        self.village_lamp(chunk, base_x, base_z, vx + 28, vz - 20, vy);
+        self.village_lamp(chunk, base_x, base_z, vx - 25, vz - 23, vy);
+    }
+
+    fn village_well(
+        &self,
+        chunk: &mut Chunk,
+        base_x: i32,
+        base_z: i32,
+        vx: i32,
+        vz: i32,
+        y: i32,
+    ) {
+        for dz in -4..=4 {
+            for dx in -4..=4 {
+                self.level_village_column(chunk, base_x, base_z, vx + dx, vz + dz, y, b::COBBLESTONE);
+            }
+        }
+        for dz in -2i32..=2 {
+            for dx in -2i32..=2 {
+                let edge = dx.abs() == 2 || dz.abs() == 2;
+                let blk = if edge { b::COBBLESTONE } else { b::WATER };
+                struct_set(chunk, base_x, base_z, vx + dx, y, vz + dz, blk);
+            }
+        }
+        for (dx, dz) in [(-2, -2), (2, -2), (-2, 2), (2, 2)] {
+            for dy in 1..=3 {
+                struct_set(chunk, base_x, base_z, vx + dx, y + dy, vz + dz, b::FENCE_OAK);
+            }
+        }
+        for dz in -2..=2 {
+            for dx in -2..=2 {
+                struct_set(chunk, base_x, base_z, vx + dx, y + 4, vz + dz, b::PLANKS_OAK);
+            }
+        }
+    }
+
+    fn village_house(
+        &self,
+        chunk: &mut Chunk,
+        base_x: i32,
+        base_z: i32,
+        x0: i32,
+        z0: i32,
+        w: i32,
+        d: i32,
+        y: i32,
+        wall: u16,
+        roof: u16,
+        door_side: u8,
+    ) {
+        // A one-block skirt around the footprint keeps the flattened garden
+        // from ending in a sheer wall of dirt.
+        for dz in -1..=d {
+            for dx in -1..=w {
+                self.level_village_column(chunk, base_x, base_z, x0 + dx, z0 + dz, y, b::COBBLESTONE);
+            }
+        }
+        for dz in 0..d {
+            for dx in 0..w {
+                struct_set(chunk, base_x, base_z, x0 + dx, y, z0 + dz, b::PLANKS_OAK);
+            }
+        }
+        for dy in 1..=3 {
+            for dz in 0..d {
+                for dx in 0..w {
+                    let edge = dx == 0 || dz == 0 || dx == w - 1 || dz == d - 1;
+                    if !edge {
+                        continue;
+                    }
+                    let corner = (dx == 0 || dx == w - 1) && (dz == 0 || dz == d - 1);
+                    let window = dy == 2
+                        && ((dx == 0 || dx == w - 1) && dz == d / 2
+                            || (dz == 0 || dz == d - 1) && dx == w / 2);
+                    let blk = if corner {
+                        b::LOG_OAK
+                    } else if window {
+                        b::GLASS_PANE
+                    } else {
+                        wall
+                    };
+                    struct_set(chunk, base_x, base_z, x0 + dx, y + dy, z0 + dz, blk);
+                }
+            }
+        }
+        // A flat plank roof with a one-block overhang.
+        for dz in -1..=d {
+            for dx in -1..=w {
+                struct_set(chunk, base_x, base_z, x0 + dx, y + 4, z0 + dz, roof);
+            }
+        }
+        // Door: the two-block oak door with its facing state.
+        let (dx, dz, dir) = match door_side {
+            0 => (0, d / 2, 2),
+            1 => (w / 2, 0, 3),
+            2 => (w - 1, d / 2, 0),
+            _ => (w / 2, d - 1, 1),
+        };
+        let lower = crate::blocks::make_state(dir, false, false);
+        struct_set_state(chunk, base_x, base_z, x0 + dx, y + 1, z0 + dz, b::DOOR_WOOD, lower);
+        struct_set_state(chunk, base_x, base_z, x0 + dx, y + 2, z0 + dz, b::DOOR_WOOD, lower | crate::blocks::DOOR_UPPER);
+        // Walkway out from the door.
+        let step_dir = crate::blocks::DIR_NORMALS[dir as usize];
+        let (pdx, pdz) = (step_dir[0], step_dir[2]);
+        for step in 1..=5 {
+            struct_set(chunk, base_x, base_z, x0 + dx + pdx * step, y, z0 + dz + pdz * step, b::GRAVEL);
+        }
+        struct_set(chunk, base_x, base_z, x0 + 1, y + 1, z0 + 1, b::TORCH);
+        struct_set(chunk, base_x, base_z, x0 + w - 2, y + 1, z0 + d - 2, b::CRAFTING_TABLE);
+    }
+
+    fn village_farm(
+        &self,
+        chunk: &mut Chunk,
+        base_x: i32,
+        base_z: i32,
+        x0: i32,
+        z0: i32,
+        y: i32,
+    ) {
+        for dz in -1..=7 {
+            for dx in -1..=9 {
+                self.level_village_column(chunk, base_x, base_z, x0 + dx, z0 + dz, y, b::DIRT);
+            }
+        }
+        for dz in 0..7 {
+            for dx in 0..9 {
+                let edge = dx == 0 || dz == 0 || dx == 8 || dz == 6;
+                if edge {
+                    struct_set(chunk, base_x, base_z, x0 + dx, y + 1, z0 + dz, b::FENCE_OAK);
+                } else if dx == 4 || dz == 3 {
+                    struct_set(chunk, base_x, base_z, x0 + dx, y, z0 + dz, b::WATER);
+                } else {
+                    struct_set(chunk, base_x, base_z, x0 + dx, y, z0 + dz, b::FARMLAND);
+                    struct_set(chunk, base_x, base_z, x0 + dx, y + 1, z0 + dz, b::WHEAT);
+                }
+            }
+        }
+    }
+
+    fn village_lamp(
+        &self,
+        chunk: &mut Chunk,
+        base_x: i32,
+        base_z: i32,
+        x: i32,
+        z: i32,
+        y: i32,
+    ) {
+        for dy in 0..=2 {
+            struct_set(chunk, base_x, base_z, x, y + 1 + dy, z, b::FENCE_OAK);
+        }
+        struct_set(chunk, base_x, base_z, x, y + 4, z, b::TORCH);
+    }
+
+    fn level_village_column(
+        &self,
+        chunk: &mut Chunk,
+        base_x: i32,
+        base_z: i32,
+        wx: i32,
+        wz: i32,
+        floor_y: i32,
+        floor: u16,
+    ) {
+        let surf = self.surface_height(wx, wz);
+        let top = (floor_y + 9).max(surf + 1);
+        for y in (floor_y + 1)..=top {
+            struct_air(chunk, base_x, base_z, wx, y, wz);
+        }
+        // Fill under the platform where the terrain drops away.
+        if surf < floor_y {
+            for y in (surf + 1)..floor_y {
+                struct_set(chunk, base_x, base_z, wx, y, wz, b::DIRT);
+            }
+        }
+        struct_set(chunk, base_x, base_z, wx, floor_y, wz, floor);
+    }
+
+    fn apply_stronghold(&self, chunk: &mut Chunk, rx: i32, rz: i32) {
+        let Some((sx, sz, sy)) = self.stronghold_site(rx, rz) else {
+            return;
+        };
+        let base_x = chunk.cx * CHUNK_W as i32;
+        let base_z = chunk.cz * CHUNK_W as i32;
+        if sx + 78 < base_x || sx - 78 >= base_x + CHUNK_W as i32
+            || sz + 78 < base_z || sz - 78 >= base_z + CHUNK_W as i32
+        {
+            return;
+        }
+        let mut layout = Rng::from_pos(self.seed ^ 0x57A06, sx, 2, sz);
+        self.stronghold_room(chunk, base_x, base_z, sx - 7, sz - 6, 15, 13, sy, 5);
+        // Four wings make the stronghold readable from the central hall.
+        for dir in 0..4u8 {
+            let len = layout.range_i(18, 34);
+            let wing_dir = crate::blocks::DIR_NORMALS[dir as usize];
+            let (ox, oz) = (wing_dir[0], wing_dir[2]);
+            let (w, d) = if ox != 0 { (len, 3) } else { (3, len) };
+            let x0 = if ox > 0 { sx + 8 } else if ox < 0 { sx - 8 - len } else { sx - 1 };
+            let z0 = if oz > 0 { sz + 7 } else if oz < 0 { sz - 7 - len } else { sz - 1 };
+            self.stronghold_room(chunk, base_x, base_z, x0, z0, w, d, sy, 4);
+            let (ex, ez) = if ox != 0 {
+                (if ox > 0 { x0 + w } else { x0 - 9 }, sz - 4)
+            } else {
+                (sx - 4, if oz > 0 { z0 + d } else { z0 - 9 })
+            };
+            self.stronghold_room(chunk, base_x, base_z, ex, ez, 9, 9, sy, 5);
+            if dir == 0 {
+                // A small end-portal room, framed in obsidian. The portal is
+                // decorative in this build; there is no End dimension yet.
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        struct_set(chunk, base_x, base_z, ex + 4 + dx, sy + 1, ez + 4 + dz, b::PORTAL);
+                    }
+                }
+                for dz in -2i32..=2 {
+                    for dx in -2i32..=2 {
+                        if dx.abs() == 2 || dz.abs() == 2 {
+                            struct_set(chunk, base_x, base_z, ex + 4 + dx, sy + 1, ez + 4 + dz, b::OBSIDIAN);
+                        }
+                    }
+                }
+            }
+        }
+        // Library shelves along the central hall.
+        for dz in -4..=4 {
+            struct_set(chunk, base_x, base_z, sx - 5, sy + 1, sz + dz, b::BOOKSHELF);
+            struct_set(chunk, base_x, base_z, sx + 5, sy + 1, sz + dz, b::BOOKSHELF);
+        }
+    }
+
+    fn stronghold_room(
+        &self,
+        chunk: &mut Chunk,
+        base_x: i32,
+        base_z: i32,
+        x0: i32,
+        z0: i32,
+        w: i32,
+        d: i32,
+        y: i32,
+        height: i32,
+    ) {
+        for dz in 0..d {
+            for dx in 0..w {
+                struct_set(chunk, base_x, base_z, x0 + dx, y, z0 + dz, b::STONE_BRICKS);
+                for dy in 1..height {
+                    struct_air(chunk, base_x, base_z, x0 + dx, y + dy, z0 + dz);
+                }
+                struct_set(chunk, base_x, base_z, x0 + dx, y + height, z0 + dz, b::STONE_BRICKS);
+            }
+        }
+        for dy in 0..=height {
+            for dz in 0..d {
+                for dx in 0..w {
+                    if dx != 0 && dx != w - 1 && dz != 0 && dz != d - 1 {
+                        continue;
+                    }
+                    let variant = stronghold_stone(self.seed, x0 + dx, y + dy, z0 + dz);
+                    struct_set(chunk, base_x, base_z, x0 + dx, y + dy, z0 + dz, variant);
+                }
+            }
+        }
+        // Torches stand on the floor at the corners, not floating on walls.
+        for (dx, dz) in [(1, 1), (w - 2, 1), (1, d - 2), (w - 2, d - 2)] {
+            struct_set(chunk, base_x, base_z, x0 + dx, y + 1, z0 + dz, b::TORCH);
+        }
+    }
+
+    fn apply_dungeon(&self, chunk: &mut Chunk, rx: i32, rz: i32) {
+        let Some((sx, sz, sy)) = self.dungeon_site(rx, rz) else {
+            return;
+        };
+        let base_x = chunk.cx * CHUNK_W as i32;
+        let base_z = chunk.cz * CHUNK_W as i32;
+        if sx + 8 < base_x || sx - 8 >= base_x + CHUNK_W as i32
+            || sz + 8 < base_z || sz - 8 >= base_z + CHUNK_W as i32
+        {
+            return;
+        }
+        let x0 = sx - 3;
+        let z0 = sz - 3;
+        for dz in 0..7 {
+            for dx in 0..7 {
+                struct_set(chunk, base_x, base_z, x0 + dx, sy, z0 + dz, b::COBBLESTONE);
+                for dy in 1..4 {
+                    struct_air(chunk, base_x, base_z, x0 + dx, sy + dy, z0 + dz);
+                }
+                struct_set(chunk, base_x, base_z, x0 + dx, sy + 4, z0 + dz, b::COBBLESTONE);
+            }
+        }
+        for dy in 0..=4 {
+            for dz in 0..7 {
+                for dx in 0..7 {
+                    if dx != 0 && dx != 6 && dz != 0 && dz != 6 {
+                        continue;
+                    }
+                    let blk = if (dx as u32 * 13 + dz as u32 * 7 + dy as u32) % 5 == 0 {
+                        b::MOSSY_COBBLESTONE
+                    } else {
+                        b::COBBLESTONE
+                    };
+                    struct_set(chunk, base_x, base_z, x0 + dx, sy + dy, z0 + dz, blk);
+                }
+            }
+        }
+        struct_set(chunk, base_x, base_z, sx, sy + 1, sz, b::MOB_SPAWNER);
+        for (dx, dz) in [(1, 1), (5, 1), (1, 5), (5, 5)] {
+            struct_set(chunk, base_x, base_z, x0 + dx, sy + 1, z0 + dz, b::CHEST);
+        }
+        struct_set(chunk, base_x, base_z, x0 + 1, sy + 3, z0 + 3, b::TORCH);
+        struct_set(chunk, base_x, base_z, x0 + 5, sy + 3, z0 + 3, b::TORCH);
+    }
 }
 
 fn chunk_map(base_x: i32, base_z: i32, x: i32, z: i32) -> Option<(usize, usize)> {
@@ -723,6 +1173,74 @@ fn chunk_map(base_x: i32, base_z: i32, x: i32, z: i32) -> Option<(usize, usize)>
         return None;
     }
     Some((tx as usize, tz as usize))
+}
+
+/// Place a structure block at world coordinates, writing only if the cell is
+/// inside this chunk. Bedrock, water and lava are never replaced: a village
+/// or stronghold must not carve a hole into the sea or drain a lava lake.
+fn struct_set(chunk: &mut Chunk, base_x: i32, base_z: i32, x: i32, y: i32, z: i32, blk: u16) {
+    let Some((tx, tz)) = chunk_map(base_x, base_z, x, z) else {
+        return;
+    };
+    if y < 0 || y >= CHUNK_H as i32 {
+        return;
+    }
+    let cur = chunk.get(tx, y as usize, tz);
+    if cur == b::BEDROCK || cur == b::WATER || cur == b::LAVA {
+        return;
+    }
+    chunk.set(tx, y as usize, tz, blk);
+}
+
+fn struct_set_state(
+    chunk: &mut Chunk,
+    base_x: i32,
+    base_z: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    blk: u16,
+    state: u8,
+) {
+    let Some((tx, tz)) = chunk_map(base_x, base_z, x, z) else {
+        return;
+    };
+    if y < 0 || y >= CHUNK_H as i32 {
+        return;
+    }
+    let cur = chunk.get(tx, y as usize, tz);
+    if cur == b::BEDROCK || cur == b::WATER || cur == b::LAVA {
+        return;
+    }
+    chunk.set_state(tx, y as usize, tz, blk, state);
+}
+
+fn struct_air(chunk: &mut Chunk, base_x: i32, base_z: i32, x: i32, y: i32, z: i32) {
+    let Some((tx, tz)) = chunk_map(base_x, base_z, x, z) else {
+        return;
+    };
+    if y < 1 || y >= CHUNK_H as i32 {
+        return;
+    }
+    let cur = chunk.get(tx, y as usize, tz);
+    if cur == b::BEDROCK || cur == b::WATER || cur == b::LAVA {
+        return;
+    }
+    chunk.set(tx, y as usize, tz, b::AIR);
+}
+
+/// Position-hashed stone brick variation, so a wall has moss without making
+/// each chunk's result depend on the order in which it happened to write.
+fn stronghold_stone(seed: u64, x: i32, y: i32, z: i32) -> u16 {
+    let mut h = seed ^ 0x51A2_0BEEF;
+    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (x as u32 as u64);
+    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (y as u32 as u64);
+    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (z as u32 as u64);
+    match h % 17 {
+        0 | 1 => b::MOSSY_STONE_BRICKS,
+        2 => b::CRACKED_STONE_BRICKS,
+        _ => b::STONE_BRICKS,
+    }
 }
 
 fn mine_carve(
@@ -1190,5 +1708,132 @@ mod tests {
         assert!(rails > 10, "mineshaft has only {rails} rails");
         assert!(planks > 0, "mineshaft has no support planks");
         assert!(torches > 0, "mineshaft has no lights");
+    }
+
+    fn find_village(g: &WorldGen) -> (i32, i32, i32) {
+        for rz in -8..=8 {
+            for rx in -8..=8 {
+                if let Some(site) = g.village_site(rx, rz) {
+                    return site;
+                }
+            }
+        }
+        panic!("no village site in 289 regions");
+    }
+
+    #[test]
+    fn villages_generate_houses_wells_and_farms() {
+        let g = WorldGen::new(123456);
+        let (vx, vz, _) = find_village(&g);
+        let (mut planks, mut cobble, mut water, mut wheat, mut doors) = (0, 0, 0, 0, 0);
+        for cx in (vx - 48).div_euclid(16)..=(vx + 48).div_euclid(16) {
+            for cz in (vz - 48).div_euclid(16)..=(vz + 48).div_euclid(16) {
+                let c = g.generate(cx, cz);
+                for y in 0..CHUNK_H {
+                    for z in 0..CHUNK_W {
+                        for x in 0..CHUNK_W {
+                            match c.get(x, y, z) {
+                                b::PLANKS_OAK => planks += 1,
+                                b::COBBLESTONE | b::MOSSY_COBBLESTONE => cobble += 1,
+                                b::WATER => water += 1,
+                                b::WHEAT => wheat += 1,
+                                b::DOOR_WOOD => doors += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(planks > 50, "village has only {planks} planks");
+        assert!(cobble > 20, "village has only {cobble} cobblestone");
+        assert!(water > 0, "village has no well water");
+        assert!(wheat > 0, "village has no crops");
+        assert!(doors > 0, "village has no doors");
+    }
+
+    #[test]
+    fn strongholds_have_brick_rooms_and_a_portal_frame() {
+        let g = WorldGen::new(98765);
+        let mut site = None;
+        'search: for rz in -4..=4 {
+            for rx in -4..=4 {
+                if let Some(s) = g.stronghold_site(rx, rz) {
+                    site = Some(s);
+                    break 'search;
+                }
+            }
+        }
+        let (sx, sz, _) = site.expect("no stronghold site in 81 regions");
+        let (mut bricks, mut portal, mut bars) = (0, 0, 0);
+        for cx in (sx - 70).div_euclid(16)..=(sx + 70).div_euclid(16) {
+            for cz in (sz - 70).div_euclid(16)..=(sz + 70).div_euclid(16) {
+                let c = g.generate(cx, cz);
+                for y in 0..CHUNK_H {
+                    for z in 0..CHUNK_W {
+                        for x in 0..CHUNK_W {
+                            match c.get(x, y, z) {
+                                b::STONE_BRICKS | b::MOSSY_STONE_BRICKS | b::CRACKED_STONE_BRICKS => {
+                                    bricks += 1
+                                }
+                                b::PORTAL => portal += 1,
+                                b::IRON_BARS => bars += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bricks > 200, "stronghold has only {bricks} brick blocks");
+        assert!(portal >= 9, "stronghold portal frame has only {portal} blocks");
+        let _ = bars;
+    }
+
+    #[test]
+    fn dungeons_have_spawners_chests_and_cobble_walls() {
+        let g = WorldGen::new(24680);
+        let mut site = None;
+        'search: for rz in -8..=8 {
+            for rx in -8..=8 {
+                if let Some(s) = g.dungeon_site(rx, rz) {
+                    site = Some(s);
+                    break 'search;
+                }
+            }
+        }
+        let (dx, dz, _) = site.expect("no dungeon site in 289 regions");
+        let (mut spawners, mut chests, mut cobble) = (0, 0, 0);
+        for cx in (dx - 8).div_euclid(16)..=(dx + 8).div_euclid(16) {
+            for cz in (dz - 8).div_euclid(16)..=(dz + 8).div_euclid(16) {
+                let c = g.generate(cx, cz);
+                for y in 0..CHUNK_H {
+                    for z in 0..CHUNK_W {
+                        for x in 0..CHUNK_W {
+                            match c.get(x, y, z) {
+                                b::MOB_SPAWNER => spawners += 1,
+                                b::CHEST => chests += 1,
+                                b::COBBLESTONE => cobble += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(spawners, 1, "dungeon should have one spawner");
+        assert_eq!(chests, 4, "dungeon should have four chests");
+        assert!(cobble > 40, "dungeon has only {cobble} cobblestone");
+    }
+
+    #[test]
+    fn structures_are_identical_when_a_chunk_is_regenerated() {
+        let g = WorldGen::new(123456);
+        let (vx, vz, _) = find_village(&g);
+        let cx = vx.div_euclid(16);
+        let cz = vz.div_euclid(16);
+        let a = g.generate(cx, cz);
+        let b = g.generate(cx, cz);
+        assert_eq!(a.to_bytes(), b.to_bytes(), "chunk is not reproducible");
     }
 }
