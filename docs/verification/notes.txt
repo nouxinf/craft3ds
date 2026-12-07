@@ -1,0 +1,68 @@
+Beta 1.8 verification — 2026-12-07
+Release built by ./x.sh release; all runs on seed 424242 with streaming radius 3.
+
+GROUND
+Boot at a fresh spawn, then walk four long legs from (8, 71, 9) on a
+controlled grass causeway. Each leg crossed at least two chunk borders and
+streamed new chunks. The captured frame is the view at the end of the leg.
+
+  before: (8.00, 71.00, 9.00), verify chunk 0,0 section 4: compared 5748,
+          bad_pos 0, bad_uv 0, icount_minus_expanded 0
+  east:   (46.70, 66.00, 9.00), verify chunk 2,0 section 4: compared 5346,
+          bad_pos 0, bad_uv 0, worst_col 38, icount_minus_expanded 0
+  south:  (8.00, 67.00, 51.95), verify chunk 0,3 section 4: compared 5136,
+          bad_pos 0, bad_uv 0, worst_col 17, icount_minus_expanded 0
+  west:   (-33.44, 66.00, 9.00), verify chunk -3,0 section 4: compared 4302,
+          bad_pos 0, bad_uv 0, worst_col 17, icount_minus_expanded 0
+  north:  (8.00, 66.00, -31.14), verify chunk 0,-3 section 4: compared 5676,
+          bad_pos 0, bad_uv 0, worst_col 5, icount_minus_expanded 0
+
+  diag: chunks 55, unloads 59, reloads 19, fails 0,
+        linear_kb 10836, sec_kb 18140.
+
+  The screenshots show solid grass/stone under the player and ahead in every
+  direction; there is no gray floor, void, or missing ground. ground-before.png
+  is the hub before moving; ground-east/south/west/north.png are the four
+  after-leg views.
+
+BLOCK STATES PLACED THROUGH REAL USE
+  stairs from four sides (cobblestone_stairs):
+    15 81 21 state 3
+    20 81 16 state 2
+    19 81 19 state 1
+    14 81 16 state 0
+  lower slab: 4 81 17 stone_slab state 0
+  upper slab: 8 82 18 stone_slab state 4
+  painting: 9 81 3 direction 3, 4x2, variant 2; cdiag paintings 1
+
+COLLISION
+  stair (19,81,19 state 1): start z 22.50, walk north, stop z 20.30
+  upper slab (4,82,17 state 4): start z 20.00, walk north, stop z 18.30
+  Both stops are the player radius against the high step / slab face.
+
+RAILS
+  powered rail state 18 (powered, east-west), detector rail state 0,
+  curve state 7, ascending east state 2, ascending south state 4.
+  rails.png shows the powered, detector, curve, and slope shapes.
+
+DISPENSER
+  lever at 17,81,10 state 16; dispenser 18,81,10 barrel 8 -> 7;
+  cdiag arrows 0 -> 1; arrow in flight x 12.30, y 81.17, z 10.50,
+  velocity 22.1. dispenser.png shows the muzzle.
+
+EXPERIENCE
+  Four kills: xp 0 -> 3 -> 6 -> 9, level 1, into 2, need 9;
+  orbs 0 after absorption, fails 0. level-up.png shows the level 1 bar
+  and "KILLED A MOB / LEVEL UP!"; xp-orbs.png is the orb capture from the
+  orb implementation run.
+
+MEMORY (final content scene, block states + painting + rails + dispenser)
+  linear_kb 12440
+  sec_kb    17056
+  total     29496 KB of the 65536 KB (64 MB) budget
+  headroom  36040 KB (~35.2 MB)
+
+CHECKS
+  bash ./x.sh test   -> pass (172 library tests + 1 section test), exit 0
+  bash ./x.sh release -> pass, .3dsx/.smdh produced, exit 0
+  git tree clean, HEAD = origin/main at the evidence commit.
