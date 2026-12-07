@@ -800,6 +800,10 @@ pub static SHAPED: &[ShapedRecipe] = &[
     ShapedRecipe { pattern: [[b::BRICK, b::BRICK, b::BRICK], [0, 0, 0], [0, 0, 0]], w: 3, h: 1, result: Stack { item: b::BRICK_SLAB, count: 6, damage: 0 } },
     ShapedRecipe { pattern: [[b::STONE_BRICKS, b::STONE_BRICKS, b::STONE_BRICKS], [0, 0, 0], [0, 0, 0]], w: 3, h: 1, result: Stack { item: b::STONE_BRICK_SLAB, count: 6, damage: 0 } },
     ShapedRecipe { pattern: [[S, b::PLANKS_OAK, S], [S, b::PLANKS_OAK, S], [0, 0, 0]], w: 3, h: 2, result: Stack { item: b::FENCE_GATE, count: 1, damage: 0 } },
+    // Rails: plain iron, gold-powered, and the pressure-plate detector.
+    ShapedRecipe { pattern: [[IRON_INGOT, 0, IRON_INGOT], [IRON_INGOT, S, IRON_INGOT], [IRON_INGOT, 0, IRON_INGOT]], w: 3, h: 3, result: Stack { item: b::RAIL, count: 16, damage: 0 } },
+    ShapedRecipe { pattern: [[GOLD_INGOT, 0, GOLD_INGOT], [GOLD_INGOT, S, GOLD_INGOT], [GOLD_INGOT, REDSTONE, GOLD_INGOT]], w: 3, h: 3, result: Stack { item: b::POWERED_RAIL, count: 6, damage: 0 } },
+    ShapedRecipe { pattern: [[IRON_INGOT, 0, IRON_INGOT], [IRON_INGOT, b::STONE_PRESSURE_PLATE, IRON_INGOT], [IRON_INGOT, REDSTONE, IRON_INGOT]], w: 3, h: 3, result: Stack { item: b::DETECTOR_RAIL, count: 6, damage: 0 } },
     ShapedRecipe { pattern: [[b::PLANKS_OAK, b::PLANKS_OAK, b::PLANKS_OAK], [b::PLANKS_OAK, b::PLANKS_OAK, b::PLANKS_OAK], [0, 0, 0]], w: 3, h: 2, result: Stack { item: b::TRAPDOOR, count: 2, damage: 0 } },
     ShapedRecipe { pattern: [[b::PLANKS_OAK, b::PLANKS_OAK, b::PLANKS_OAK], [b::PLANKS_OAK, b::PLANKS_OAK, b::PLANKS_OAK], [0, S, 0]], w: 3, h: 3, result: Stack { item: b::SIGN, count: 3, damage: 0 } },
     ShapedRecipe { pattern: [[b::WOOL_WHITE, b::WOOL_WHITE, b::WOOL_WHITE], [b::PLANKS_OAK, b::PLANKS_OAK, b::PLANKS_OAK], [0, 0, 0]], w: 3, h: 2, result: Stack { item: b::BED, count: 1, damage: 0 } },

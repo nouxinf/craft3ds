@@ -151,6 +151,9 @@ pub struct Minecart {
     /// 0 runs along X, 1 along Z.
     pub axis: u8,
     pub speed: f32,
+    /// Detector rail currently held down by this cart, so it can be released
+    /// after the cart rolls on.
+    pub detector: Option<(i32, i32, i32)>,
 }
 
 /// A boat floats on the surface of a water block and carries the player.
@@ -869,6 +872,8 @@ impl Game {
         self.stats.blocks_broken += 1;
         // Light and meshes around the edit.
         self.relight_at(x, y, z);
+        // Removing a block can bend or flatten the rails beside it.
+        self.refresh_rails_around(x, y, z);
         // Removing a block can open a path for a neighbouring liquid.
         self.schedule_fluids_around(x, y, z);
         // And it can cut a redstone circuit.
@@ -1009,6 +1014,8 @@ impl Game {
                     | b::PISTON
                     | b::STICKY_PISTON
                     | b::DISPENSER
+                    | b::POWERED_RAIL
+                    | b::DETECTOR_RAIL
             )
         };
         if is_part(self.world.get_block(x, y, z)) {
@@ -1017,6 +1024,76 @@ impl Game {
         NEIGHBOURS6.iter().any(|d| {
             is_part(self.world.get_block(x + d.0, y + d.1, z + d.2))
         })
+    }
+
+    /// Re-derive the shape of every rail touching an edit. Rails are laid as
+    /// straight pieces and turn, bend or climb as their neighbours change.
+    fn refresh_rails_around(&mut self, x: i32, y: i32, z: i32) {
+        self.refresh_rail_at(x, y, z);
+        for d in blocks::DIR_NORMALS {
+            let (nx, nz) = (x + d[0], z + d[2]);
+            self.refresh_rail_at(nx, y, nz);
+            // A rail whose higher neighbour was just removed has to flatten.
+            self.refresh_rail_at(nx, y - 1, nz);
+        }
+    }
+
+    fn refresh_rail_at(&mut self, x: i32, y: i32, z: i32) {
+        let id = self.world.get_block(x, y, z);
+        if !blocks::is_rail(id) || !self.world.is_loaded(x, z) {
+            return;
+        }
+        let state = self.world.get_state(x, y, z);
+        let mut conn = [false; 4];
+        let mut slope: Option<u8> = None;
+        for dir in 0..4usize {
+            let n = blocks::DIR_NORMALS[dir];
+            let (nx, nz) = (x + n[0], z + n[2]);
+            // Any rail beside this one joins it; the neighbour is refreshed in
+            // the same pass, so a line of freshly-laid NS pieces turns EW even
+            // though each started with the default shape.
+            if blocks::is_rail(self.world.get_block(nx, y, nz)) {
+                conn[dir] = true;
+            }
+            // A rail one block up makes this one climb towards it, as long as
+            // there is headroom over this cell for the ramp.
+            let above = self.world.get_block(nx, y + 1, nz);
+            if blocks::is_rail(above) && self.world.get_block(x, y + 1, z) == b::AIR {
+                slope = Some(dir as u8);
+                conn[dir] = true;
+            }
+        }
+        let shape = match slope {
+            Some(d) => blocks::rail_slope_shape(d),
+            None => blocks::rail_shape_from_connections(conn),
+        };
+        let want = (state & !blocks::RAIL_SHAPE_MASK) | shape;
+        if want != state && self.world.set_block_state(x, y, z, id, want) {
+            self.dirty_save = true;
+        }
+    }
+
+    /// A powered rail follows redstone the same way pistons and dispensers do.
+    fn update_rails_around(&mut self, x: i32, y: i32, z: i32) {
+        let mut candidates = vec![(x, y, z)];
+        for d in NEIGHBOURS6 {
+            candidates.push((x + d.0, y + d.1, z + d.2));
+        }
+        for (rx, ry, rz) in candidates {
+            if self.world.get_block(rx, ry, rz) != b::POWERED_RAIL {
+                continue;
+            }
+            let powered = self.piston_powered_at(rx, ry, rz);
+            let state = self.world.get_state(rx, ry, rz);
+            let want = if powered {
+                state | blocks::RAIL_POWERED
+            } else {
+                state & !blocks::RAIL_POWERED
+            };
+            if want != state && self.world.set_block_state(rx, ry, rz, b::POWERED_RAIL, want) {
+                self.dirty_save = true;
+            }
+        }
     }
 
     /// Follow redstone power into the pistons next to an update. Pistons are
@@ -1546,6 +1623,7 @@ impl Game {
         if cells.is_empty() {
             self.update_pistons_around(x, y, z);
             self.update_dispensers_around(x, y, z);
+            self.update_rails_around(x, y, z);
             return;
         }
 
@@ -1576,6 +1654,13 @@ impl Game {
                                 }
                             }
                             b::REDSTONE_TORCH => 15,
+                            b::DETECTOR_RAIL => {
+                                if ns & blocks::RAIL_POWERED != 0 {
+                                    15
+                                } else {
+                                    0
+                                }
+                            }
                             b::REDSTONE_WIRE => {
                                 snap.get(&n).copied().unwrap_or(0).saturating_sub(1)
                             }
@@ -1613,6 +1698,7 @@ impl Game {
                             | b::STONE_PRESSURE_PLATE
                             | b::WOOD_PRESSURE_PLATE => ns & blocks::LEVER_ON != 0,
                             b::REDSTONE_TORCH => true,
+                            b::DETECTOR_RAIL => ns & blocks::RAIL_POWERED != 0,
                             b::REDSTONE_WIRE => snap.get(&n).copied().unwrap_or(0) > 0,
                             b::REPEATER => snap.get(&n).copied().unwrap_or(0) > 0,
                             _ => false,
@@ -1636,6 +1722,7 @@ impl Game {
 
         self.update_pistons_around(x, y, z);
         self.update_dispensers_around(x, y, z);
+        self.update_rails_around(x, y, z);
         for &p in &cells {
             let id = self.world.get_block(p.0, p.1, p.2);
             let state = self.world.get_state(p.0, p.1, p.2);
@@ -2691,6 +2778,7 @@ impl Game {
             self.stats.blocks_placed += 1;
             self.relight_at(x, y, z);
             self.schedule_fluids_around(x, y, z);
+            self.refresh_rails_around(x, y, z);
             if self.redstone_near(x, y, z) {
                 self.update_redstone_at(x, y, z);
             }
@@ -2928,7 +3016,52 @@ impl Game {
 
     #[inline]
     fn rail_at(&self, x: i32, y: i32, z: i32) -> bool {
-        self.world.get_block(x, y, z) == b::RAIL
+        blocks::is_rail(self.world.get_block(x, y, z))
+    }
+
+    /// The rail cell under a cart, if any. Carts sit 1/16 above the rail, so
+    /// the cell to test is the one below their feet.
+    fn rail_under(&self, pos: Vec3) -> Option<(i32, i32, i32, u16, u8)> {
+        let x = pos.x.floor() as i32;
+        let z = pos.z.floor() as i32;
+        let foot = (pos.y - 0.05).floor() as i32;
+        for dy in [0, -1, 1] {
+            let id = self.world.get_block(x, foot + dy, z);
+            if blocks::is_rail(id) {
+                return Some((x, foot + dy, z, id, self.world.get_state(x, foot + dy, z)));
+            }
+        }
+        None
+    }
+
+    /// Which way a cart leaves a rail cell when it entered travelling
+    /// `incoming`, and how many blocks the next cell rises.
+    fn rail_step(&self, shape: u8, incoming: u8) -> (u8, i32) {
+        if let Some(d) = blocks::rail_slope_dir(shape) {
+            if incoming == d {
+                return (d, 1);
+            }
+            if incoming == (d + 2) & 3 {
+                return ((d + 2) & 3, 0);
+            }
+            return (d, 1);
+        }
+        match shape & blocks::RAIL_SHAPE_MASK {
+            blocks::RAIL_CURVE_SE => ((if incoming == 1 { 0 } else { 1 }), 0),
+            blocks::RAIL_CURVE_SW => ((if incoming == 1 { 2 } else { 1 }), 0),
+            blocks::RAIL_CURVE_NW => ((if incoming == 3 { 2 } else { 3 }), 0),
+            blocks::RAIL_CURVE_NE => ((if incoming == 3 { 0 } else { 3 }), 0),
+            _ => {
+                let shape = shape & blocks::RAIL_SHAPE_MASK;
+                for step in 0..4 {
+                    let d = (incoming + step) & 3;
+                    if blocks::rail_connects(shape, d) {
+                        return (d, 0);
+                    }
+                }
+                (incoming, 0)
+            }
+        }
     }
 
     fn cart_at(&self, x: i32, y: i32, z: i32) -> bool {
@@ -2978,11 +3111,12 @@ impl Game {
     fn use_minecart(&mut self) -> bool {
         if let Some((x, y, z)) = self.rail_target() {
             if !self.cart_at(x, y, z) {
-                let x_axis = self.rail_at(x + 1, y, z) || self.rail_at(x - 1, y, z);
+                let shape = self.world.get_state(x, y, z) & blocks::RAIL_SHAPE_MASK;
                 self.minecarts.push(Minecart {
                     pos: v3(x as f32 + 0.5, y as f32 + 0.0625, z as f32 + 0.5),
-                    axis: if x_axis { 0 } else { 1 },
+                    axis: blocks::rail_axis(shape),
                     speed: 0.0,
+                    detector: None,
                 });
                 if self.player.mode != GameMode::Creative {
                     self.consume_held();
@@ -3047,8 +3181,9 @@ impl Game {
         self.message("Stepped off");
     }
 
-    /// One tick of a ridden cart. The cart only moves along its rail axis, and
-    /// stops at the end of the track instead of sailing off it.
+    /// One tick of a ridden cart. The cart follows the rail under it: straight
+    /// pieces keep the axis, curves turn it and slopes raise or lower the cart
+    /// by a block. A powered rail accelerates it; a detector rail reports it.
     fn tick_ride(&mut self, input: &Input) {
         let Some(i) = self.riding else {
             return;
@@ -3056,66 +3191,117 @@ impl Game {
         if i >= self.minecarts.len() {
             self.riding = None;
             return;
-        }
+        };
         if input.sneak {
             self.dismount_cart();
             return;
         }
         let dt = TICK;
         let pos = self.minecarts[i].pos;
-        let axis_x = self.minecarts[i].axis == 0;
-        let fx = pos.x.floor() as i32;
-        let fz = pos.z.floor() as i32;
-        // The cart sits 1/16 above the rail block, so the cell below it is the
-        // rail itself (or one below if the cart is between cells).
-        let foot_y = (pos.y - 0.05).floor() as i32;
-        let rail_y = if self.rail_at(fx, foot_y, fz) {
-            foot_y
-        } else if self.rail_at(fx, foot_y - 1, fz) {
-            foot_y - 1
-        } else {
-            foot_y - 1
+        let Some((rx, ry, rz, rid, rstate)) = self.rail_under(pos) else {
+            self.minecarts[i].speed = 0.0;
+            self.player.body.pos = pos;
+            self.player.body.vel = Vec3::ZERO;
+            self.player.body.on_ground = true;
+            return;
         };
-        let on_rail = self.rail_at(fx, rail_y, fz);
-        let mut speed = self.minecarts[i].speed;
-        if on_rail {
-            let look = self.player.look_dir();
-            let wish = if axis_x { look.x } else { look.z };
-            if input.forward.abs() > 0.01 && wish.abs() > 0.1 {
-                speed += input.forward * wish.signum() * 8.0 * dt;
-            } else {
-                speed *= 0.985;
+        let shape = rstate & blocks::RAIL_SHAPE_MASK;
+        // Detector rails switch on while the cart is over them and off after it
+        // leaves, so a wire beside the track sees a pulse. This runs even when
+        // the cart is standing still on the plate.
+        let prev_detector = self.minecarts[i].detector;
+        let now = if rid == b::DETECTOR_RAIL {
+            Some((rx, ry, rz))
+        } else {
+            None
+        };
+        self.minecarts[i].detector = now;
+        if let Some((dx, dy2, dz)) = now {
+            if rstate & blocks::RAIL_POWERED == 0
+                && self.world.set_block_state(
+                    dx,
+                    dy2,
+                    dz,
+                    b::DETECTOR_RAIL,
+                    rstate | blocks::RAIL_POWERED,
+                )
+            {
+                self.dirty_save = true;
+                self.update_redstone_at(dx, dy2, dz);
             }
-        } else {
-            speed *= 0.7;
         }
-        speed = speed.clamp(-6.0, 6.0);
-        let next = if axis_x {
-            v3(pos.x + speed * dt, pos.y, pos.z)
+        if let Some((dx, dy2, dz)) = prev_detector {
+            if now != Some((dx, dy2, dz)) && self.world.get_block(dx, dy2, dz) == b::DETECTOR_RAIL {
+                let s = self.world.get_state(dx, dy2, dz);
+                if s & blocks::RAIL_POWERED != 0
+                    && self.world.set_block_state(
+                        dx,
+                        dy2,
+                        dz,
+                        b::DETECTOR_RAIL,
+                        s & !blocks::RAIL_POWERED,
+                    )
+                {
+                    self.dirty_save = true;
+                    self.update_redstone_at(dx, dy2, dz);
+                }
+            }
+        }
+        let axis_x = blocks::rail_axis(shape) == 0;
+        let mut speed = self.minecarts[i].speed;
+        let look = self.player.look_dir();
+        let wish = if axis_x { look.x } else { look.z };
+        if input.forward.abs() > 0.01 && wish.abs() > 0.1 {
+            speed += input.forward * wish.signum() * 8.0 * dt;
         } else {
-            v3(pos.x, pos.y, pos.z + speed * dt)
+            speed *= 0.985;
+        }
+        if rid == b::POWERED_RAIL && rstate & blocks::RAIL_POWERED != 0 {
+            // A powered rail gets a stopped cart rolling, and keeps a moving
+            // one at speed.
+            if speed.abs() < 0.4 {
+                speed = if wish < 0.0 { -0.4 } else { 0.4 };
+            }
+            speed += speed.signum() * 6.0 * dt;
+        }
+        speed = speed.clamp(-8.0, 8.0);
+        if speed.abs() < 0.03 {
+            speed = 0.0;
+        }
+        let incoming = if axis_x {
+            if speed >= 0.0 { 0 } else { 2 }
+        } else if speed >= 0.0 {
+            1
+        } else {
+            3
         };
-        let nx = next.x.floor() as i32;
-        let nz = next.z.floor() as i32;
-        let ahead_y = if self.rail_at(nx, foot_y, nz) {
-            foot_y
-        } else if self.rail_at(nx, foot_y - 1, nz) {
-            foot_y - 1
-        } else {
-            foot_y - 1
-        };
-        let rail_ahead = self.rail_at(nx, ahead_y, nz);
-        let blocked = blocks::def(self.world.get_block(nx, ahead_y + 1, nz)).solid
-            || blocks::def(self.world.get_block(nx, ahead_y + 2, nz)).solid;
-        if rail_ahead && !blocked {
-            let y = ahead_y as f32 + 0.0625;
-            self.minecarts[i].pos = v3(next.x, y, next.z);
-            self.minecarts[i].speed = speed;
-            self.player.body.pos = v3(next.x, y, next.z);
-        } else {
+        let (out, dy) = self.rail_step(shape, incoming);
+        let n = blocks::DIR_NORMALS[out as usize];
+        let nc = (rx + n[0], ry + dy, rz + n[2]);
+        let ahead_ok = blocks::is_rail(self.world.get_block(nc.0, nc.1, nc.2))
+            && !blocks::def(self.world.get_block(nc.0, nc.1 + 1, nc.2)).solid
+            && !blocks::def(self.world.get_block(nc.0, nc.1 + 2, nc.2)).solid;
+        if speed == 0.0 || !ahead_ok {
             self.minecarts[i].speed = 0.0;
             self.player.body.pos = self.minecarts[i].pos;
+            self.player.body.vel = Vec3::ZERO;
+            self.player.body.on_ground = true;
+            return;
         }
+        let step = speed.abs() * dt;
+        let next_x = pos.x + n[0] as f32 * step;
+        let next_z = pos.z + n[2] as f32 * step;
+        let crossed = next_x.floor() as i32 == nc.0 && next_z.floor() as i32 == nc.2;
+        let y = if crossed {
+            nc.1 as f32 + 0.0625
+        } else {
+            ry as f32 + 0.0625
+        };
+        let forward = out == 0 || out == 1;
+        self.minecarts[i].pos = v3(next_x, y, next_z);
+        self.minecarts[i].speed = if forward { speed.abs() } else { -speed.abs() };
+        self.minecarts[i].axis = if out == 0 || out == 2 { 0 } else { 1 };
+        self.player.body.pos = v3(next_x, y, next_z);
         self.player.body.vel = Vec3::ZERO;
         self.player.body.on_ground = true;
     }
@@ -4701,12 +4887,16 @@ mod tests {
         for x in 4..=12 {
             g.world.set_block(x, 10, 8, b::RAIL);
         }
+        for x in 4..=12 {
+            g.refresh_rails_around(x, 10, 8);
+        }
         g.player.mode = GameMode::Creative;
         g.player.yaw = 0.0; // looking east, along the rail
         g.minecarts.push(Minecart {
             pos: v3(6.5, 10.0625, 8.5),
             axis: 0,
             speed: 0.0,
+            detector: None,
         });
         g.riding = Some(0);
         let mut input = Input::default();
@@ -4828,6 +5018,120 @@ mod tests {
         assert!(
             g.inventory.count_of(b::STONE) >= 1,
             "an ejected item could not be collected"
+        );
+    }
+
+    #[test]
+    fn rails_turn_into_curves_and_run_into_lines() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        g.world.set_block(4, 10, 8, b::RAIL);
+        g.world.set_block(5, 10, 8, b::RAIL);
+        g.world.set_block(5, 10, 9, b::RAIL);
+        g.refresh_rails_around(5, 10, 8);
+        assert_eq!(
+            g.world.get_state(5, 10, 8) & blocks::RAIL_SHAPE_MASK,
+            blocks::RAIL_CURVE_SW,
+            "a rail joining west and south should curve"
+        );
+        assert_eq!(
+            g.world.get_state(4, 10, 8) & blocks::RAIL_SHAPE_MASK,
+            blocks::RAIL_EW,
+            "the west arm should run east-west"
+        );
+    }
+
+    #[test]
+    fn a_rail_beside_a_higher_one_becomes_a_slope() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        g.world.set_block(4, 10, 8, b::RAIL);
+        g.world.set_block(5, 11, 8, b::RAIL);
+        g.refresh_rails_around(4, 10, 8);
+        g.refresh_rails_around(5, 11, 8);
+        assert_eq!(
+            g.world.get_state(4, 10, 8) & blocks::RAIL_SHAPE_MASK,
+            blocks::RAIL_ASC_E,
+            "the lower rail should climb east"
+        );
+    }
+
+    #[test]
+    fn a_powered_rail_switches_with_redstone() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        g.world.set_block(7, 10, 8, b::POWERED_RAIL);
+        g.world
+            .set_block_state(6, 10, 8, b::LEVER, blocks::LEVER_ON);
+        g.update_redstone_at(6, 10, 8);
+        assert_ne!(
+            g.world.get_state(7, 10, 8) & blocks::RAIL_POWERED,
+            0,
+            "the lever did not power the rail"
+        );
+        g.world.set_block_state(6, 10, 8, b::LEVER, 0);
+        g.update_redstone_at(6, 10, 8);
+        assert_eq!(g.world.get_state(7, 10, 8) & blocks::RAIL_POWERED, 0);
+    }
+
+    #[test]
+    fn a_cart_climbs_a_rail_slope() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        for x in 4..=6 {
+            g.world.set_block(x, 10, 8, b::RAIL);
+        }
+        g.world.set_block(7, 11, 8, b::RAIL);
+        for x in 4..=7 {
+            g.refresh_rails_around(x, if x == 7 { 11 } else { 10 }, 8);
+        }
+        assert_eq!(
+            g.world.get_state(6, 10, 8) & blocks::RAIL_SHAPE_MASK,
+            blocks::RAIL_ASC_E
+        );
+        g.player.mode = GameMode::Creative;
+        g.player.yaw = 0.0;
+        g.minecarts.push(Minecart {
+            pos: v3(4.5, 10.0625, 8.5),
+            axis: 0,
+            speed: 4.0,
+            detector: None,
+        });
+        g.riding = Some(0);
+        for _ in 0..80 {
+            g.tick(&Input::default());
+        }
+        assert!(
+            g.minecarts[0].pos.y > 11.0,
+            "the cart did not climb the slope: y {}",
+            g.minecarts[0].pos.y
+        );
+    }
+
+    #[test]
+    fn a_cart_on_a_detector_rail_powers_the_wire_beside_it() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        g.world.set_block(7, 10, 8, b::DETECTOR_RAIL);
+        g.world.set_block(7, 10, 9, b::REDSTONE_WIRE);
+        g.player.mode = GameMode::Creative;
+        g.minecarts.push(Minecart {
+            pos: v3(7.5, 10.0625, 8.5),
+            axis: 0,
+            speed: 0.0,
+            detector: None,
+        });
+        g.riding = Some(0);
+        g.tick(&Input::default());
+        assert_ne!(
+            g.world.get_state(7, 10, 8) & blocks::RAIL_POWERED,
+            0,
+            "the cart did not press the detector rail"
+        );
+        assert_eq!(
+            blocks::wire_power(g.world.get_state(7, 10, 9)),
+            15,
+            "the detector did not power the wire"
         );
     }
 

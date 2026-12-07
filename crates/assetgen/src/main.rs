@@ -408,7 +408,7 @@ fn palette_for(name: &str) -> Palette {
         "wool_black" => p(30, 30, 35),
         "dandelion" | "rose" | "brown_mushroom" | "red_mushroom" | "tall_grass" | "dead_bush"
         | "sapling_oak" | "sapling_spruce" | "sapling_birch" | "wheat" | "sugar_cane" | "vine"
-        | "torch" | "fire" | "ladder" | "rail" | "lever" | "redstone_torch" | "redstone_wire"
+        | "torch" | "fire" | "ladder" | "rail" | "rail_powered" | "rail_detector" | "lever" | "redstone_torch" | "redstone_wire"
         | "repeater" | "portal" | "iron_bars" | "mob_spawner" | "fence" | "jukebox_top"
         | "jukebox_side" | "door_wood_upper" | "door_wood_lower" | "door_iron_upper"
         | "door_iron_lower" | "mushroom_block_skin" | "mushroom_block_inside" => Palette {
@@ -494,14 +494,26 @@ fn generate_tile(name: &str) -> Vec<u16> {
     // Rails, wire and repeaters are flat fittings. They used to fall through
     // to the plant generator, so a rail line read as a row of green grass
     // blades and redstone wire was nearly invisible.
-    if name == "rail" {
+    if name == "rail" || name == "rail_powered" || name == "rail_detector" {
         let sleeper = rgba4444(118, 78, 40, 255);
         let sleeper_dark = rgba4444(82, 52, 25, 255);
-        let metal = rgba4444(176, 176, 182, 255);
-        let metal_dark = rgba4444(112, 112, 120, 255);
+        let (metal, metal_dark) = match name {
+            // Gold rails read as powered from above; detector rails carry a
+            // pressure plate between the two steel strips.
+            "rail_powered" => (rgba4444(240, 205, 70, 255), rgba4444(190, 150, 35, 255)),
+            "rail_detector" => (rgba4444(200, 90, 80, 255), rgba4444(140, 45, 40, 255)),
+            _ => (rgba4444(176, 176, 182, 255), rgba4444(112, 112, 120, 255)),
+        };
+        let plate = rgba4444(160, 160, 166, 255);
+        let plate_dark = rgba4444(105, 105, 112, 255);
         for y in 0..TILE_PX {
             for x in 0..TILE_PX {
-                let c = if x == 4 || x == 11 {
+                let plate_px = name == "rail_detector"
+                    && (4..12).contains(&x)
+                    && (4..12).contains(&y);
+                let c = if plate_px {
+                    Some(if x == 4 || y == 4 || x == 11 || y == 11 { plate_dark } else { plate })
+                } else if x == 4 || x == 11 {
                     Some(metal)
                 } else if x == 5 || x == 10 {
                     Some(metal_dark)

@@ -163,6 +163,8 @@ tiles! {
     DISPENSER_FRONT => "dispenser_front",
     DISPENSER_SIDE => "dispenser_side",
     DISPENSER_TOP => "dispenser_top",
+    RAIL_POWERED => "rail_powered",
+    RAIL_DETECTOR => "rail_detector",
 }
 
 /// Item icons live in the same atlas, after the block tiles.
@@ -330,8 +332,10 @@ pub enum Shape {
     Inset,
     /// Stairs: a half slab with a step on the side it rises towards.
     Stairs,
-    /// Flat plate lying on the floor (redstone wire, rails).
+    /// Flat plate lying on the floor (redstone wire).
     Flat,
+    /// A rail: flat, sloped or curved, drawn along its state's shape.
+    Rail,
 }
 
 // ---------------------------------------------------------------------------
@@ -374,6 +378,97 @@ pub const GATE_OPEN: u8 = 0b1000_0000;
 // 4..7 carry power 0..15, a lever bit 4 is on, and a repeater bit 4 is powered
 // with its delay in bits 5..6.
 pub const LEVER_ON: u8 = 0b0001_0000;
+
+// Rails keep their ten shape variants in bits 0..3. Bit 4 means powered for a
+// powered rail and occupied by a cart for a detector rail; no rail is ever a
+// wire, so that bit never means 15-step power here.
+pub const RAIL_SHAPE_MASK: u8 = 0b0000_1111;
+pub const RAIL_POWERED: u8 = 0b0001_0000;
+pub const RAIL_NS: u8 = 0;
+pub const RAIL_EW: u8 = 1;
+pub const RAIL_ASC_E: u8 = 2;
+pub const RAIL_ASC_W: u8 = 3;
+pub const RAIL_ASC_S: u8 = 4;
+pub const RAIL_ASC_N: u8 = 5;
+pub const RAIL_CURVE_SE: u8 = 6;
+pub const RAIL_CURVE_SW: u8 = 7;
+pub const RAIL_CURVE_NW: u8 = 8;
+pub const RAIL_CURVE_NE: u8 = 9;
+
+/// Whether a rail of `shape` leads out towards horizontal direction `dir`
+/// (0 = +X, 1 = +Z, 2 = -X, 3 = -Z).
+pub fn rail_connects(shape: u8, dir: u8) -> bool {
+    match shape & RAIL_SHAPE_MASK {
+        RAIL_NS => dir == 1 || dir == 3,
+        RAIL_EW => dir == 0 || dir == 2,
+        RAIL_ASC_E | RAIL_ASC_W => dir == 0 || dir == 2,
+        RAIL_ASC_S | RAIL_ASC_N => dir == 1 || dir == 3,
+        RAIL_CURVE_SE => dir == 1 || dir == 0,
+        RAIL_CURVE_SW => dir == 1 || dir == 2,
+        RAIL_CURVE_NW => dir == 3 || dir == 2,
+        RAIL_CURVE_NE => dir == 3 || dir == 0,
+        _ => false,
+    }
+}
+
+/// Which side a slope rises towards, for the four ascending shapes.
+pub fn rail_slope_dir(shape: u8) -> Option<u8> {
+    match shape & RAIL_SHAPE_MASK {
+        RAIL_ASC_E => Some(0),
+        RAIL_ASC_S => Some(1),
+        RAIL_ASC_W => Some(2),
+        RAIL_ASC_N => Some(3),
+        _ => None,
+    }
+}
+
+/// Shape that climbs towards `dir`.
+pub const fn rail_slope_shape(dir: u8) -> u8 {
+    match dir & 3 {
+        0 => RAIL_ASC_E,
+        1 => RAIL_ASC_S,
+        2 => RAIL_ASC_W,
+        _ => RAIL_ASC_N,
+    }
+}
+
+/// Axis a straight piece runs along: 0 = X, 1 = Z.
+pub fn rail_axis(shape: u8) -> u8 {
+    match shape & RAIL_SHAPE_MASK {
+        RAIL_EW | RAIL_ASC_E | RAIL_ASC_W => 0,
+        _ => 1,
+    }
+}
+
+/// Pick the shape that joins the given same-level neighbours.
+///
+/// Straight pieces win over curves when both opposite sides connect, which is
+/// what keeps a crossing of two rail lines from turning into two bends.
+pub fn rail_shape_from_connections(conn: [bool; 4]) -> u8 {
+    let (e, s, w, n) = (conn[0], conn[1], conn[2], conn[3]);
+    if n && s {
+        return RAIL_NS;
+    }
+    if e && w {
+        return RAIL_EW;
+    }
+    if e && s {
+        return RAIL_CURVE_SE;
+    }
+    if s && w {
+        return RAIL_CURVE_SW;
+    }
+    if w && n {
+        return RAIL_CURVE_NW;
+    }
+    if n && e {
+        return RAIL_CURVE_NE;
+    }
+    if e || w {
+        return RAIL_EW;
+    }
+    RAIL_NS
+}
 pub const REPEATER_POWERED: u8 = 0b0001_0000;
 pub const REPEATER_DELAY_SHIFT: u8 = 5;
 pub const REPEATER_DELAY_MASK: u8 = 0b0110_0000;
@@ -631,6 +726,9 @@ impl Shape {
             Shape::WallPlate => &PLATE_DIR[dir],
             Shape::Inset => INSET,
             Shape::Flat => FLAT,
+            // A rail is walked over, not stood on: its collision is the same
+            // thin plate it always had, while the mesher draws the real shape.
+            Shape::Rail => FLAT,
         }
     }
 
@@ -807,7 +905,7 @@ blocks! {
     FURNACE { name: "furnace", tex: [tile::FURNACE_SIDE, tile::FURNACE_SIDE, tile::FURNACE_TOP, tile::FURNACE_TOP, tile::FURNACE_FRONT, tile::FURNACE_SIDE], shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 3.5, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
     FURNACE_LIT { name: "furnace_lit", tex: [tile::FURNACE_SIDE, tile::FURNACE_SIDE, tile::FURNACE_TOP, tile::FURNACE_TOP, tile::FURNACE_FRONT_LIT, tile::FURNACE_SIDE], shape: Shape::Cube, solid: true, opaque: true, light: 13, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 3.5, tool: Tool::Pickaxe, drop: Drop::Block(b::FURNACE) },
     LADDER { name: "ladder", tex: tex_all(tile::LADDER), shape: Shape::WallPlate, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 0.4, tool: Tool::Axe, drop: Drop::SelfBlock },
-    RAIL { name: "rail", tex: tex_all(tile::RAIL), shape: Shape::Flat, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.7, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    RAIL { name: "rail", tex: tex_all(tile::RAIL), shape: Shape::Rail, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.7, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
     LEVER { name: "lever", tex: tex_all(tile::LEVER), shape: Shape::Post, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 0.5, tool: Tool::None, drop: Drop::SelfBlock },
     REDSTONE_TORCH { name: "redstone_torch", tex: tex_all(tile::REDSTONE_TORCH), shape: Shape::Post, solid: false, opaque: false, light: 7, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 0.0, tool: Tool::None, drop: Drop::Item(crate::items::REDSTONE) },
     SNOW_LAYER { name: "snow_layer", tex: tex_all(tile::SNOW), shape: Shape::SlabLower, solid: true, opaque: false, light: 0, filter: 1, cutout: false, replaceable: true, liquid: false, hardness: 0.1, tool: Tool::Shovel, drop: Drop::Nothing },
@@ -865,6 +963,13 @@ blocks! {
     NOTE_BLOCK { name: "note_block", tex: tex_all(tile::NOTE_BLOCK), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.8, tool: Tool::Axe, drop: Drop::SelfBlock },
     SIGN { name: "sign", tex: tex_all(tile::SIGN), shape: Shape::Sign, solid: true, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 1.0, tool: Tool::Axe, drop: Drop::SelfBlock },
     DISPENSER { name: "dispenser", tex: [tile::DISPENSER_SIDE, tile::DISPENSER_SIDE, tile::DISPENSER_TOP, tile::DISPENSER_TOP, tile::DISPENSER_FRONT, tile::DISPENSER_SIDE], shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 3.5, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    POWERED_RAIL { name: "powered_rail", tex: tex_all(tile::RAIL_POWERED), shape: Shape::Rail, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.7, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    DETECTOR_RAIL { name: "detector_rail", tex: tex_all(tile::RAIL_DETECTOR), shape: Shape::Rail, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.7, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+}
+
+/// Any block a minecart can roll on.
+pub fn is_rail(id: u16) -> bool {
+    matches!(id, b::RAIL | b::POWERED_RAIL | b::DETECTOR_RAIL)
 }
 
 /// Slab blocks whose state bit 7 means they have been combined into a full
@@ -1149,5 +1254,39 @@ mod tests {
         assert_eq!(Shape::Cube.boxes().len(), 1);
         assert_eq!(Shape::SlabLower.boxes()[0].max[1], 8);
         assert_eq!(Shape::SlabUpper.boxes()[0].min[1], 8);
+    }
+
+    #[test]
+    fn rail_shapes_connect_the_sides_they_draw() {
+        assert!(rail_connects(RAIL_NS, 1) && rail_connects(RAIL_NS, 3));
+        assert!(!rail_connects(RAIL_NS, 0));
+        assert!(rail_connects(RAIL_EW, 0) && rail_connects(RAIL_EW, 2));
+        assert!(rail_connects(RAIL_CURVE_SE, 0) && rail_connects(RAIL_CURVE_SE, 1));
+        assert!(!rail_connects(RAIL_CURVE_SE, 2));
+        assert_eq!(rail_slope_dir(RAIL_ASC_E), Some(0));
+        assert_eq!(rail_slope_dir(RAIL_ASC_N), Some(3));
+        assert_eq!(rail_slope_dir(RAIL_NS), None);
+        assert_eq!(rail_axis(RAIL_EW), 0);
+        assert_eq!(rail_axis(RAIL_CURVE_SE), 1);
+    }
+
+    #[test]
+    fn rail_shape_picks_straights_before_curves() {
+        assert_eq!(
+            rail_shape_from_connections([false, false, false, false]),
+            RAIL_NS
+        );
+        assert_eq!(
+            rail_shape_from_connections([true, false, true, false]),
+            RAIL_EW
+        );
+        assert_eq!(
+            rail_shape_from_connections([true, true, false, false]),
+            RAIL_CURVE_SE
+        );
+        assert_eq!(
+            rail_shape_from_connections([true, true, true, true]),
+            RAIL_NS
+        );
     }
 }

@@ -142,6 +142,9 @@ pub fn build_section(
                     Shape::Pane => {
                         emit_pane(world, target, id, wx, wy, wz, lx, ly, lz, daylight)
                     }
+                    Shape::Rail => {
+                        emit_rail(world, target, id, state, wx, wy, wz, lx, ly, lz, daylight)
+                    }
                     Shape::Post
                         if state & blocks::STATE_WALL != 0
                             && matches!(id, b::TORCH | b::REDSTONE_TORCH) =>
@@ -560,6 +563,74 @@ fn emit_fence(
             emit_box_lit(out, tiles, lx, ly, lz, min, max, light);
         }
     }
+}
+
+/// Rail: one textured top surface along the shape. Straight pieces lie flat,
+/// ascending pieces tilt up towards their high end, and curves turn the texture
+/// and the cart path through the state's two connected sides.
+#[allow(clippy::too_many_arguments)]
+fn emit_rail(
+    world: &World,
+    out: &mut MeshData,
+    id: u16,
+    state: u8,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    lx: usize,
+    ly: usize,
+    lz: usize,
+    daylight: f32,
+) {
+    let light = block_light_at(world, wx, wy, wz, daylight);
+    let tile = blocks::def(id).tex[0];
+    let shape = state & blocks::RAIL_SHAPE_MASK;
+    let slope = blocks::rail_slope_dir(shape);
+    let height = |x: u8, z: u8| -> f32 {
+        let high = match slope {
+            Some(0) => x == 16,
+            Some(1) => z == 16,
+            Some(2) => x == 0,
+            Some(3) => z == 0,
+            _ => false,
+        };
+        if high {
+            16.0
+        } else {
+            1.0
+        }
+    };
+    let corners = [(0u8, 0u8), (16, 0), (16, 16), (0, 16)];
+    let mut pos = [[0.0f32; 3]; 4];
+    for (i, (x, z)) in corners.iter().enumerate() {
+        pos[i] = [*x as f32, height(*x, *z), *z as f32];
+    }
+    // The sprite's two rails run down its V axis, so a north-south rail uses
+    // u across and v along; an east-west one swaps them.
+    let along_x = blocks::rail_axis(shape) == 0;
+    let uv = if along_x {
+        [
+            tile_texel(tile, 0, 0),
+            tile_texel(tile, 0, 15),
+            tile_texel(tile, 15, 15),
+            tile_texel(tile, 15, 0),
+        ]
+    } else {
+        [
+            tile_texel(tile, 0, 0),
+            tile_texel(tile, 15, 0),
+            tile_texel(tile, 15, 15),
+            tile_texel(tile, 0, 15),
+        ]
+    };
+    let outward = match slope {
+        Some(0) => [-1.0, 1.0, 0.0],
+        Some(2) => [1.0, 1.0, 0.0],
+        Some(1) => [0.0, 1.0, -1.0],
+        Some(3) => [0.0, 1.0, 1.0],
+        _ => [0.0, 1.0, 0.0],
+    };
+    emit_quad_positions(out, lx, ly, lz, pos, uv, light, outward);
 }
 
 /// Pane: a thin post with an arm towards every neighbour it connects to.
