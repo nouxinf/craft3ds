@@ -33,6 +33,8 @@ BLOCK STATES PLACED THROUGH REAL USE
     14 81 16 state 0
   lower slab: 4 81 17 stone_slab state 0
   upper slab: 8 82 18 stone_slab state 4
+  upside-down stair against a ceiling: 8 82 18 cobblestone_stairs state 7
+    (direction 3 plus the flip bit; placed by use from below the ceiling)
   painting: 9 81 3 direction 3, 4x2, variant 2; cdiag paintings 1
 
 COLLISION
