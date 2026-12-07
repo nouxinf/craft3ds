@@ -182,6 +182,37 @@ pub struct ItemDrop {
     pub life: f32,
 }
 
+/// A painting is not a block: it hangs across as many wall cells as it fits
+/// and remembers the whole canvas, so a 4x2 picture is one object that comes
+/// down in one piece. `dir` is the wall face it hangs on (0 = +X, 1 = +Z,
+/// 2 = -X, 3 = -Z) and (x, y, z) is the lowest, nearest cell it covers.
+#[derive(Clone, Debug)]
+pub struct Painting {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub dir: u8,
+    pub w: u8,
+    pub h: u8,
+    /// 0 small, 1 medium, 2 large: which canvas texture it uses.
+    pub variant: u8,
+}
+
+impl Painting {
+    /// Whether this painting covers the given cell (not the wall behind it).
+    pub fn covers(&self, x: i32, y: i32, z: i32) -> bool {
+        let dy = y - self.y;
+        if dy < 0 || dy >= self.h as i32 {
+            return false;
+        }
+        if self.dir % 2 == 0 {
+            z >= self.z && z < self.z + self.w as i32 && x == self.x
+        } else {
+            x >= self.x && x < self.x + self.w as i32 && z == self.z
+        }
+    }
+}
+
 pub struct Game {
     pub world: World,
     pub gen: WorldGen,
@@ -257,6 +288,8 @@ pub struct Game {
     /// Index into `minecarts` while the player is riding one.
     pub riding: Option<usize>,
     pub boats: Vec<Boat>,
+    /// Paintings hanging on walls.
+    pub paintings: Vec<Painting>,
     /// Arrows in flight.
     pub arrows: Vec<Arrow>,
     /// Seconds a bow has been drawn, 0..1, and whether the string is held.
@@ -324,6 +357,7 @@ impl Game {
             minecarts: Vec::new(),
             riding: None,
             boats: Vec::new(),
+            paintings: Vec::new(),
             arrows: Vec::new(),
             bow_draw: 0.0,
             bow_drawing: false,
@@ -808,6 +842,23 @@ impl Game {
     pub fn update_breaking(&mut self, dt: f32) {
         let eye = self.player.eye();
         let dir = self.player.look_dir();
+        // A painting hangs in front of a wall and has no collision, so it is
+        // resolved before the block ray or the wall would break behind it.
+        if let Some(i) = self.painting_hit(eye, dir, 5.0) {
+            let p = self.paintings.remove(i);
+            if self.player.mode != GameMode::Creative {
+                let item = match p.variant {
+                    0 => b::PAINTING_SMALL,
+                    1 => b::PAINTING_MEDIUM,
+                    _ => b::PAINTING_LARGE,
+                };
+                self.inventory.add(Stack::new(item, 1));
+            }
+            self.breaking = None;
+            self.dirty_save = true;
+            self.message("Painting removed");
+            return;
+        }
         let hit = match sim::raycast(&self.world, eye, dir, 5.0) {
             Some(h) => h,
             None => {
@@ -855,6 +906,8 @@ impl Game {
         if block == b::AIR {
             return;
         }
+        // Removing the wall takes the canvas with it, exactly as in Beta.
+        self.remove_paintings_at(x, y, z);
         let def = blocks::def(block);
         if def.hardness < 0.0 && self.player.mode != GameMode::Creative {
             return;
@@ -2793,6 +2846,10 @@ impl Game {
             self.last_place_fail = Some("occupied");
             return false;
         }
+        if self.paintings.iter().any(|p| p.covers(x, y, z)) {
+            self.last_place_fail = Some("painting");
+            return false;
+        }
         // Do not place inside the player.
         let aabb = self.player.body.aabb();
         let block_aabb = crate::math::Aabb::new(
@@ -2924,15 +2981,7 @@ impl Game {
             return self.place_bed(block, hit);
         }
         if blocks::is_painting(block) {
-            let Some(h) = hit else {
-                self.stats.use_fail += 1;
-                return false;
-            };
-            if h.nx == 0 && h.nz == 0 {
-                self.last_place_fail = Some("painting needs a wall");
-                self.stats.use_fail += 1;
-                return false;
-            }
+            return self.place_painting(block, hit);
         }
         // Clicking the top or bottom of an existing slab combines the two into
         // a full block instead of trying to place into an occupied cell.
@@ -2955,6 +3004,186 @@ impl Game {
             self.stats.use_fail += 1;
             false
         }
+    }
+
+    /// Hang a painting on the clicked wall. The canvas grows to the largest
+    /// Beta size that fits: 4x2, 3x2, 2x2, 2x1, 1x2 or 1x1 cells.
+    fn place_painting(&mut self, item_block: u16, hit: Option<RayHit>) -> bool {
+        let Some(h) = hit else {
+            self.stats.use_fail += 1;
+            return false;
+        };
+        if h.ny != 0 {
+            self.last_place_fail = Some("painting needs a wall");
+            self.stats.use_fail += 1;
+            return false;
+        }
+        // The canvas hangs in the cell in front of the clicked face, on the
+        // side that face belongs to: clicked +X means the wall is at +X of the
+        // painting cell (state 0), the opposite of the ray's outward normal.
+        let dir = if h.nx > 0 {
+            2u8
+        } else if h.nx < 0 {
+            0
+        } else if h.nz > 0 {
+            3
+        } else {
+            1
+        };
+        let (cx, cy, cz) = self.placement_cell(h);
+        let wall_n = blocks::DIR_NORMALS[dir as usize];
+        let wall = blocks::def(self.world.get_block(cx + wall_n[0], cy, cz + wall_n[2]));
+        if !wall.opaque || !wall.solid {
+            self.last_place_fail = Some("painting needs a solid wall");
+            self.stats.use_fail += 1;
+            return false;
+        }
+        // Big first, then settle for what the wall can hold.
+        const SIZES: [(u8, u8); 6] = [(4, 2), (3, 2), (2, 2), (2, 1), (1, 2), (1, 1)];
+        for (w, hgt) in SIZES {
+            for off in 0..w {
+                for down in 0..hgt {
+                    let (ax, az) = if dir % 2 == 0 {
+                        (cx, cz - off as i32)
+                    } else {
+                        (cx - off as i32, cz)
+                    };
+                    let ay = cy - down as i32;
+                    if self.painting_fits(ax, ay, az, dir, w, hgt) {
+                        let variant = if w >= 3 || (w >= 2 && hgt >= 2) {
+                            2
+                        } else if w == 2 || hgt == 2 {
+                            1
+                        } else {
+                            0
+                        };
+                        self.paintings.push(Painting {
+                            x: ax,
+                            y: ay,
+                            z: az,
+                            dir,
+                            w,
+                            h: hgt,
+                            variant,
+                        });
+                        if self.player.mode != GameMode::Creative {
+                            self.consume_held();
+                        }
+                        self.last_placed = Some((ax, ay, az, item_block));
+                        self.stats.blocks_placed += 1;
+                        self.dirty_save = true;
+                        self.message("Painting hung");
+                        return true;
+                    }
+                }
+            }
+        }
+        self.last_place_fail = Some("not enough wall");
+        self.stats.use_fail += 1;
+        false
+    }
+
+    /// Every cell of the canvas must be free, every cell behind it must be
+    /// solid wall, and no existing painting may overlap it.
+    fn painting_fits(&self, ax: i32, ay: i32, az: i32, dir: u8, w: u8, h: u8) -> bool {
+        let n = blocks::DIR_NORMALS[dir as usize];
+        for i in 0..w as i32 {
+            for j in 0..h as i32 {
+                let (x, z) = if dir % 2 == 0 {
+                    (ax, az + i)
+                } else {
+                    (ax + i, az)
+                };
+                let y = ay + j;
+                if y < 1 || y >= CHUNK_H as i32 {
+                    return false;
+                }
+                let cell = self.world.get_block(x, y, z);
+                let def = blocks::def(cell);
+                if cell != b::AIR && (def.solid || !def.replaceable) {
+                    return false;
+                }
+                let behind = blocks::def(self.world.get_block(x + n[0], y, z + n[2]));
+                if !behind.opaque || !behind.solid {
+                    return false;
+                }
+                if self.paintings.iter().any(|p| p.covers(x, y, z)) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// First painting under the crosshair, for the dig action. Paintings have
+    /// no collision, so the block ray passes through them and this check has to
+    /// come first or the wall behind would break and the canvas would vanish
+    /// with it.
+    fn painting_hit(&self, eye: Vec3, dir: Vec3, max_dist: f32) -> Option<usize> {
+        let mut best: Option<(f32, usize)> = None;
+        for (i, p) in self.paintings.iter().enumerate() {
+            let n = blocks::DIR_NORMALS[p.dir as usize];
+            let nf = v3(n[0] as f32, n[1] as f32, n[2] as f32);
+            let denom = dir.dot(nf);
+            // Only the painted face is solid to the ray.
+            if denom >= -1e-4 {
+                continue;
+            }
+            let plane = match p.dir {
+                0 => (p.x + 1) as f32,
+                2 => p.x as f32,
+                1 => (p.z + 1) as f32,
+                _ => p.z as f32,
+            };
+            let t = (plane - eye.dot(nf)) / denom;
+            if t < 0.0 || t > max_dist {
+                continue;
+            }
+            let point = eye.add(dir.mul(t));
+            let dy = point.y - p.y as f32;
+            let inside = if p.dir % 2 == 0 {
+                point.z >= p.z as f32 && point.z <= (p.z + p.w as i32) as f32
+            } else {
+                point.x >= p.x as f32 && point.x <= (p.x + p.w as i32) as f32
+            };
+            if inside && dy >= 0.0 && dy <= p.h as f32 {
+                if best.map_or(true, |(bt, _)| t < bt) {
+                    best = Some((t, i));
+                }
+            }
+        }
+        best.map(|(_, i)| i)
+    }
+
+    /// Take down every painting that hangs on the broken cell, and any whose
+    /// canvas occupied it.
+    fn remove_paintings_at(&mut self, x: i32, y: i32, z: i32) -> bool {
+        let before = self.paintings.len();
+        let n_all = blocks::DIR_NORMALS;
+        self.paintings.retain(|p| {
+            if p.covers(x, y, z) {
+                return false;
+            }
+            let n = n_all[p.dir as usize];
+            for i in 0..p.w as i32 {
+                for j in 0..p.h as i32 {
+                    let (cx, cz) = if p.dir % 2 == 0 {
+                        (p.x, p.z + i)
+                    } else {
+                        (p.x + i, p.z)
+                    };
+                    if cx + n[0] == x && p.y + j == y && cz + n[2] == z {
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+        let removed = self.paintings.len() != before;
+        if removed {
+            self.dirty_save = true;
+        }
+        removed
     }
 
     fn equip_held_armor(&mut self, item: u16, slot: usize) -> bool {
@@ -3677,7 +3906,7 @@ impl Game {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"C3DS");
-        out.push(6); // format version: adds dispenser contents to the v5 layout
+        out.push(7); // format version: adds paintings to the v6 layout
         out.extend_from_slice(&self.seed.to_le_bytes());
         out.extend_from_slice(&self.time_of_day.to_le_bytes());
         out.extend_from_slice(&self.stats.blocks_broken.to_le_bytes());
@@ -3785,6 +4014,14 @@ impl Game {
         }
         for item in self.player.armor {
             out.extend_from_slice(&item.to_le_bytes());
+        }
+        // Paintings are entities, not blocks, so they need their own list.
+        out.extend_from_slice(&(self.paintings.len() as u32).to_le_bytes());
+        for p in &self.paintings {
+            out.extend_from_slice(&p.x.to_le_bytes());
+            out.extend_from_slice(&p.y.to_le_bytes());
+            out.extend_from_slice(&p.z.to_le_bytes());
+            out.extend_from_slice(&[p.dir, p.w, p.h, p.variant]);
         }
         out
     }
@@ -3937,6 +4174,26 @@ impl Game {
         if version >= 5 {
             for item in game.player.armor.iter_mut() {
                 *item = u16::from_le_bytes(take(2)?.try_into().ok()?);
+            }
+        }
+        if version >= 7 {
+            let n = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+            for _ in 0..n {
+                let x = i32::from_le_bytes(take(4)?.try_into().ok()?);
+                let y = i32::from_le_bytes(take(4)?.try_into().ok()?);
+                let z = i32::from_le_bytes(take(4)?.try_into().ok()?);
+                let b = take(4)?;
+                if b[0] < 4 && b[1] > 0 && b[2] > 0 {
+                    game.paintings.push(Painting {
+                        x,
+                        y,
+                        z,
+                        dir: b[0],
+                        w: b[1],
+                        h: b[2],
+                        variant: b[3].min(2),
+                    });
+                }
             }
         }
         // The save file holds block data only: both light channels have to be
@@ -5168,6 +5425,134 @@ mod tests {
             15,
             "the detector did not power the wire"
         );
+    }
+
+    fn wall(g: &mut Game, x: i32, y0: i32, z0: i32, w: i32, h: i32) {
+        for y in y0..y0 + h {
+            for z in z0..z0 + w {
+                g.world.set_block(x, y, z, b::STONE);
+            }
+        }
+    }
+
+    #[test]
+    fn a_painting_grows_to_fit_the_wall() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        g.player.mode = GameMode::Creative;
+        wall(&mut g, 9, 10, 6, 9, 5);
+        let hit = RayHit {
+            x: 9,
+            y: 10,
+            z: 8,
+            nx: -1,
+            ny: 0,
+            nz: 0,
+        };
+        assert!(
+            g.place_painting(b::PAINTING_SMALL, Some(hit)),
+            "place failed: {:?}",
+            g.last_place_fail
+        );
+        let p = &g.paintings[0];
+        assert_eq!((p.x, p.y, p.z), (8, 10, 8));
+        assert_eq!(
+            (p.dir, p.w, p.h),
+            (0, 4, 2),
+            "should use the widest canvas"
+        );
+        assert_eq!(p.variant, 2, "a 4x2 canvas is a large painting");
+        assert!(p.covers(8, 11, 11));
+        assert!(!p.covers(8, 10, 12), "canvas is four cells wide");
+    }
+
+    #[test]
+    fn a_painting_settles_for_a_smaller_wall() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        g.player.mode = GameMode::Creative;
+        wall(&mut g, 9, 10, 6, 2, 2);
+        let hit = RayHit {
+            x: 9,
+            y: 10,
+            z: 6,
+            nx: -1,
+            ny: 0,
+            nz: 0,
+        };
+        assert!(g.place_painting(b::PAINTING_SMALL, Some(hit)));
+        let p = &g.paintings[0];
+        assert_eq!((p.w, p.h), (2, 2));
+        assert_eq!(p.variant, 2);
+    }
+
+    #[test]
+    fn breaking_the_wall_takes_the_painting_down_and_leaves_its_cell_free() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        g.player.mode = GameMode::Creative;
+        wall(&mut g, 9, 10, 6, 6, 3);
+        let hit = RayHit {
+            x: 9,
+            y: 10,
+            z: 7,
+            nx: -1,
+            ny: 0,
+            nz: 0,
+        };
+        assert!(g.place_painting(b::PAINTING_SMALL, Some(hit)));
+        assert_eq!(g.paintings.len(), 1);
+        assert!(
+            !g.place_block_state(8, 10, 7, b::STONE, 0),
+            "a block was placed through a painting"
+        );
+        g.break_block(9, 10, 8);
+        assert!(g.paintings.is_empty(), "the painting outlived its wall");
+    }
+
+    #[test]
+    fn paintings_survive_a_save() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        g.player.mode = GameMode::Creative;
+        wall(&mut g, 9, 10, 6, 6, 3);
+        let hit = RayHit {
+            x: 9,
+            y: 10,
+            z: 7,
+            nx: -1,
+            ny: 0,
+            nz: 0,
+        };
+        assert!(g.place_painting(b::PAINTING_SMALL, Some(hit)));
+        let loaded = Game::from_bytes(&g.to_bytes()).expect("reload");
+        assert_eq!(loaded.paintings.len(), 1);
+        let p = &loaded.paintings[0];
+        assert_eq!(
+            (p.x, p.y, p.z, p.dir, p.w, p.h, p.variant),
+            (8, 10, 7, 0, 4, 2, 2)
+        );
+    }
+
+    #[test]
+    fn a_painting_needs_a_solid_wall_and_free_cells() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        g.player.mode = GameMode::Creative;
+        let hit = RayHit {
+            x: 9,
+            y: 10,
+            z: 8,
+            nx: -1,
+            ny: 0,
+            nz: 0,
+        };
+        assert!(!g.place_painting(b::PAINTING_SMALL, Some(hit)), "no wall");
+        wall(&mut g, 9, 10, 8, 1, 1);
+        g.world.set_block(9, 11, 8, b::AIR);
+        assert!(g.place_painting(b::PAINTING_SMALL, Some(hit)));
+        assert_eq!((g.paintings[0].w, g.paintings[0].h), (1, 1));
+        assert!(!g.place_painting(b::PAINTING_SMALL, Some(hit)), "overlap");
     }
 
     #[test]

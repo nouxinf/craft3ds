@@ -18,7 +18,7 @@ use ctru_sys as sys;
 
 use craft_core::math::{v3, Frustum};
 use craft_core::blocks;
-use craft_core::game::{ContainerKind, ContainerRef, Game, Input, OpenUi, TICK};
+use craft_core::game::{ContainerKind, ContainerRef, Game, Input, OpenUi, Painting, TICK};
 use craft_core::items;
 use craft_core::mesh::{self, Vertex};
 use craft_core::sim::{self, GameMode, MobKind};
@@ -2204,6 +2204,10 @@ impl App {
                 [225, 200, 130, 255],
             );
         }
+        // Paintings: one textured quad pinned to the wall face.
+        for painting in &self.game.paintings {
+            push_painting_verts(&mut verts, painting);
+        }
         // Boats: a low wooden hull with a lighter rim.
         for boat in &self.game.boats {
             let p = boat.pos;
@@ -3305,6 +3309,74 @@ fn push_box_verts(out: &mut Vec<Vertex>, min: [f32; 3], max: [f32; 3], color: Co
                 col,
             });
         }
+    }
+}
+
+/// Push one painting as a textured quad. The picture faces out of the wall, so
+/// only the outward side is ever seen; both windings are emitted anyway because
+/// a wall can be broken next to it and nothing should ever cull it away.
+fn push_painting_verts(out: &mut Vec<Vertex>, p: &Painting) {
+    let id = match p.variant {
+        0 => blocks::b::PAINTING_SMALL,
+        1 => blocks::b::PAINTING_MEDIUM,
+        _ => blocks::b::PAINTING_LARGE,
+    };
+    let tile = blocks::def(id).tex[0];
+    let tx = (tile % 16) as f32 * 16.0;
+    let ty = (tile / 16) as f32 * 16.0;
+    let u0 = tx / 255.0;
+    let u1 = (tx + 15.0) / 255.0;
+    let v_top = (255.0 - ty) / 255.0;
+    let v_bottom = (255.0 - ty - 15.0) / 255.0;
+    let near = if p.dir % 2 == 0 {
+        p.z as f32
+    } else {
+        p.x as f32
+    };
+    let far = if p.dir % 2 == 0 {
+        (p.z + p.w as i32) as f32
+    } else {
+        (p.x + p.w as i32) as f32
+    };
+    // Texture-space left of the viewer is not the same side for each facing.
+    let flip = p.dir == 2 || p.dir == 3;
+    let (left, right) = if flip { (far, near) } else { (near, far) };
+    let e = 0.015;
+    let plane = match p.dir {
+        0 => (p.x + 1) as f32 - e,
+        2 => p.x as f32 + e,
+        1 => (p.z + 1) as f32 - e,
+        _ => p.z as f32 + e,
+    };
+    let y0 = p.y as f32;
+    let y1 = (p.y + p.h as i32) as f32;
+    let corner = |a: f32, y: f32| -> [f32; 3] {
+        if p.dir % 2 == 0 {
+            [plane, y, a]
+        } else {
+            [a, y, plane]
+        }
+    };
+    let v = [
+        (corner(left, y0), [u0, v_bottom]),
+        (corner(right, y0), [u1, v_bottom]),
+        (corner(right, y1), [u1, v_top]),
+        (corner(left, y1), [u0, v_top]),
+    ];
+    let col = [255, 255, 255, 255];
+    for k in [0usize, 1, 2, 0, 2, 3] {
+        out.push(Vertex {
+            pos: v[k].0,
+            uv: v[k].1,
+            col,
+        });
+    }
+    for k in [2usize, 1, 0, 3, 2, 0] {
+        out.push(Vertex {
+            pos: v[k].0,
+            uv: v[k].1,
+            col,
+        });
     }
 }
 
