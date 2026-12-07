@@ -2192,6 +2192,17 @@ impl App {
                 [60, 45, 25, 255],
             );
         }
+        // Experience orbs: a small bright cube that bobs above the ground.
+        for orb in &self.game.xp_orbs {
+            let p = orb.pos;
+            let bob = (gfx::ticks() as f32 * 0.0000002).sin() * 0.05;
+            push_box_verts(
+                &mut verts,
+                [p.x - 0.08, p.y - 0.08 + bob, p.z - 0.08],
+                [p.x + 0.08, p.y + 0.08 + bob, p.z + 0.08],
+                [150, 255, 90, 255],
+            );
+        }
         // Items lying in the world: a small bobbing cube. Dispensers eject
         // these, so a fired stack has to be visible before it is collected.
         for drop in &self.game.drops {
@@ -2292,6 +2303,28 @@ impl App {
         let total = slot * 9.0;
         let x0 = (gfx::TOP_W as f32 - total) * 0.5;
         let y0 = gfx::TOP_H as f32 - slot - 2.0;
+        // Experience bar and level, sitting on top of the hotbar.
+        let (level, into, need) = self.game.xp_progress();
+        let bar_h = 4.0;
+        p.solid(x0, y0 - bar_h - 3.0, total, bar_h, PANEL);
+        if need > 0 {
+            p.solid(
+                x0 + 1.0,
+                y0 - bar_h - 2.0,
+                (total - 2.0) * (into as f32 / need as f32),
+                bar_h - 2.0,
+                GREEN,
+            );
+        }
+        if level > 0 {
+            p.text(
+                &format!("{}", level),
+                x0 + total * 0.5 - 3.0,
+                y0 - bar_h - 13.0,
+                1.0,
+                [180, 255, 120, 255],
+            );
+        }
         for i in 0..9 {
             let x = x0 + i as f32 * slot;
             let sel = i == self.game.inventory.selected;

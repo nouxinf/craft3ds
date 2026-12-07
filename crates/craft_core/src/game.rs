@@ -198,6 +198,15 @@ pub struct Painting {
     pub variant: u8,
 }
 
+/// A puff of experience dropped by a dead mob. It falls, then flies to a
+/// nearby player and is absorbed on contact.
+pub struct XpOrb {
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub amount: u16,
+    pub life: f32,
+}
+
 impl Painting {
     /// Whether this painting covers the given cell (not the wall behind it).
     pub fn covers(&self, x: i32, y: i32, z: i32) -> bool {
@@ -273,6 +282,8 @@ pub struct Game {
     pub dispensers: HashMap<(i32, i32, i32), Box<[Stack; DISPENSER_SLOTS]>>,
     /// Items ejected by dispensers and lying in the world.
     pub drops: Vec<ItemDrop>,
+    /// Experience orbs dropped by mobs and waiting to be collected.
+    pub xp_orbs: Vec<XpOrb>,
     pub furnaces: HashMap<(i32, i32, i32), Furnace>,
     /// Player-written sign text, keyed by the block position.
     pub signs: HashMap<(i32, i32, i32), String>,
@@ -358,6 +369,7 @@ impl Game {
             riding: None,
             boats: Vec::new(),
             paintings: Vec::new(),
+            xp_orbs: Vec::new(),
             arrows: Vec::new(),
             bow_draw: 0.0,
             bow_drawing: false,
@@ -754,6 +766,7 @@ impl Game {
 
         self.tick_arrows(dt);
         self.tick_drops(dt);
+        self.tick_xp_orbs(dt);
         self.tick_portal(dt);
         // Messages fade.
         for m in self.messages.iter_mut() {
@@ -3440,6 +3453,96 @@ impl Game {
     /// One tick of a ridden cart. The cart follows the rail under it: straight
     /// pieces keep the axis, curves turn it and slopes raise or lower the cart
     /// by a block. A powered rail accelerates it; a detector rail reports it.
+    /// Scatter experience as a few small orbs, like Beta's mob drop.
+    fn spawn_xp_orbs(&mut self, pos: Vec3, total: u32) {
+        let mut left = total;
+        let mut n = 0;
+        while left > 0 && n < 5 {
+            let amount = if left > 3 { left / 3 } else { 1 }.min(left);
+            left -= amount;
+            n += 1;
+            let a = self.rng.next_f32() * std::f32::consts::TAU;
+            self.xp_orbs.push(XpOrb {
+                pos,
+                vel: v3(
+                    crate::math::cos(a) * 1.4,
+                    2.2 + self.rng.next_f32() * 1.0,
+                    crate::math::sin(a) * 1.4,
+                ),
+                amount: amount.min(u16::MAX as u32) as u16,
+                life: 300.0,
+            });
+        }
+    }
+
+    /// Fall, then home in on a player within a few blocks and add the orb's
+    /// experience on contact.
+    fn tick_xp_orbs(&mut self, dt: f32) {
+        let target = self.player.body.pos.add(v3(0.0, 0.8, 0.0));
+        let mut gained = 0u32;
+        let mut level_up = false;
+        let before = self.xp_level();
+        self.xp_orbs.retain_mut(|o| {
+            o.life -= dt;
+            if o.life <= 0.0 {
+                return false;
+            }
+            let to = target.sub(o.pos);
+            let d = to.len();
+            if d < 2.6 {
+                if d < 0.75 {
+                    gained += o.amount as u32;
+                    return false;
+                }
+                let speed = 7.0 * dt;
+                o.vel = Vec3::ZERO;
+                o.pos = o.pos.add(to.mul(speed / d.max(0.001)));
+                return true;
+            }
+            o.vel.y -= 18.0 * dt;
+            let next = o.pos.add(o.vel.mul(dt));
+            let bx = next.x.floor() as i32;
+            let by = next.y.floor() as i32;
+            let bz = next.z.floor() as i32;
+            if blocks::def(self.world.get_block(bx, by, bz)).solid {
+                // Rest on top of the first solid cell instead of sinking.
+                o.pos = v3(next.x, by as f32 + 1.02, next.z);
+                o.vel = v3(o.vel.x * 0.5, 0.0, o.vel.z * 0.5);
+            } else {
+                o.pos = next;
+            }
+            true
+        });
+        if gained > 0 {
+            self.player.xp = self.player.xp.saturating_add(gained);
+            level_up = self.xp_level() > before;
+            self.dirty_save = true;
+        }
+        if level_up {
+            self.message("Level up!");
+        }
+    }
+
+    /// Beta-style levels: each level costs two more points than the last,
+    /// starting at seven.
+    pub fn xp_level(&self) -> u32 {
+        self.xp_progress().0
+    }
+
+    /// (level, points into this level, points needed for the next one).
+    pub fn xp_progress(&self) -> (u32, u32, u32) {
+        let mut level = 0u32;
+        let mut rem = self.player.xp;
+        loop {
+            let need = 7 + 2 * level;
+            if rem < need || level > 60 {
+                return (level, rem, need);
+            }
+            rem -= need;
+            level += 1;
+        }
+    }
+
     fn tick_ride(&mut self, input: &Input) {
         let Some(i) = self.riding else {
             return;
@@ -3770,7 +3873,8 @@ impl Game {
             }
             if killed {
                 self.stats.mobs_killed += 1;
-                self.player.xp += 3;
+                let death_pos = self.entities[i].body.pos.add(v3(0.0, 0.4, 0.0));
+                self.spawn_xp_orbs(death_pos, 3);
                 self.message("Killed a mob");
                 // Drops go straight to the inventory: there is no item entity
                 // layer yet.
@@ -5553,6 +5657,31 @@ mod tests {
         assert!(g.place_painting(b::PAINTING_SMALL, Some(hit)));
         assert_eq!((g.paintings[0].w, g.paintings[0].h), (1, 1));
         assert!(!g.place_painting(b::PAINTING_SMALL, Some(hit)), "overlap");
+    }
+
+    #[test]
+    fn experience_orbs_fly_to_the_player_and_level_them_up() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        g.player.body.pos = v3(8.5, 10.0, 8.5);
+        g.spawn_xp_orbs(v3(10.0, 10.5, 8.5), 3);
+        assert_eq!(g.xp_orbs.len(), 3);
+        for _ in 0..60 {
+            g.tick(&Input::default());
+        }
+        assert_eq!(g.player.xp, 3, "orbs were not collected");
+        assert!(g.xp_orbs.is_empty(), "collected orbs were left in the world");
+    }
+
+    #[test]
+    fn experience_levels_grow_two_points_at_a_time() {
+        let mut g = Game::new(1);
+        assert_eq!(g.xp_progress(), (0, 0, 7));
+        g.player.xp = 7;
+        assert_eq!(g.xp_progress(), (1, 0, 9));
+        g.player.xp = 20;
+        assert_eq!(g.xp_progress(), (2, 4, 11));
+        assert_eq!(g.xp_level(), 2);
     }
 
     #[test]
