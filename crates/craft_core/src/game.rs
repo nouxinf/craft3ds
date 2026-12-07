@@ -259,6 +259,9 @@ pub struct Game {
     pub boats: Vec<Boat>,
     /// Arrows in flight.
     pub arrows: Vec<Arrow>,
+    /// Seconds a bow has been drawn, 0..1, and whether the string is held.
+    pub bow_draw: f32,
+    pub bow_drawing: bool,
     /// Index into `boats` while the player is riding one.
     pub riding_boat: Option<usize>,
     /// Lit TNT and the seconds left on its fuse.
@@ -322,6 +325,8 @@ impl Game {
             riding: None,
             boats: Vec::new(),
             arrows: Vec::new(),
+            bow_draw: 0.0,
+            bow_drawing: false,
             riding_boat: None,
             tnt_fuses: HashMap::new(),
             open_ui: None,
@@ -625,22 +630,42 @@ impl Game {
         }
         let use_pressed = input.use_item && !self.use_was_down;
         self.use_was_down = input.use_item;
-        if input.use_item && !self.player.dead && self.use_cooldown <= 0.0 {
-            // Creative building is a stream: after a block actually lands, the
-            // next one only waits a frame, so holding place lays a run of blocks
-            // instead of one every quarter second. Everything else (eating, a
-            // target that refuses a block, survival) keeps the slower pace.
-            let placed = self.use_held_edge(use_pressed);
-            // Boarding (or leaving) a vehicle must not repeat on the next frame
-            // of the same held use press: the creative build delay is short
-            // enough that a held button would mount and immediately step off.
-            self.use_cooldown = if self.riding_boat.is_some() || self.riding.is_some() {
-                0.25
-            } else if placed && self.player.mode == GameMode::Creative {
-                0.025
-            } else {
-                0.25
-            };
+        // A bow is the one use action that reads how long the button is held:
+        // it draws while held and fires a stronger arrow on release.
+        let holding_bow =
+            self.inventory.held().item == items::BOW && input.use_item && !self.player.dead;
+        if holding_bow {
+            self.bow_drawing = true;
+            self.bow_draw = (self.bow_draw + dt).min(1.0);
+            self.use_cooldown = 0.0;
+        } else {
+            if self.bow_drawing {
+                let charge = self.bow_draw;
+                self.bow_drawing = false;
+                self.bow_draw = 0.0;
+                if !self.player.dead && charge > 0.0 {
+                    self.fire_bow(charge);
+                }
+            }
+            if input.use_item && !self.player.dead && self.use_cooldown <= 0.0 {
+                // Creative building is a stream: after a block actually lands,
+                // the next one only waits a frame, so holding place lays a run
+                // of blocks instead of one every quarter second. Everything else
+                // (eating, a target that refuses a block, survival) keeps the
+                // slower pace.
+                let placed = self.use_held_edge(use_pressed);
+                // Boarding (or leaving) a vehicle must not repeat on the next
+                // frame of the same held use press: the creative build delay is
+                // short enough that a held button would mount and immediately
+                // step off.
+                self.use_cooldown = if self.riding_boat.is_some() || self.riding.is_some() {
+                    0.25
+                } else if placed && self.player.mode == GameMode::Creative {
+                    0.025
+                } else {
+                    0.25
+                };
+            }
         }
 
         // Entities.
@@ -1312,27 +1337,32 @@ impl Game {
         true
     }
 
-    fn shoot_arrow(&mut self) -> bool {
-        let Some(slot) = self
-            .inventory
-            .slots
-            .iter_mut()
-            .find(|s| s.item == items::ARROW && s.count > 0)
-        else {
-            self.message("No arrows");
-            self.stats.use_fail += 1;
-            return false;
-        };
-        slot.count -= 1;
-        if slot.count == 0 {
-            *slot = Stack::EMPTY;
+    /// Release a drawn bow. Charge 0..1 scales both arrow speed and damage; a
+    /// tap still looses a weak arrow. Creative does not spend arrows.
+    fn fire_bow(&mut self, charge: f32) -> bool {
+        if self.player.mode != GameMode::Creative {
+            let Some(slot) = self
+                .inventory
+                .slots
+                .iter_mut()
+                .find(|s| s.item == items::ARROW && s.count > 0)
+            else {
+                self.message("No arrows");
+                self.stats.use_fail += 1;
+                return false;
+            };
+            slot.count -= 1;
+            if slot.count == 0 {
+                *slot = Stack::EMPTY;
+            }
         }
+        let charge = charge.clamp(0.15, 1.0);
         let dir = self.player.look_dir();
         self.arrows.push(Arrow {
             pos: self.player.eye().add(dir.mul(0.6)),
-            vel: dir.mul(24.0),
+            vel: dir.mul(10.0 + 30.0 * charge),
             life: 5.0,
-            damage: 5.0,
+            damage: 1.0 + 5.0 * charge,
         });
         self.message("Arrow shot");
         self.dirty_save = true;
@@ -2855,9 +2885,6 @@ impl Game {
         ) {
             return self.use_bucket(held.item);
         }
-        if held.item == items::BOW {
-            return self.shoot_arrow();
-        }
         // Armor equips straight from the hotbar, swapping what was worn back
         // into the selected slot.
         if let Some(ItemKind::Armor { slot, .. }) = items::item_def(held.item).map(|d| d.kind) {
@@ -4259,10 +4286,18 @@ mod tests {
     #[test]
     fn bow_consumes_an_arrow_and_spawns_a_projectile() {
         let mut g = Game::new(51);
+        g.player.mode = GameMode::Survival;
         g.inventory.slots[0] = Stack::new(items::BOW, 1);
         g.inventory.slots[1] = Stack::new(items::ARROW, 3);
         g.inventory.selected = 0;
-        assert!(g.use_held());
+        let draw = Input {
+            use_item: true,
+            ..Input::default()
+        };
+        for _ in 0..20 {
+            g.tick(&draw);
+        }
+        g.tick(&Input::default());
         assert_eq!(g.arrows.len(), 1);
         assert_eq!(g.inventory.slots[1].count, 2);
         assert!(g.arrows[0].vel.len() > 10.0);
@@ -5133,6 +5168,68 @@ mod tests {
             15,
             "the detector did not power the wire"
         );
+    }
+
+    #[test]
+    fn a_bow_fires_stronger_the_longer_it_is_drawn() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        g.player.mode = GameMode::Survival;
+        g.player.body.pos = v3(8.5, 10.0, 8.5);
+        g.player.yaw = 0.0;
+        g.player.pitch = 0.0;
+        g.inventory.slots[0] = Stack::new(items::BOW, 1);
+        g.inventory.slots[1] = Stack::new(items::ARROW, 8);
+        g.inventory.selected = 0;
+        let draw = Input {
+            use_item: true,
+            ..Input::default()
+        };
+        for _ in 0..20 {
+            g.tick(&draw);
+        }
+        assert!(g.arrows.is_empty(), "the bow fired while still drawn");
+        g.tick(&Input::default());
+        assert_eq!(g.arrows.len(), 1, "releasing the bow fired nothing");
+        let charged = g.arrows[0].vel.len();
+        assert!(charged > 30.0, "a full draw was slow: {charged}");
+        assert!(g.arrows[0].damage > 5.0);
+        assert_eq!(g.inventory.count_of(items::ARROW), 7);
+
+        // A tap still looses an arrow, but a weak one.
+        g.tick(&draw);
+        g.tick(&Input::default());
+        assert_eq!(g.arrows.len(), 2);
+        assert!(
+            g.arrows[1].vel.len() < charged,
+            "a tap was as strong as a full draw"
+        );
+    }
+
+    #[test]
+    fn a_survival_bow_needs_arrows_but_a_creative_one_does_not() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        g.player.mode = GameMode::Survival;
+        g.player.body.pos = v3(8.5, 10.0, 8.5);
+        g.inventory.slots[0] = Stack::new(items::BOW, 1);
+        g.inventory.selected = 0;
+        let draw = Input {
+            use_item: true,
+            ..Input::default()
+        };
+        for _ in 0..5 {
+            g.tick(&draw);
+        }
+        g.tick(&Input::default());
+        assert!(g.arrows.is_empty(), "a bow without arrows fired");
+
+        g.player.mode = GameMode::Creative;
+        for _ in 0..5 {
+            g.tick(&draw);
+        }
+        g.tick(&Input::default());
+        assert_eq!(g.arrows.len(), 1, "a creative bow still demanded arrows");
     }
 
     #[test]

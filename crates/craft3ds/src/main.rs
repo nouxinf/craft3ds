@@ -2271,6 +2271,17 @@ impl App {
         let cy = gfx::TOP_H as f32 * 0.5;
         p.solid(cx - 6.0, cy - 0.5, 12.0, 1.0, [255, 255, 255, 190]);
         p.solid(cx - 0.5, cy - 6.0, 1.0, 12.0, [255, 255, 255, 190]);
+        // Bow draw indicator: a bar that fills while the string is pulled.
+        if self.game.bow_drawing {
+            p.solid(cx - 30.0, cy + 14.0, 60.0, 3.0, PANEL);
+            p.solid(
+                cx - 30.0,
+                cy + 14.0,
+                60.0 * self.game.bow_draw,
+                3.0,
+                YELLOW,
+            );
+        }
 
         // Hotbar.
         let slot = 22.0;
