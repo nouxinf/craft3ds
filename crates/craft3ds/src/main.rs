@@ -86,6 +86,18 @@ enum ScriptCmd {
     ReloadLog { frame: u32 },
     Check { frame: u32, x: i32, y: i32, z: i32 },
     FurnaceState { frame: u32, x: i32, y: i32, z: i32 },
+    /// Fill a dispenser's first slot for a redstone test.
+    DispenserFill {
+        frame: u32,
+        x: i32,
+        y: i32,
+        z: i32,
+        item: u16,
+        count: u8,
+    },
+    /// Dump experience, orbs, paintings and dispenser contents, so a scripted
+    /// run can prove what the screen is showing.
+    ContentDiag { frame: u32 },
     /// Dump boats and the riding flag, so a scripted run can prove a mount and
     /// track the hull across the water instead of inferring it from a picture.
     VehicleDiag { frame: u32 },
@@ -197,6 +209,15 @@ fn load_script() -> Vec<ScriptCmd> {
                 y: y as i32,
                 z: it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             }),
+            ("dfill", Some(f), Some(x), Some(y)) => out.push(ScriptCmd::DispenserFill {
+                frame: f as u32,
+                x: x as i32,
+                y: y as i32,
+                z: it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+                item: it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+                count: it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            }),
+            ("cdiag", Some(f), _, _) => out.push(ScriptCmd::ContentDiag { frame: f as u32 }),
             ("verify", Some(f), Some(x), Some(z)) => out.push(ScriptCmd::Verify {
                 frame: f as u32,
                 cx: x as i32,
@@ -894,6 +915,59 @@ impl App {
                 ScriptCmd::Check { frame, x, y, z } if frame == self.frames => {
                     let id = self.game.world.get_block(x, y, z);
                     self.proof_append(&format!("check {x} {y} {z} {id}\n"));
+                }
+                ScriptCmd::DispenserFill {
+                    frame,
+                    x,
+                    y,
+                    z,
+                    item,
+                    count,
+                } if frame == self.frames => {
+                    self.game.fill_dispenser(x, y, z, item, count);
+                    self.proof_append(&format!(
+                        "dfill {x} {y} {z} {item} {count}\n"
+                    ));
+                }
+                ScriptCmd::ContentDiag { frame } if frame == self.frames => {
+                    let (level, into, need) = self.game.xp_progress();
+                    let mut out = format!(
+                        "xp {} level {} into {} need {} orbs {} paintings {} arrows {}\n",
+                        self.game.player.xp,
+                        level,
+                        into,
+                        need,
+                        self.game.xp_orbs.len(),
+                        self.game.paintings.len(),
+                        self.game.arrows.len()
+                    );
+                    for (i, o) in self.game.xp_orbs.iter().enumerate() {
+                        out.push_str(&format!(
+                            "orb {i} {:.2} {:.2} {:.2} amount {}\n",
+                            o.pos.x, o.pos.y, o.pos.z, o.amount
+                        ));
+                    }
+                    for (i, p) in self.game.paintings.iter().enumerate() {
+                        out.push_str(&format!(
+                            "painting {i} {} {} {} dir {} w {} h {} variant {}\n",
+                            p.x, p.y, p.z, p.dir, p.w, p.h, p.variant
+                        ));
+                    }
+                    for ((x, y, z), slots) in &self.game.dispensers {
+                        if let Some(s) = slots.iter().find(|s| !s.is_empty()) {
+                            out.push_str(&format!(
+                                "dispenser {x} {y} {z} item {} count {}\n",
+                                s.item, s.count
+                            ));
+                        }
+                    }
+                    for (i, a) in self.game.arrows.iter().enumerate() {
+                        out.push_str(&format!(
+                            "arrow {i} {:.2} {:.2} {:.2} vel {:.1}\n",
+                            a.pos.x, a.pos.y, a.pos.z, a.vel.len()
+                        ));
+                    }
+                    self.proof_append(&out);
                 }
                 ScriptCmd::FurnaceState { frame, x, y, z } if frame == self.frames => {
                     if let Some(f) = self.game.furnaces.get(&(x, y, z)) {

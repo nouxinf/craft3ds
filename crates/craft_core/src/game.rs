@@ -2891,6 +2891,17 @@ impl Game {
     }
 
     /// Creative palette: put a full stack of `item` in the selected hotbar slot.
+    /// Test harness hook: put one stack in a dispenser barrel without opening
+    /// the container UI, so a scripted run can prove the redstone trigger.
+    pub fn fill_dispenser(&mut self, x: i32, y: i32, z: i32, item: u16, count: u8) {
+        let slots = self
+            .dispensers
+            .entry((x, y, z))
+            .or_insert_with(|| Box::new([Stack::EMPTY; DISPENSER_SLOTS]));
+        slots[0] = Stack::new(item, count);
+        self.dirty_save = true;
+    }
+
     pub fn creative_give(&mut self, item: u16, count: u8) {
         if item == b::AIR {
             return;
@@ -3489,7 +3500,9 @@ impl Game {
             }
             let to = target.sub(o.pos);
             let d = to.len();
-            if d < 2.6 {
+            // Beta orbs fly to a player from several blocks away; 2.6 left a
+            // kill's drops stranded whenever the mob died at arm's length.
+            if d < 8.0 {
                 if d < 0.75 {
                     gained += o.amount as u32;
                     return false;
@@ -5671,6 +5684,19 @@ mod tests {
         }
         assert_eq!(g.player.xp, 3, "orbs were not collected");
         assert!(g.xp_orbs.is_empty(), "collected orbs were left in the world");
+    }
+
+    #[test]
+    fn distant_experience_orbs_still_fly_to_the_player() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        g.player.body.pos = v3(8.5, 10.0, 8.5);
+        g.spawn_xp_orbs(v3(14.0, 10.5, 8.5), 3);
+        for _ in 0..80 {
+            g.tick(&Input::default());
+        }
+        assert_eq!(g.player.xp, 3, "orbs five blocks away were not collected");
+        assert!(g.xp_orbs.is_empty());
     }
 
     #[test]
