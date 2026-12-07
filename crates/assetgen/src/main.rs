@@ -382,6 +382,7 @@ fn palette_for(name: &str) -> Palette {
         "crafting_table_top" | "crafting_table_side" | "crafting_table_front" => p(140, 105, 70),
         "furnace_top" | "furnace_side" | "furnace_front" | "furnace_front_lit" => p(120, 120, 120),
         "chest_top" | "chest_side" | "chest_front" => p(150, 110, 60),
+        "dispenser_front" | "dispenser_side" | "dispenser_top" => p(122, 122, 122),
         "planks_oak" => p(160, 128, 78),
         "planks_spruce" => p(110, 85, 55),
         "planks_birch" => p(205, 190, 140),
@@ -538,6 +539,30 @@ fn generate_tile(name: &str) -> Vec<u16> {
                     };
                     px[y * TILE_PX + x] = c;
                 }
+            }
+        }
+        return px;
+    }
+    if name.starts_with("dispenser") {
+        // A cobblestone shell with a dark muzzle on the front face, so which
+        // way a dispenser points is readable from across a room.
+        let stone = (126u8, 126u8, 126u8);
+        let dark = (92u8, 92u8, 96u8);
+        let hole = (35u8, 35u8, 38u8);
+        for y in 0..TILE_PX {
+            for x in 0..TILE_PX {
+                let mut c = shade(stone, (hash(x, y, seed) % 5) as f32 - 2.0);
+                if x == 0 || y == 0 || x == 15 || y == 15 {
+                    c = dark;
+                }
+                if name == "dispenser_front" {
+                    let dx = x as i32 - 8;
+                    let dy = y as i32 - 8;
+                    if dx * dx + dy * dy <= 10 {
+                        c = hole;
+                    }
+                }
+                px[y * TILE_PX + x] = rgba4444(c.0, c.1, c.2, 255);
             }
         }
         return px;

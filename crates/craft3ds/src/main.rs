@@ -387,6 +387,8 @@ enum Screen {
     Creative,
     Chest,
     Furnace,
+    /// Nine-slot dispenser barrel.
+    Dispenser,
     /// Text entry for a placed sign.
     Sign,
     Pause,
@@ -676,7 +678,7 @@ impl App {
             match self.screen {
                 Screen::Play => self.open_inventory(),
                 Screen::Creative | Screen::Craft => self.screen = Screen::Play,
-                Screen::Chest | Screen::Furnace => self.close_container(),
+                Screen::Chest | Screen::Furnace | Screen::Dispenser => self.close_container(),
                 Screen::Sign => self.finish_sign(),
                 Screen::Pause => {}
             }
@@ -817,7 +819,10 @@ impl App {
             // Keep furnaces and fuses alive behind a container or crafting
             // screen; the player and mobs stay paused with the UI. The pause
             // menu itself still freezes everything.
-            if matches!(self.screen, Screen::Chest | Screen::Furnace | Screen::Craft) {
+            if matches!(
+                self.screen,
+                Screen::Chest | Screen::Furnace | Screen::Dispenser | Screen::Craft
+            ) {
                 self.game.tick_background(dt);
             }
         }
@@ -838,6 +843,7 @@ impl App {
                         self.screen = match c.kind {
                             ContainerKind::Chest => Screen::Chest,
                             ContainerKind::Furnace => Screen::Furnace,
+                            ContainerKind::Dispenser => Screen::Dispenser,
                         };
                     }
                     OpenUi::Sign { x, y, z } => {
@@ -1190,6 +1196,7 @@ impl App {
             Screen::Creative => "palette",
             Screen::Chest => "chest",
             Screen::Furnace => "furnace",
+            Screen::Dispenser => "dispenser",
             Screen::Sign => "sign",
             Screen::Pause => "pause",
         };
@@ -2011,6 +2018,7 @@ impl App {
             Screen::Creative => self.build_bottom_creative(&mut bottom),
             Screen::Chest => self.build_bottom_chest(&mut bottom),
             Screen::Furnace => self.build_bottom_furnace(&mut bottom),
+            Screen::Dispenser => self.build_bottom_dispenser(&mut bottom),
             Screen::Sign => self.build_bottom_sign(&mut bottom),
             Screen::Pause => self.build_bottom_pause(&mut bottom),
         }
@@ -2182,6 +2190,18 @@ impl App {
                 [p.x - 0.04, p.y - 0.04, p.z - 0.04],
                 [p.x + 0.04, p.y + 0.04, p.z + 0.04],
                 [60, 45, 25, 255],
+            );
+        }
+        // Items lying in the world: a small bobbing cube. Dispensers eject
+        // these, so a fired stack has to be visible before it is collected.
+        for drop in &self.game.drops {
+            let p = drop.pos;
+            let bob = (gfx::ticks() as f32 * 0.0000001).sin() * 0.03;
+            push_box_verts(
+                &mut verts,
+                [p.x - 0.12, p.y - 0.12 + bob, p.z - 0.12],
+                [p.x + 0.12, p.y + 0.12 + bob, p.z + 0.12],
+                [225, 200, 130, 255],
             );
         }
         // Boats: a low wooden hull with a lighter rim.
@@ -2706,6 +2726,54 @@ impl App {
         );
     }
 
+    fn build_bottom_dispenser(&self, p: &mut ui::Painter) {
+        let w = gfx::BOTTOM_W as f32;
+        p.solid(0.0, 0.0, w, 18.0, PANEL);
+        p.text("DISPENSER", 6.0, 5.0, 1.0, WHITE);
+        p.solid(w - 50.0, 2.0, 46.0, 14.0, PANEL_LIGHT);
+        p.text("BACK", w - 42.0, 5.0, 1.0, WHITE);
+        let Some(c) = self.container else {
+            return;
+        };
+        let cell = 32.0;
+        let x0 = (w - cell * 9.0) * 0.5;
+        for i in 0..self.game.container_slots(c) {
+            let x = x0 + (i % 9) as f32 * cell;
+            let y = 22.0 + (i / 9) as f32 * cell;
+            p.solid(x, y, 30.0, 30.0, PANEL);
+            p.frame_rect(x, y, 30.0, 30.0, 1.0, [85, 85, 100, 200]);
+            let s = self.game.container_slot(c, i);
+            if !s.is_empty() {
+                p.icon(s.item, x + 3.0, y + 3.0, 24.0, WHITE);
+                if s.count > 1 {
+                    p.text(&format!("{}", s.count), x + 17.0, y + 20.0, 1.0, WHITE);
+                }
+            }
+        }
+        let hy = 136.0;
+        for i in 0..9 {
+            let x = x0 + i as f32 * cell;
+            p.solid(x, hy, 30.0, 30.0, PANEL_LIGHT);
+            if i == self.game.inventory.selected {
+                p.frame_rect(x, hy, 30.0, 30.0, 1.0, WHITE);
+            }
+            let s = self.game.inventory.slots[i];
+            if !s.is_empty() {
+                p.icon(s.item, x + 3.0, hy + 3.0, 24.0, WHITE);
+                if s.count > 1 {
+                    p.text(&format!("{}", s.count), x + 17.0, hy + 20.0, 1.0, WHITE);
+                }
+            }
+        }
+        p.text(
+            "TAP A SLOT TO TAKE / HOTBAR TO LOAD",
+            8.0,
+            gfx::BOTTOM_H as f32 - 10.0,
+            1.0,
+            [165, 165, 185, 255],
+        );
+    }
+
     fn build_bottom_furnace(&self, p: &mut ui::Painter) {
         let w = gfx::BOTTOM_W as f32;
         p.solid(0.0, 0.0, w, 18.0, PANEL);
@@ -3045,6 +3113,29 @@ impl App {
                             }
                         }
                     }
+                }
+            }
+            Screen::Dispenser => {
+                if x >= w - 52.0 && y <= 18.0 {
+                    self.close_container();
+                    return;
+                }
+                let Some(c) = self.container else {
+                    return;
+                };
+                let cell = 32.0;
+                let x0 = (w - cell * 9.0) * 0.5;
+                for i in 0..self.game.container_slots(c) {
+                    let bx = x0 + (i % 9) as f32 * cell;
+                    let by = 22.0 + (i / 9) as f32 * cell;
+                    if x >= bx && x <= bx + 30.0 && y >= by && y <= by + 30.0 {
+                        self.game.container_take(c, i);
+                        return;
+                    }
+                }
+                if let Some(i) = hotbar_slot_at(x, y, 136.0) {
+                    self.game.inventory.selected = i;
+                    self.game.container_put_held(c);
                 }
             }
             Screen::Furnace => {

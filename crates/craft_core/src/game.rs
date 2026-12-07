@@ -31,6 +31,8 @@ const NEIGHBOURS6: [(i32, i32, i32); 6] = [
 ];
 
 pub const CHEST_SLOTS: usize = 27;
+/// Dispensers hold one row, like Beta 1.8's nine-slot barrel.
+pub const DISPENSER_SLOTS: usize = 9;
 /// Seconds one item takes to smelt, matching Beta 1.8's ten-second cook.
 const SMELT_SECONDS: f32 = 10.0;
 
@@ -63,6 +65,7 @@ impl Furnace {
 pub enum ContainerKind {
     Chest,
     Furnace,
+    Dispenser,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -164,6 +167,16 @@ pub struct Arrow {
     pub pos: Vec3,
     pub vel: Vec3,
     pub life: f32,
+    pub damage: f32,
+}
+
+/// An item thrown out by a dispenser (or any future dropper). It falls, rests
+/// on the first solid block and is collected when the player walks over it.
+pub struct ItemDrop {
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub stack: Stack,
+    pub life: f32,
 }
 
 pub struct Game {
@@ -223,6 +236,9 @@ pub struct Game {
     /// Chest contents keyed by block position. A chest gets an entry when it is
     /// first opened, so a placed-and-never-touched chest costs nothing.
     pub chests: HashMap<(i32, i32, i32), Box<[Stack; CHEST_SLOTS]>>,
+    pub dispensers: HashMap<(i32, i32, i32), Box<[Stack; DISPENSER_SLOTS]>>,
+    /// Items ejected by dispensers and lying in the world.
+    pub drops: Vec<ItemDrop>,
     pub furnaces: HashMap<(i32, i32, i32), Furnace>,
     /// Player-written sign text, keyed by the block position.
     pub signs: HashMap<(i32, i32, i32), String>,
@@ -291,6 +307,8 @@ impl Game {
             fluid_queued: HashSet::new(),
             fluid_changes: Vec::new(),
             chests: HashMap::new(),
+            dispensers: HashMap::new(),
+            drops: Vec::new(),
             furnaces: HashMap::new(),
             signs: HashMap::new(),
             plates_on: HashSet::new(),
@@ -673,6 +691,7 @@ impl Game {
         self.tick_tnt(dt);
 
         self.tick_arrows(dt);
+        self.tick_drops(dt);
         self.tick_portal(dt);
         // Messages fade.
         for m in self.messages.iter_mut() {
@@ -989,6 +1008,7 @@ impl Game {
                     | b::WOOD_BUTTON
                     | b::PISTON
                     | b::STICKY_PISTON
+                    | b::DISPENSER
             )
         };
         if is_part(self.world.get_block(x, y, z)) {
@@ -1021,6 +1041,80 @@ impl Game {
                 self.set_piston_powered(px, py, pz, id, state, false);
             }
         }
+    }
+
+    /// Dispensers are consumers like pistons: a rising power edge fires one
+    /// item, and a held signal does not empty the barrel.
+    fn update_dispensers_around(&mut self, x: i32, y: i32, z: i32) {
+        let mut candidates = vec![(x, y, z)];
+        for d in NEIGHBOURS6 {
+            candidates.push((x + d.0, y + d.1, z + d.2));
+        }
+        for (dx, dy, dz) in candidates {
+            if self.world.get_block(dx, dy, dz) != b::DISPENSER {
+                continue;
+            }
+            let powered = self.piston_powered_at(dx, dy, dz);
+            let state = self.world.get_state(dx, dy, dz);
+            let was = state & blocks::LEVER_ON != 0;
+            let want = if powered {
+                state | blocks::LEVER_ON
+            } else {
+                state & !blocks::LEVER_ON
+            };
+            if powered && !was {
+                if self.world.set_block_state(dx, dy, dz, b::DISPENSER, want) {
+                    self.dirty_save = true;
+                    self.dispense(dx, dy, dz, state);
+                }
+            } else if !powered && was && self.world.set_block_state(dx, dy, dz, b::DISPENSER, want) {
+                self.dirty_save = true;
+            }
+        }
+    }
+
+    fn dispense(&mut self, x: i32, y: i32, z: i32, state: u8) {
+        if !self.dispensers.contains_key(&(x, y, z)) {
+            self.dispensers
+                .insert((x, y, z), Box::new([Stack::EMPTY; DISPENSER_SLOTS]));
+        }
+        let taken = {
+            let slots = self.dispensers.get_mut(&(x, y, z)).unwrap();
+            let Some(index) = slots.iter().position(|s| !s.is_empty()) else {
+                return;
+            };
+            let mut stack = slots[index];
+            stack.count -= 1;
+            if stack.count == 0 {
+                slots[index] = Stack::EMPTY;
+            } else {
+                slots[index] = stack;
+            }
+            stack
+        };
+        let dir = (state & blocks::STATE_DIR_MASK) as usize;
+        let n = blocks::DIR_NORMALS[dir];
+        let front = v3(
+            x as f32 + 0.5 + n[0] as f32 * 0.7,
+            y as f32 + 0.5,
+            z as f32 + 0.5 + n[2] as f32 * 0.7,
+        );
+        if taken.item == items::ARROW {
+            self.arrows.push(Arrow {
+                pos: front,
+                vel: v3(n[0] as f32 * 22.0, 0.5, n[2] as f32 * 22.0),
+                life: 5.0,
+                damage: 4.0,
+            });
+        } else {
+            self.drops.push(ItemDrop {
+                pos: front,
+                vel: v3(n[0] as f32 * 4.0, 2.0, n[2] as f32 * 4.0),
+                stack: taken,
+                life: 120.0,
+            });
+        }
+        self.dirty_save = true;
     }
 
     fn piston_powered_at(&self, x: i32, y: i32, z: i32) -> bool {
@@ -1161,6 +1255,7 @@ impl Game {
             pos: self.player.eye().add(dir.mul(0.6)),
             vel: dir.mul(24.0),
             life: 5.0,
+            damage: 5.0,
         });
         self.message("Arrow shot");
         self.dirty_save = true;
@@ -1173,12 +1268,12 @@ impl Game {
         }
         let mut i = 0;
         while i < self.arrows.len() {
-            let (pos, life) = {
+            let (pos, life, damage) = {
                 let a = &mut self.arrows[i];
                 a.vel.y -= 12.0 * dt;
                 a.pos = a.pos.add(a.vel.mul(dt));
                 a.life -= dt;
-                (a.pos, a.life)
+                (a.pos, a.life, a.damage)
             };
             let mut remove = life <= 0.0;
             if blocks::def(self.world.get_block(floor_i(pos.x), floor_i(pos.y), floor_i(pos.z))).solid {
@@ -1187,7 +1282,7 @@ impl Game {
             if !remove {
                 for e in self.entities.iter_mut().filter(|e| e.alive) {
                     if e.body.pos.sub(pos).len() < 0.6 {
-                        e.damage(5.0);
+                        e.damage(damage);
                         remove = true;
                         break;
                     }
@@ -1198,6 +1293,54 @@ impl Game {
             } else {
                 i += 1;
             }
+        }
+    }
+
+    /// Ejected items fall, settle on the ground and are collected by walking
+    /// over them. Dispensers used to delete anything that was not an arrow.
+    fn tick_drops(&mut self, dt: f32) {
+        if self.drops.is_empty() {
+            return;
+        }
+        for d in self.drops.iter_mut() {
+            d.life -= dt;
+            d.vel.y -= 18.0 * dt;
+            let step = d.vel.mul(dt);
+            let nx = d.pos.x + step.x;
+            let nz = d.pos.z + step.z;
+            if !blocks::def(self.world.get_block(floor_i(nx), floor_i(d.pos.y + 0.1), floor_i(nz))).solid {
+                d.pos.x = nx;
+                d.pos.z = nz;
+            } else {
+                d.vel.x = 0.0;
+                d.vel.z = 0.0;
+            }
+            let ny = d.pos.y + step.y;
+            if blocks::def(self.world.get_block(floor_i(d.pos.x), floor_i(ny), floor_i(d.pos.z))).solid {
+                d.vel.x *= 0.6;
+                d.vel.z *= 0.6;
+                d.vel.y = 0.0;
+            } else {
+                d.pos.y = ny;
+            }
+        }
+        let chest = self.player.body.pos.add(v3(0.0, 0.8, 0.0));
+        let mut i = 0;
+        while i < self.drops.len() {
+            let near = self.drops[i].pos.sub(chest).len() < 1.6;
+            if near {
+                let left = self.inventory.add(self.drops[i].stack);
+                if left == 0 {
+                    self.drops.swap_remove(i);
+                    continue;
+                }
+                self.drops[i].stack.count = left;
+            }
+            if self.drops[i].life <= 0.0 {
+                self.drops.swap_remove(i);
+                continue;
+            }
+            i += 1;
         }
     }
 
@@ -1402,6 +1545,7 @@ impl Game {
         }
         if cells.is_empty() {
             self.update_pistons_around(x, y, z);
+            self.update_dispensers_around(x, y, z);
             return;
         }
 
@@ -1491,6 +1635,7 @@ impl Game {
         }
 
         self.update_pistons_around(x, y, z);
+        self.update_dispensers_around(x, y, z);
         for &p in &cells {
             let id = self.world.get_block(p.0, p.1, p.2);
             let state = self.world.get_state(p.0, p.1, p.2);
@@ -1691,6 +1836,11 @@ impl Game {
             ContainerKind::Furnace => {
                 self.furnaces.entry((c.x, c.y, c.z)).or_default();
             }
+            ContainerKind::Dispenser => {
+                self.dispensers
+                    .entry((c.x, c.y, c.z))
+                    .or_insert_with(|| Box::new([Stack::EMPTY; DISPENSER_SLOTS]));
+            }
         }
         self.open_ui = Some(OpenUi::Container(c));
     }
@@ -1699,6 +1849,7 @@ impl Game {
         match c.kind {
             ContainerKind::Chest => "CHEST",
             ContainerKind::Furnace => "FURNACE",
+            ContainerKind::Dispenser => "DISPENSER",
         }
     }
 
@@ -1708,6 +1859,7 @@ impl Game {
         match c.kind {
             ContainerKind::Chest => CHEST_SLOTS,
             ContainerKind::Furnace => 3,
+            ContainerKind::Dispenser => DISPENSER_SLOTS,
         }
     }
 
@@ -1729,6 +1881,11 @@ impl Game {
                     _ => Stack::EMPTY,
                 }
             }
+            ContainerKind::Dispenser => self
+                .dispensers
+                .get(&(c.x, c.y, c.z))
+                .and_then(|s| s.get(index).copied())
+                .unwrap_or(Stack::EMPTY),
         }
     }
 
@@ -1754,6 +1911,12 @@ impl Game {
                 };
                 std::mem::replace(slot, Stack::EMPTY)
             }
+            ContainerKind::Dispenser => self
+                .dispensers
+                .get_mut(&(c.x, c.y, c.z))
+                .and_then(|s| s.get_mut(index))
+                .map(|s| std::mem::replace(s, Stack::EMPTY))
+                .unwrap_or(Stack::EMPTY),
         };
         if stack.is_empty() {
             return false;
@@ -1775,6 +1938,13 @@ impl Game {
                             0 => f.input = stack,
                             1 => f.fuel = stack,
                             _ => f.output = stack,
+                        }
+                    }
+                }
+                ContainerKind::Dispenser => {
+                    if let Some(slots) = self.dispensers.get_mut(&(c.x, c.y, c.z)) {
+                        if let Some(slot) = slots.get_mut(index) {
+                            *slot = stack;
                         }
                     }
                 }
@@ -1842,6 +2012,34 @@ impl Game {
                     false
                 }
             }
+            ContainerKind::Dispenser => {
+                let Some(slots) = self.dispensers.get_mut(&(c.x, c.y, c.z)) else {
+                    return false;
+                };
+                let mut moved = false;
+                for slot in slots.iter_mut() {
+                    if slot.item == held.item && slot.room() > 0 {
+                        let n = slot.room().min(held.count);
+                        slot.count += n;
+                        held.count -= n;
+                        moved |= n > 0;
+                    }
+                    if held.count == 0 {
+                        break;
+                    }
+                }
+                if held.count > 0 {
+                    for slot in slots.iter_mut() {
+                        if slot.is_empty() {
+                            *slot = held;
+                            held = Stack::EMPTY;
+                            moved = true;
+                            break;
+                        }
+                    }
+                }
+                moved
+            }
         };
         if moved {
             self.inventory.slots[self.inventory.selected] = held;
@@ -1868,6 +2066,11 @@ impl Game {
             b::FURNACE | b::FURNACE_LIT => {
                 if let Some(f) = self.furnaces.remove(&(x, y, z)) {
                     stacks.extend([f.input, f.fuel, f.output]);
+                }
+            }
+            b::DISPENSER => {
+                if let Some(slots) = self.dispensers.remove(&(x, y, z)) {
+                    stacks.extend(slots.iter().copied());
                 }
             }
             _ => {}
@@ -1919,6 +2122,15 @@ impl Game {
             b::FURNACE | b::FURNACE_LIT => {
                 self.open_container(ContainerRef {
                     kind: ContainerKind::Furnace,
+                    x: hit.x,
+                    y: hit.y,
+                    z: hit.z,
+                });
+                true
+            }
+            b::DISPENSER => {
+                self.open_container(ContainerRef {
+                    kind: ContainerKind::Dispenser,
                     x: hit.x,
                     y: hit.y,
                     z: hit.z,
@@ -2272,6 +2484,11 @@ impl Game {
         // than from the face that was clicked.
         if block == b::REPEATER {
             return blocks::make_state(yaw_dir, false, false);
+        }
+        // A dispenser faces the player who placed it, so its muzzle is the
+        // face you can see while building.
+        if block == b::DISPENSER {
+            return blocks::make_state((yaw_dir + 2) & 3, false, false);
         }
         let face_dir = match face {
             (1, 0, 0) => Some(0u8),
@@ -3247,7 +3464,7 @@ impl Game {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"C3DS");
-        out.push(5); // format version: adds chest/furnace contents, signs and armor
+        out.push(6); // format version: adds dispenser contents to the v5 layout
         out.extend_from_slice(&self.seed.to_le_bytes());
         out.extend_from_slice(&self.time_of_day.to_le_bytes());
         out.extend_from_slice(&self.stats.blocks_broken.to_le_bytes());
@@ -3328,6 +3545,20 @@ impl Game {
             out.extend_from_slice(&f.burn.to_le_bytes());
             out.extend_from_slice(&f.burn_max.to_le_bytes());
             out.extend_from_slice(&f.cook.to_le_bytes());
+        }
+        let dispensers: Vec<(&(i32, i32, i32), &Box<[Stack; DISPENSER_SLOTS]>)> = self
+            .dispensers
+            .iter()
+            .filter(|(_, s)| s.iter().any(|x| !x.is_empty()))
+            .collect();
+        out.extend_from_slice(&(dispensers.len() as u32).to_le_bytes());
+        for ((x, y, z), slots) in dispensers {
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&y.to_le_bytes());
+            out.extend_from_slice(&z.to_le_bytes());
+            for s in slots.iter() {
+                write_stack(&mut out, s);
+            }
         }
         let signs: Vec<(&(i32, i32, i32), &String)> = self.signs.iter().collect();
         out.extend_from_slice(&(signs.len() as u32).to_le_bytes());
@@ -3459,6 +3690,24 @@ impl Game {
                         cook,
                     },
                 );
+            }
+        }
+        if version >= 6 {
+            let n = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+            for _ in 0..n {
+                let x = i32::from_le_bytes(take(4)?.try_into().ok()?);
+                let y = i32::from_le_bytes(take(4)?.try_into().ok()?);
+                let z = i32::from_le_bytes(take(4)?.try_into().ok()?);
+                let mut slots = Box::new([Stack::EMPTY; DISPENSER_SLOTS]);
+                for slot in slots.iter_mut() {
+                    let b = take(5)?;
+                    *slot = Stack {
+                        item: u16::from_le_bytes([b[0], b[1]]),
+                        count: b[2],
+                        damage: u16::from_le_bytes([b[3], b[4]]),
+                    };
+                }
+                game.dispensers.insert((x, y, z), slots);
             }
         }
         if version >= 4 {
@@ -4527,5 +4776,81 @@ mod tests {
         input.sneak = true;
         g.tick(&input);
         assert!(g.riding_boat.is_none());
+    }
+
+    #[test]
+    fn a_dispenser_fires_on_the_rising_edge_only() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        let state = blocks::make_state(0, false, false);
+        g.world.set_block_state(7, 10, 8, b::DISPENSER, state);
+        let mut slots = Box::new([Stack::EMPTY; DISPENSER_SLOTS]);
+        slots[0] = Stack::new(items::ARROW, 2);
+        g.dispensers.insert((7, 10, 8), slots);
+        g.world
+            .set_block_state(6, 10, 8, b::LEVER, blocks::LEVER_ON);
+        g.update_redstone_at(6, 10, 8);
+        assert_eq!(g.arrows.len(), 1, "a powered dispenser did not fire");
+        assert_eq!(g.dispensers[&(7, 10, 8)][0].count, 1);
+        // The signal stays high: the barrel must not empty itself in one tick.
+        g.update_redstone_at(6, 10, 8);
+        assert_eq!(g.arrows.len(), 1, "a held signal kept firing");
+        // Cycling power fires exactly one more arrow.
+        g.world.set_block_state(6, 10, 8, b::LEVER, 0);
+        g.update_redstone_at(6, 10, 8);
+        g.world
+            .set_block_state(6, 10, 8, b::LEVER, blocks::LEVER_ON);
+        g.update_redstone_at(6, 10, 8);
+        assert_eq!(g.arrows.len(), 2);
+        assert!(g.dispensers[&(7, 10, 8)][0].is_empty());
+    }
+
+    #[test]
+    fn a_dispenser_ejects_items_that_can_be_picked_up() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        g.world.set_block_state(
+            7,
+            10,
+            8,
+            b::DISPENSER,
+            blocks::make_state(0, false, false),
+        );
+        let mut slots = Box::new([Stack::EMPTY; DISPENSER_SLOTS]);
+        slots[0] = Stack::new(b::STONE, 3);
+        g.dispensers.insert((7, 10, 8), slots);
+        g.world
+            .set_block_state(6, 10, 8, b::LEVER, blocks::LEVER_ON);
+        g.update_redstone_at(6, 10, 8);
+        assert_eq!(g.drops.len(), 1, "stone was not ejected");
+        g.player.body.pos = v3(8.2, 10.5, 8.5);
+        g.tick_drops(0.05);
+        assert!(
+            g.inventory.count_of(b::STONE) >= 1,
+            "an ejected item could not be collected"
+        );
+    }
+
+    #[test]
+    fn dispenser_contents_survive_a_save() {
+        let mut g = Game::new(1);
+        flat_ground(&mut g);
+        g.world.set_block_state(
+            7,
+            10,
+            8,
+            b::DISPENSER,
+            blocks::make_state(2, false, false),
+        );
+        let mut slots = Box::new([Stack::EMPTY; DISPENSER_SLOTS]);
+        slots[4] = Stack::new(items::ARROW, 12);
+        g.dispensers.insert((7, 10, 8), slots);
+        let loaded = Game::from_bytes(&g.to_bytes()).expect("save reloads");
+        assert_eq!(loaded.dispensers[&(7, 10, 8)][4].count, 12);
+        assert_eq!(
+            loaded.world.get_state(7, 10, 8) & blocks::STATE_DIR_MASK,
+            2,
+            "the dispenser lost its facing"
+        );
     }
 }

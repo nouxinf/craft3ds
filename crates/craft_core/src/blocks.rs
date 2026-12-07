@@ -160,6 +160,9 @@ tiles! {
     WATER => "water",
     LAVA => "lava",
     SNOW_GRASS_SIDE => "snow_grass_side",
+    DISPENSER_FRONT => "dispenser_front",
+    DISPENSER_SIDE => "dispenser_side",
+    DISPENSER_TOP => "dispenser_top",
 }
 
 /// Item icons live in the same atlas, after the block tiles.
@@ -861,6 +864,7 @@ blocks! {
     PAINTING_LARGE { name: "painting_large", tex: tex_all(tile::PAINTING_LARGE), shape: Shape::Painting, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 0.1, tool: Tool::None, drop: Drop::SelfBlock },
     NOTE_BLOCK { name: "note_block", tex: tex_all(tile::NOTE_BLOCK), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 0.8, tool: Tool::Axe, drop: Drop::SelfBlock },
     SIGN { name: "sign", tex: tex_all(tile::SIGN), shape: Shape::Sign, solid: true, opaque: false, light: 0, filter: 1, cutout: true, replaceable: false, liquid: false, hardness: 1.0, tool: Tool::Axe, drop: Drop::SelfBlock },
+    DISPENSER { name: "dispenser", tex: [tile::DISPENSER_SIDE, tile::DISPENSER_SIDE, tile::DISPENSER_TOP, tile::DISPENSER_TOP, tile::DISPENSER_FRONT, tile::DISPENSER_SIDE], shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 3.5, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
 }
 
 /// Slab blocks whose state bit 7 means they have been combined into a full
@@ -894,7 +898,19 @@ pub fn is_slab_block(id: u16) -> bool {
 /// Log states hold an axis, not a direction: 0 = Y, 1 = X, 2 = Z.
 pub fn texture(id: u16, state: u8, face: usize) -> u8 {
     let d = def(id);
-    if matches!(id, b::DOOR_WOOD | b::DOOR_IRON) {
+    if id == b::DISPENSER {
+        // The barrel faces the way it was placed; a dispenser that always spat
+        // out of its south face looked broken when built into a wall.
+        let dir = (state & STATE_DIR_MASK) as usize;
+        let front = [FACE_EAST, FACE_SOUTH, FACE_WEST, FACE_NORTH][dir];
+        return if face == front {
+            d.tex[FACE_SOUTH]
+        } else if face == FACE_UP || face == FACE_DOWN {
+            d.tex[face]
+        } else {
+            d.tex[FACE_EAST]
+        };
+    } else if matches!(id, b::DOOR_WOOD | b::DOOR_IRON) {
         // A two-block door shows its lower texture on the lower half and its
         // windowed upper texture on the top half, whichever cell is meshed.
         return if state & DOOR_UPPER != 0 {

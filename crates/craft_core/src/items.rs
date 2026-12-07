@@ -808,6 +808,7 @@ pub static SHAPED: &[ShapedRecipe] = &[
     ShapedRecipe { pattern: [[b::STONE, 0, 0], [0, 0, 0], [0, 0, 0]], w: 1, h: 1, result: Stack { item: b::STONE_BUTTON, count: 1, damage: 0 } },
     ShapedRecipe { pattern: [[b::PLANKS_OAK, 0, 0], [0, 0, 0], [0, 0, 0]], w: 1, h: 1, result: Stack { item: b::WOOD_BUTTON, count: 1, damage: 0 } },
     ShapedRecipe { pattern: [[b::PLANKS_OAK, b::PLANKS_OAK, b::PLANKS_OAK], [b::COBBLESTONE, IRON_INGOT, b::COBBLESTONE], [b::COBBLESTONE, REDSTONE, b::COBBLESTONE]], w: 3, h: 3, result: Stack { item: b::PISTON, count: 1, damage: 0 } },
+    ShapedRecipe { pattern: [[b::COBBLESTONE, b::COBBLESTONE, b::COBBLESTONE], [b::COBBLESTONE, BOW, b::COBBLESTONE], [b::COBBLESTONE, REDSTONE, b::COBBLESTONE]], w: 3, h: 3, result: Stack { item: b::DISPENSER, count: 1, damage: 0 } },
     ShapedRecipe { pattern: [[S, S, S], [S, b::WOOL_WHITE, S], [S, S, S]], w: 3, h: 3, result: Stack { item: b::PAINTING_SMALL, count: 1, damage: 0 } },
     // Bow
     ShapedRecipe { pattern: [[0, S, STRING], [S, 0, STRING], [0, S, STRING]], w: 3, h: 3, result: Stack { item: BOW, count: 1, damage: 0 } },
