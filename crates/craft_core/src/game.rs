@@ -1003,6 +1003,12 @@ impl Game {
         self.dirty_save = true;
     }
 
+    /// Relight after a scripted edit. Real block breaks go through the same
+    /// path; harness removals used to skip it and leave a stale dark column.
+    pub fn relight_block(&mut self, x: i32, y: i32, z: i32) {
+        self.relight_at(x, y, z);
+    }
+
     fn relight_at(&mut self, x: i32, y: i32, z: i32) {
         let pos = ChunkPos::from_block(x, z);
         let band = 1u32 << (y as usize / SECTION_H);

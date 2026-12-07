@@ -990,6 +990,11 @@ impl App {
                     state,
                 } if frame == self.frames => {
                     self.game.world.set_block_state(x, y, z, block, state);
+                    // Removing a support used to leave the old shadow behind,
+                    // which made a clean test platform look like missing ground.
+                    if block == 0 {
+                        self.game.relight_block(x, y, z);
+                    }
                     // A scripted edit is a player-like edit: let liquids beside
                     // it react, otherwise a source placed by the harness never
                     // starts flowing. Build-only stone edits would otherwise
