@@ -402,6 +402,8 @@ fn creative_item(tab: usize, index: usize) -> u16 {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
+    /// Title screen: continue the loaded world or start a new one.
+    Menu,
     Play,
     Craft,
     /// Block palette shown in place of crafting in creative mode.
@@ -434,6 +436,9 @@ struct App {
     touch_place: u32,
     /// Chunk revision whose sections are already queued in `pending`.
     screen: Screen,
+    /// New World asks for a second tap, so a stray touch cannot replace the
+    /// loaded world and let autosave overwrite its save.
+    menu_confirm: bool,
     radius: i32,
     craft_scroll: usize,
     craft_rows: Vec<ui::RecipeRow>,
@@ -547,6 +552,22 @@ impl App {
         let probe_mode = mode == "probe";
         let capture = std::fs::metadata(format!("{SAVE_DIR}/capture.txt")).is_ok();
         let walk = std::fs::metadata(format!("{SAVE_DIR}/walk.txt")).is_ok();
+        // Headless runs drive Play directly: a script or a capture marker is a
+        // test, and a title screen would eat its first taps. `menu.txt` forces
+        // the title back on for a screenshot of the menu itself.
+        let scripted = std::fs::metadata(format!("{SAVE_DIR}/script.txt")).is_ok()
+            || std::fs::metadata(format!("{SAVE_DIR}/seed.txt")).is_ok()
+            || capture
+            || walk
+            || creative_start;
+        let title = std::fs::metadata(format!("{SAVE_DIR}/menu.txt")).is_ok() || !scripted;
+        let start_screen = if title {
+            Screen::Menu
+        } else if creative_start {
+            Screen::Creative
+        } else {
+            Screen::Play
+        };
         let gfx = Gfx::new(test_mode);
         diag(&format!(
             "boot seed {} linear_kb {} {}",
@@ -562,11 +583,8 @@ impl App {
             drawn: HashSet::new(),
             touch_dig: 0,
             touch_place: 0,
-            screen: if creative_start {
-                Screen::Creative
-            } else {
-                Screen::Play
-            },
+            screen: start_screen,
+            menu_confirm: false,
             radius: 3,
             craft_scroll: 0,
             craft_rows: Vec::new(),
@@ -645,10 +663,11 @@ impl App {
         }
 
         if down.contains(KeyPad::START) {
-            self.screen = if self.screen == Screen::Pause {
-                Screen::Play
-            } else {
-                Screen::Pause
+            // START resumes, opens the pause menu, or starts the game from the
+            // title. On the title it must not drop into an empty pause menu.
+            self.screen = match self.screen {
+                Screen::Menu | Screen::Pause => Screen::Play,
+                _ => Screen::Pause,
             };
         }
         if down.contains(KeyPad::SELECT) {
@@ -701,7 +720,7 @@ impl App {
                 Screen::Creative | Screen::Craft => self.screen = Screen::Play,
                 Screen::Chest | Screen::Furnace | Screen::Dispenser => self.close_container(),
                 Screen::Sign => self.finish_sign(),
-                Screen::Pause => {}
+                Screen::Pause | Screen::Menu => {}
             }
         }
 
@@ -1050,7 +1069,7 @@ impl App {
         }
 
         self.tick_ms = gfx::ticks_to_us(gfx::ticks().saturating_sub(phase)) / 1000;
-        if !self.test_mode {
+        if !self.test_mode && self.screen != Screen::Menu {
             self.stream();
         }
         let draw_start = gfx::ticks();
@@ -1270,6 +1289,7 @@ impl App {
         let held = self.game.inventory.held();
         let p = self.game.player.body.pos;
         let screen = match self.screen {
+            Screen::Menu => "menu",
             Screen::Play => "play",
             Screen::Craft => "craft",
             Screen::Creative => "palette",
@@ -1909,6 +1929,10 @@ impl App {
             self.gfx.end_frame();
             return;
         }
+        if self.screen == Screen::Menu {
+            self.render_menu();
+            return;
+        }
         let eye = self.game.player.eye();
         let dir = self.game.player.look_dir();
         // A submerged eye is surrounded by water, so the frame clears to the
@@ -2092,6 +2116,7 @@ impl App {
         self.gfx.draw_on_bottom();
         let mut bottom = ui::Painter::new();
         match self.screen {
+            Screen::Menu => self.build_bottom_menu(&mut bottom),
             Screen::Play => self.build_bottom_play(&mut bottom),
             Screen::Craft => self.build_bottom_craft(&mut bottom),
             Screen::Creative => self.build_bottom_creative(&mut bottom),
@@ -2572,6 +2597,8 @@ impl App {
         let held = self.game.inventory.held();
         let held_text = if held.is_empty() {
             "EMPTY".to_string()
+        } else if self.game.player.blocking {
+            format!("BLOCKING {}", ui::label(held.item))
         } else {
             format!("{} {}", ui::label(held.item), held.count)
         };
@@ -3066,9 +3093,172 @@ impl App {
         self.screen = Screen::Play;
     }
 
+    /// Start a fresh world. Only the confirmed New World tap reaches here: an
+    /// accidental tap must not replace a world the player is still using.
+    fn new_world(&mut self) {
+        let seed = unsafe { (sys::osGetTime() as u64) ^ 0x5DEECE66D };
+        self.game = Game::new(seed);
+        self.game.player.mode = GameMode::Creative;
+        self.game.player.flying = true;
+        self.sections.clear();
+        self.pending.clear();
+        self.drawn.clear();
+        self.container = None;
+        self.sign_pos = None;
+        self.creative_tab = 0;
+        self.creative_scroll = 0;
+        self.autosave = 0.0;
+        self.game.message("New world");
+        self.screen = Screen::Play;
+    }
+
+    /// Title screen. The world pass is skipped: the title has its own layout,
+    /// and a chunk stream behind it would only slow the menu down.
+    fn render_menu(&mut self) {
+        if !self.gfx.begin_frame(0x2b4a78ff, 0x11131aff) {
+            return;
+        }
+        let mut top = ui::Painter::new();
+        self.build_menu_top(&mut top);
+        self.draw_painter_top(&top);
+        self.gfx.draw_on_bottom();
+        let mut bottom = ui::Painter::new();
+        self.build_bottom_menu(&mut bottom);
+        self.draw_painter_bottom(&bottom);
+        self.gfx.end_frame();
+    }
+
+    fn build_menu_top(&self, p: &mut ui::Painter) {
+        let w = gfx::TOP_W as f32;
+        let h = gfx::TOP_H as f32;
+        // Sun and a block horizon: the title reads as this game, not as a plain
+        // text page. The icons are the atlas art the world itself uses.
+        p.solid(w - 86.0, 20.0, 46.0, 46.0, [255, 236, 146, 255]);
+        p.solid(0.0, h - 62.0, w, 22.0, [96, 168, 68, 255]);
+        p.solid(0.0, h - 40.0, w, 40.0, [124, 88, 56, 255]);
+        for (i, id) in [
+            blocks::b::GRASS,
+            blocks::b::STONE,
+            blocks::b::PLANKS_OAK,
+            blocks::b::COBBLESTONE,
+        ]
+        .iter()
+        .enumerate()
+        {
+            p.icon(*id, 96.0 + i as f32 * 52.0, h - 92.0, 44.0, WHITE);
+        }
+        let title = "CRAFT3DS";
+        let scale = 2.5;
+        p.text_shadow(
+            title,
+            (w - p.text_width(title, scale)) * 0.5,
+            54.0,
+            scale,
+            WHITE,
+        );
+        let sub = "BETA 1.8  -  BUILD, MINE, EXPLORE";
+        p.text(
+            sub,
+            (w - p.text_width(sub, 1.0)) * 0.5,
+            90.0,
+            1.0,
+            [198, 212, 232, 255],
+        );
+        let mode = "CREATIVE SANDBOX";
+        p.text(
+            mode,
+            (w - p.text_width(mode, 1.0)) * 0.5,
+            106.0,
+            1.0,
+            YELLOW,
+        );
+    }
+
+    fn build_bottom_menu(&self, p: &mut ui::Painter) {
+        let w = gfx::BOTTOM_W as f32;
+        let h = gfx::BOTTOM_H as f32;
+        p.solid(0.0, 0.0, w, h, [20, 23, 32, 255]);
+        p.text("MAIN MENU", 12.0, 12.0, 1.0, [165, 165, 185, 255]);
+
+        let bw = w - 56.0;
+        let bx = 28.0;
+        p.solid(bx, 56.0, bw, 48.0, [86, 140, 82, 235]);
+        p.frame_rect(bx, 56.0, bw, 48.0, 2.0, WHITE);
+        let label = "CONTINUE";
+        p.text(
+            label,
+            bx + (bw - p.text_width(label, 1.5)) * 0.5,
+            72.0,
+            1.5,
+            WHITE,
+        );
+
+        let confirm = if self.menu_confirm {
+            [150, 70, 60, 235]
+        } else {
+            PANEL_LIGHT
+        };
+        p.solid(bx, 118.0, bw, 42.0, confirm);
+        p.frame_rect(bx, 118.0, bw, 42.0, 1.0, [120, 120, 140, 230]);
+        let label = if self.menu_confirm {
+            "TAP AGAIN TO CONFIRM"
+        } else {
+            "NEW WORLD"
+        };
+        p.text(
+            label,
+            bx + (bw - p.text_width(label, 1.0)) * 0.5,
+            132.0,
+            1.0,
+            WHITE,
+        );
+
+        p.text(
+            "CONTINUE RETURNS TO THE LOADED WORLD",
+            12.0,
+            182.0,
+            1.0,
+            [150, 150, 170, 255],
+        );
+        p.text(
+            &format!(
+                "SEED {}   {} MOBS",
+                self.game.seed as u32,
+                self.game.entities.len()
+            ),
+            12.0,
+            198.0,
+            1.0,
+            [150, 150, 170, 255],
+        );
+        p.text(
+            "START BUTTON ALSO CONTINUES",
+            12.0,
+            220.0,
+            1.0,
+            [120, 120, 140, 255],
+        );
+    }
+
     fn handle_touch(&mut self, x: f32, y: f32) {
         let w = gfx::BOTTOM_W as f32;
         match self.screen {
+            Screen::Menu => {
+                let bw = w - 56.0;
+                if x >= 28.0 && x <= 28.0 + bw {
+                    if y >= 56.0 && y <= 104.0 {
+                        self.menu_confirm = false;
+                        self.screen = Screen::Play;
+                    } else if y >= 118.0 && y <= 160.0 {
+                        if self.menu_confirm {
+                            self.menu_confirm = false;
+                            self.new_world();
+                        } else {
+                            self.menu_confirm = true;
+                        }
+                    }
+                }
+            }
             Screen::Play => {
                 if self.game.player.dead {
                     self.game.respawn();
@@ -3301,8 +3491,8 @@ impl App {
                             _ => {
                                 save_game(&self.game);
                                 self.game.dirty_save = false;
-                                self.screen = Screen::Play;
-                                self.game.message("Saved");
+                                self.menu_confirm = false;
+                                self.screen = Screen::Menu;
                             }
                         }
                         return;
