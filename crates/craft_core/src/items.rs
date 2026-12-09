@@ -475,6 +475,14 @@ pub fn icon_of(id: u16) -> u8 {
     }
 }
 
+/// Swords are the one tool that blocks when used, like Beta 1.8.
+pub fn is_sword(id: u16) -> bool {
+    matches!(
+        id,
+        SWORD_WOOD | SWORD_STONE | SWORD_IRON | SWORD_GOLD | SWORD_DIAMOND
+    )
+}
+
 pub fn max_stack(id: u16) -> u8 {
     if id < b::COUNT {
         if id == b::AIR {

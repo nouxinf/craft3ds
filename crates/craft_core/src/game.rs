@@ -640,6 +640,13 @@ impl Game {
         if input.sneak {
             self.player.sprinting = false;
         }
+        // Sword block: use held with a sword up guards instead of eating or
+        // placing. It halves damage (Player::damage) and slows the walk.
+        self.player.blocking = input.use_item
+            && !self.player.dead
+            && items::is_sword(self.inventory.held().item)
+            && self.riding_boat.is_none()
+            && self.riding.is_none();
 
         if !self.player.dead {
             if self.riding_boat.is_some() {
@@ -5799,5 +5806,20 @@ mod tests {
             2,
             "the dispenser lost its facing"
         );
+    }
+
+    #[test]
+    fn holding_use_with_a_sword_blocks() {
+        let mut g = Game::new(4242);
+        g.player.mode = GameMode::Survival;
+        g.inventory.slots[0] = Stack::new(items::SWORD_IRON, 1);
+        g.inventory.selected = 0;
+        g.tick(&Input {
+            use_item: true,
+            ..Input::default()
+        });
+        assert!(g.player.blocking, "a raised sword must block");
+        g.tick(&Input::default());
+        assert!(!g.player.blocking, "releasing use must lower the sword");
     }
 }

@@ -258,6 +258,8 @@ pub struct Player {
     pub flying: bool,
     pub sprinting: bool,
     pub sneaking: bool,
+    /// Holding use with a sword up. Halves incoming damage and slows walking.
+    pub blocking: bool,
     pub on_ground: bool,
     /// Ticks remaining of the "just took damage" flash, for the HUD.
     pub hurt_time: f32,
@@ -290,6 +292,7 @@ impl Player {
             flying: false,
             sprinting: false,
             sneaking: false,
+            blocking: false,
             on_ground: false,
             hurt_time: 0.0,
             dead: false,
@@ -330,6 +333,8 @@ impl Player {
         let points = self.armor_points();
         // Beta 1.8 armor absorbs 4% per defense point, capped at 80%.
         let absorbed = (points as f32 * 0.04).min(0.8);
+        // A raised sword takes half the hit, like Beta 1.8 block.
+        let amount = if self.blocking { amount * 0.5 } else { amount };
         let amount = amount * (1.0 - absorbed);
         self.health = (self.health - amount).max(0.0);
         self.hurt_time = 0.35;
@@ -378,7 +383,7 @@ impl Player {
             10.9
         } else if in_water {
             2.2
-        } else if self.sneaking {
+        } else if self.sneaking || self.blocking {
             1.3
         } else if self.sprinting {
             5.6
@@ -921,6 +926,20 @@ mod tests {
         c.recalc_height();
         w.insert_chunk(c);
         w
+    }
+
+    #[test]
+    fn a_blocked_hit_does_half_damage() {
+        // Beta 1.8: a raised sword halves the hit instead of letting the mob
+        // damage through at full strength.
+        let mut p = Player::new(v3(8.0, 12.0, 8.0));
+        p.mode = GameMode::Survival;
+        assert!(p.damage(8.0));
+        assert_eq!(p.health, 12.0);
+        p.hurt_time = 0.0;
+        p.blocking = true;
+        assert!(p.damage(8.0));
+        assert_eq!(p.health, 8.0, "blocking must halve the hit");
     }
 
     #[test]
