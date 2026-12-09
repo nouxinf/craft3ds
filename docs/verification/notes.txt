@@ -83,3 +83,28 @@ TITLE SCREEN AND SWORD BLOCK (Dec 9)
   raising/lowering the block with the use button.
   bash ./x.sh test    -> pass (174 library tests + 1 section test), exit 0
   bash ./x.sh release -> pass, .3dsx/.smdh produced, exit 0
+
+GROUND RE-CHECK, FRESH AND OLD SAVE (Dec 9)
+  The reported cave-only view with a gray floor that grows while walking is
+  the failure described and fixed in 49de083: the section mesh cache kept
+  every section of the 7x7 area (about 29 MB) in a linear heap of about
+  29.5 MB, so a newly streamed section could not get a buffer. The near
+  surface section was dropped while the already-uploaded horizon stayed
+  drawn. The fix caps the cache at 18 MB, evicts what the camera cannot see,
+  and meshes nearest first and top down. c64dbbc tests that trim rule. Both
+  commits are in HEAD.
+
+  Fresh world, seed 777001, no save, at spawn. Four views (north, east,
+  south, west) show textured grass and dirt under the player and to the
+  horizon in every direction, with no gray or void floor.
+  ground-fresh-four.png: north/east top row, south/west bottom row.
+
+  Save written in the old format (version 1, u16 palette, no chunk magic)
+  with one modified chunk of stone, dirt and grass, loaded through
+  altworld.bin. Four views show the same textured ground in every direction.
+  ground-old-four.png. The old palette ids resolved to the same real blocks,
+  so the pre-block-state path does not turn the ground into air.
+
+  Azahar count 0 before each launch, exactly 1 after, 0 after each kill.
+  bash ./x.sh test    -> pass (174 library tests + 1 section test), exit 0
+  bash ./x.sh release -> pass, .3dsx/.smdh produced, exit 0
