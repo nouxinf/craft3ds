@@ -108,3 +108,42 @@ GROUND RE-CHECK, FRESH AND OLD SAVE (Dec 9)
   Azahar count 0 before each launch, exactly 1 after, 0 after each kill.
   bash ./x.sh test    -> pass (174 library tests + 1 section test), exit 0
   bash ./x.sh release -> pass, .3dsx/.smdh produced, exit 0
+
+CONTINUOUS STREAMING CHECK (Dec 9)
+  Build f241db6. A fresh world (seed 777001) and a version-1 save (u16
+  palette, no chunk magic) moved continuously for 306 blocks east and 306
+  blocks south at 10.9 blocks/s, with 10 frames captured per leg every ~30
+  blocks. The south leg stays on grass: every frame has grass and dirt under
+  and around the crosshair. ground-walk-fresh-south.png and
+  ground-walk-old-south.png.
+
+  The east leg reaches the ocean after about 100 blocks. The gray areas
+  there are water, not missing ground: a topmap at x330, z0-15 counted 573
+  water columns and no stone, and a still frame at x130 shows the same gray
+  surface after the mesh queue has settled. ground-walk-fresh-east.png and
+  ground-walk-old-east.png. The high vantage and the return to y90 are in
+  ground-vantage.png. All captures are full frames; the 10-frame legs are
+  stacked in order.
+
+  Counters, one diag line per captured frame:
+    fresh south: fails 0, fails_total 0, pend 202-275,
+                 linear_kb 10716-18060, sec_kb 10724-18420
+    old south:   fails 0, fails_total 0, pend 226-287,
+                 linear_kb 9536-17552, sec_kb 11276-18428
+  The section cap is 18432 KB; sec_kb touched 18432 and never passed it.
+  Before the queue fix the same kind of run grew pend from 367 to 1783;
+  after it pend stays below 300.
+
+  Section upload failure path: a None from gfx::upload_mesh runs
+  compact_pools and one retry, then up to 8 evictions of non-drawn sections
+  with a retry after each. If all fail, complete=false, fails+=1, and the
+  pending entry is kept, so the section is rebuilt and retried on the next
+  frame. It is not dropped. A buffer that is already drawn stays until the
+  new mesh fits. No failure occurred in these runs (fails 0).
+
+  Cave: an enclosed 5x5x3 room at y60..62 was carved, a torch placed at
+  8,60,6 and a relight forced. cave-lit.png shows the stone walls, the dirt
+  ceiling and the torch. No cave or lighting code changed.
+
+  Normal boot with no skipmenu marker still shows the title screen; a
+  temporary shot-only script captured frame 20.
