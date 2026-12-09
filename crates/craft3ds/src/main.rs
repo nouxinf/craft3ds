@@ -552,16 +552,12 @@ impl App {
         let probe_mode = mode == "probe";
         let capture = std::fs::metadata(format!("{SAVE_DIR}/capture.txt")).is_ok();
         let walk = std::fs::metadata(format!("{SAVE_DIR}/walk.txt")).is_ok();
-        // Headless runs drive Play directly: a script or a capture marker is a
-        // test, and a title screen would eat its first taps. `menu.txt` forces
-        // the title back on for a screenshot of the menu itself.
-        let scripted = std::fs::metadata(format!("{SAVE_DIR}/script.txt")).is_ok()
-            || std::fs::metadata(format!("{SAVE_DIR}/seed.txt")).is_ok()
-            || capture
-            || walk
-            || creative_start;
-        let title = std::fs::metadata(format!("{SAVE_DIR}/menu.txt")).is_ok() || !scripted;
-        let start_screen = if title {
+        // A headless run must start in Play: a title screen would eat its first
+        // taps. It asks for that with `skipmenu.txt`. A script, seed or capture
+        // file used to suppress the title too, but leftover harness files on a
+        // player's card made the menu look missing, so they no longer do.
+        let skip_title = std::fs::metadata(format!("{SAVE_DIR}/skipmenu.txt")).is_ok();
+        let start_screen = if !skip_title {
             Screen::Menu
         } else if creative_start {
             Screen::Creative

@@ -70,12 +70,15 @@ CHECKS
   git tree clean, HEAD = origin/main at the evidence commit.
 
 TITLE SCREEN AND SWORD BLOCK (Dec 9)
+  The title screen is the normal boot screen. Only skipmenu.txt skips it,
+  for a headless run; leftover script.txt or seed.txt files no longer hide
+  it (they did before, which made the menu look missing on the player's
+  card). The old harness markers were moved into the SD archive folder.
   One guarded emulator run: Azahar count 0 before launch, exactly 1 after,
-  0 after the kill.
-  With menu.txt + capture.txt, frame 20 shows menu-title.png (top screen)
-  and menu-buttons.png (bottom screen). A scripted tap at (160, 80) on
-  frame 40 presses Continue; the frame 90 proof reads "screen play", so
-  the button really starts the loaded world.
+  0 after the kill. No skipmenu marker was present. Frame 20 shows
+  menu-title.png (top screen) and menu-buttons.png (bottom screen). A
+  scripted tap at (160, 80) on frame 40 presses Continue; the frame 90
+  proof reads "screen play", so the button really starts the loaded world.
   Sword block: the suite covers a blocked hit (8 damage lands as 4) and
   raising/lowering the block with the use button.
   bash ./x.sh test    -> pass (174 library tests + 1 section test), exit 0
