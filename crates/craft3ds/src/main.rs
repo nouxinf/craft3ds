@@ -1239,7 +1239,7 @@ impl App {
     fn diag_line(&self) -> String {
         let p = self.game.player.body.pos;
         format!(
-            "diag frame {} pos {:.2} {:.2} {:.2} chunks {} unloads {} reloads {} rlcoords {} detached {} detached_kb {} fails {} linear_kb {} sec_kb {}\n",
+            "diag frame {} pos {:.2} {:.2} {:.2} chunks {} unloads {} reloads {} rlcoords {} detached {} detached_kb {} fails {} fails_total {} pend {} rebuilds {} mesh_ms {} cache_n {} cap_kb {} linear_kb {} sec_kb {}\n",
             self.frames,
             p.x,
             p.y,
@@ -1250,7 +1250,13 @@ impl App {
             self.game.reload_count(),
             self.game.detached_len(),
             self.game.detached_bytes() / 1024,
+            self.upload_fail,
             self.fails_total,
+            self.pending.len(),
+            self.rebuilds,
+            self.mesh_ms,
+            self.sections.len(),
+            SECTION_BUDGET_KB,
             unsafe { sys::linearSpaceFree() } / 1024,
             self.sections.values().map(|b| b.bytes()).sum::<usize>() / 1024,
         )
@@ -1514,6 +1520,13 @@ impl App {
             }
             self.pending.remove(&(key.0, key.1, key.2 % TRANSPARENT_OFFSET));
         }
+        // A pending entry can exist for a section that never got a buffer, so
+        // the dead-buffer sweep above does not see it. Drop those too when the
+        // chunk is gone; otherwise the queue grows with every streamed chunk
+        // and spends its frame budget sorting coordinates that cannot draw.
+        let live: HashSet<(i32, i32)> =
+            self.game.world.chunks.keys().map(|p| (p.0, p.1)).collect();
+        self.pending.retain(|&(cx, cz, _)| live.contains(&(cx, cz)));
     }
 
     fn player_chunk(&self) -> ChunkPos {
