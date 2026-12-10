@@ -201,3 +201,42 @@ NETHER DIMENSION (Dec 10)
   and the Nether edit, save and return test.
   bash ./x.sh test    -> pass (179 library tests + 1 section test)
   bash ./x.sh release -> pass, .3dsx/.smdh produced
+
+END DIMENSION (Dec 10)
+  The stronghold's 3x3 obsidian-framed portal used to be decorative. It is
+  now a real end portal block (id 130) that opens a generated End and returns
+  the player to the stronghold.
+  EndGen (crates/craft_core/src/end.rs) builds a void with floating end stone
+  islands: a 40-block central island with a flat top at y66, a body that
+  tapers to a point underneath, and smaller noise-shaped islands farther out.
+  Six obsidian pillars ring the landing site. The arrival platform is
+  obsidian at y66, and a 1x2 exit portal stands three blocks in front of the
+  landing spot.
+  The game keeps three worlds (overworld, Nether, End) and swaps them at the
+  portals. The End is dimension 2 in the detached store, the save and the
+  diag line. The save format is version 9: the End flag, its return point and
+  its edited chunks are written with the world. End chunks get a light floor
+  of 11, because the pale stone has no light source and no sky.
+  The End sky is a fixed dark violet, and only endermen spawn there. Death in
+  the Nether or the End now returns the player to the overworld spawn.
+
+  Run 1 used a real stronghold in the saved world (seed 3992928016847, site
+  140 110, portal at 185 34 110). The player teleported to the portal.
+    f30:  dim end, pos 0.50 67.00 0.50, chunks 18, reloads 2, fails 0
+    f125: dim over, pos 183.50 34.00 107.50, back in the stronghold room
+    f140: RETURNED FROM THE END over the starfield portal frame
+  Run 2 used a test portal at the spawn: a stone platform at y99, a 3x3 end
+  portal at x7..9, y100, z7..9.
+    f55:  pos 0.50 67.00 0.50, dim end, eye block air, chunks 37, fails 0
+    f195: pos 5.68 67.00 0.50 after walking; end stone, a pillar and an
+          outer island in view
+    f235: the starfield exit portal, the obsidian platform and two pillars
+    f285: pos 6.50 100.00 6.50, dim over, RETURNED FROM THE END
+    f295: chunks 37, unloads 11, fails 0, fails_total 0, pend 244,
+          cap_kb 18432, sec_kb 3520
+  end-arrival.png, end-exit-portal.png and end-return.png are from run 1;
+  end-walk.png is from run 2.
+  Tests: central island over void, outer islands, same-seed determinism, the
+  end portal entry test, and the End edit, save and return test.
+  bash ./x.sh test    -> pass (184 library tests + 1 section test)
+  bash ./x.sh release -> pass, .3dsx/.smdh produced
