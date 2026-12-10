@@ -147,3 +147,28 @@ CONTINUOUS STREAMING CHECK (Dec 9)
 
   Normal boot with no skipmenu marker still shows the title screen; a
   temporary shot-only script captured frame 20.
+
+ON-FOOT EYE-LEVEL WALKS AND WATER COLOUR (Dec 9)
+  Player mode walk, standing eye height, feet y68 on a grass causeway at
+  y67. Each leg is continuous, with a frame about every 30 blocks. Every
+  frame reports ground true and feet grass: the block under the player is
+  grass, not air.
+    east:  f61 x45.29, f269 x74.86, f477 x104.21, f685 x129.89 (z ~9)
+    south: f61 z25.55, f270 z54.26, f479 z79.72, f688 z109.50 (x 152.90)
+  All frames show textured grass and dirt under and ahead of the player in
+  the near field and to the horizon. onfoot-east-1..4.png and
+  onfoot-south-1..4.png.
+  diag from the south run: fails 0, fails_total 0, pend 0,
+  cap_kb 18432, linear_kb 29512.
+
+  Water: the lake top face samples atlas tile 127, u 240..255,
+  v 128..143, and the mesh is marked liquid (test
+  water_top_face_samples_the_water_tile in craft_core/src/mesh.rs).
+  The liquid TEV pass multiplied the tile's own 0.6 alpha by the pass
+  constant 0.6, so the water kept only 0.36 alpha and lost most of its blue
+  colour over the bed. The pass now takes RGB from TEXTURE0 x CONSTANT and
+  alpha from CONSTANT alone, so the water draws with its real blue.
+  water-before.png and water-after.png are the same viewpoint.
+
+  bash ./x.sh test    -> pass (175 library tests + 1 section test)
+  bash ./x.sh release -> pass, .3dsx/.smdh produced
