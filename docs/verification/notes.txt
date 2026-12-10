@@ -172,3 +172,32 @@ ON-FOOT EYE-LEVEL WALKS AND WATER COLOUR (Dec 9)
 
   bash ./x.sh test    -> pass (175 library tests + 1 section test)
   bash ./x.sh release -> pass, .3dsx/.smdh produced
+
+NETHER DIMENSION (Dec 10)
+  The portal used to open a hand-built 15x15 room at x4096. It now opens a
+  generated Nether. NetherGen (crates/craft_core/src/nether.rs) builds
+  netherrack rock between a bedrock floor and a bedrock roof at y124..127, a
+  lava sea below y31, soul sand banks on the low floors and glowstone clusters
+  under the ceiling.
+  The game keeps two worlds, overworld and nether, and swaps them at the
+  portal; arrival uses one Nether block per eight overworld blocks, as in
+  Beta 1.8. The save format is version 8: chunk entries carry the dimension,
+  and the Nether chunks and the return point are written with the world.
+  The Nether's air gets a light floor of 8; with a solid roof every sky ray is
+  cut, so a cavern away from lava was black.
+  Only zombie pigmen and ghasts spawn there. Mobs, arrows and drops are
+  cleared on the crossing because entities belong to one world.
+
+  Run: creative, a stone platform at y89, a 2x3 portal at x8..9, y90..92, z8.
+    f21:  pos 1.50 89.00 2.60, feet netherrack, overhead 17, chunks 19,
+          fails 0
+    f160: pos 1.50 89.00 10.77 after 30 frames of walking
+    f200: pos 7.50 90.00 8.50, back in the overworld at the portal
+    f205: chunks 26, fails 0, fails_total 0, pend 172,
+          cap_kb 18432, sec_kb 4264
+  nether-arrival.png, nether-cavern-a/b/c.png, nether-walk.png and
+  nether-return.png (the return frame says RETURNED FROM THE NETHER).
+  Tests: the Nether roof/lava test, the same-seed test, the portal entry test,
+  and the Nether edit, save and return test.
+  bash ./x.sh test    -> pass (179 library tests + 1 section test)
+  bash ./x.sh release -> pass, .3dsx/.smdh produced
