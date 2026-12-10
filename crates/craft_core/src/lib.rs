@@ -23,6 +23,7 @@ pub mod items;
 pub mod light;
 pub mod math;
 pub mod mesh;
+pub mod nether;
 pub mod noise;
 pub mod rng;
 pub mod sim;

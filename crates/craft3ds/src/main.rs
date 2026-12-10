@@ -1120,7 +1120,7 @@ impl App {
                 .map(|h| format!("{:.2}", (h.x as f32 - eye.x) * d.x + (h.y as f32 - eye.y) * d.y + (h.z as f32 - eye.z) * d.z))
                 .unwrap_or_else(|| "none".to_string());
             let mut stats_line = format!(
-                "fps {} sections {} drawn {} tris {} linear_kb {} sec_kb {} chunks {} dirty {} gen_ms {} mesh_ms {} tick_ms {} draw_ms {} frame_ms {} rebuilds {} fail {} fails {} use {} {} {} bk {} pl {} | pos {:.1} {:.1} {:.1} eye {:?} dir {:.2} {:.2} {:.2} sky {} light {} ground {} seed {} col {} hit {} hp {:.0} dead {} pad {} {} in {:.2} {:.2} vel {:.2} {:.2} {:.2} | {}",
+                "fps {} sections {} drawn {} tris {} linear_kb {} sec_kb {} chunks {} dirty {} gen_ms {} mesh_ms {} tick_ms {} draw_ms {} frame_ms {} rebuilds {} fail {} fails {} use {} {} {} bk {} pl {} | pos {:.1} {:.1} {:.1} eye {:?} dir {:.2} {:.2} {:.2} sky {} light {} ground {} nether {} seed {} col {} hit {} hp {:.0} dead {} pad {} {} in {:.2} {:.2} vel {:.2} {:.2} {:.2} | {}",
                 self.fps as i32,
                 self.sections.len(),
                 st.sections,
@@ -1154,6 +1154,7 @@ impl App {
                 self.game.daylight as i32,
                 self.game.world.sky_light(p.x as i32, p.y as i32 + 1, p.z as i32),
                 self.game.player.on_ground,
+                self.game.in_nether,
                 self.game.seed,
                 column,
                 hit,
@@ -2217,6 +2218,16 @@ impl App {
     }
 
     fn sky_rgb(&self) -> [u8; 3] {
+        if self.game.in_nether {
+            // No sky under the bedrock roof: the clear colour is the dim red
+            // haze of a lava-lit cavern, not the overworld daylight blue.
+            let d = 0.45 + 0.55 * self.game.daylight.clamp(0.0, 1.0);
+            return [
+                (0x30 as f32 * d) as u8,
+                (0x0a as f32 * d) as u8,
+                (0x08 as f32 * d) as u8,
+            ];
+        }
         let d = self.game.daylight.clamp(0.0, 1.0);
         let lift = 0.12;
         let r = (0x38 as f32 * (d + lift)) as u32;

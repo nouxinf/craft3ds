@@ -38,6 +38,39 @@ pub fn relight_chunk(chunk: &mut Chunk) -> u32 {
     changed
 }
 
+/// Relight a chunk and lift the sky light to `ambient` everywhere.
+///
+/// The Nether has no sky of its own, but it is not pitch black either: this is
+/// the dim glow of the lava and the glowstone, applied as a floor so every
+/// face reads without a torch. The return value is the same section mask that
+/// `relight_chunk` gives, so only the meshes that changed are rebuilt.
+pub fn relight_chunk_ambient(chunk: &mut Chunk, ambient: u8) -> u32 {
+    let sky_before = chunk.sky_bytes().to_vec();
+    let light_before = chunk.block_light_bytes().to_vec();
+    relight_into(chunk);
+    for y in 0..CHUNK_H {
+        for z in 0..CHUNK_W {
+            for x in 0..CHUNK_W {
+                if chunk.sky_light(x, y, z) < ambient {
+                    chunk.set_sky_light(x, y, z, ambient);
+                }
+            }
+        }
+    }
+    let per_section = SECTION_H * CHUNK_AREA / 2;
+    let mut changed = 0u32;
+    for sy in 0..SECTIONS {
+        let lo = sy * per_section;
+        let hi = lo + per_section;
+        if chunk.sky_bytes()[lo..hi] != sky_before[lo..hi]
+            || chunk.block_light_bytes()[lo..hi] != light_before[lo..hi]
+        {
+            changed |= 1u32 << sy;
+        }
+    }
+    changed
+}
+
 fn relight_into(chunk: &mut Chunk) {
     let mut queue = LightQueue::new();
 

@@ -10,6 +10,7 @@ use crate::fluids::{self, FluidChange};
 use crate::items::{self, Inventory, ItemKind, Stack, INVENTORY_SLOTS};
 use crate::light;
 use crate::math::{floor_i, v3, Aabb, Vec3};
+use crate::nether::NetherGen;
 use crate::rng::Rng;
 use crate::sim::{self, Entity, GameMode, MobKind, Player, RayHit};
 use crate::world::{Chunk, ChunkPos, World, CHUNK_H, SEA_LEVEL, SECTION_H};
@@ -29,6 +30,10 @@ const NEIGHBOURS6: [(i32, i32, i32); 6] = [
     (0, 0, 1),
     (0, 0, -1),
 ];
+
+/// Floor light for the Nether, in the same 0..15 units as a torch. The roof
+/// cuts every sky ray, so without this a cavern away from lava is black.
+const NETHER_AMBIENT: u8 = 8;
 
 pub const CHEST_SLOTS: usize = 27;
 /// Dispensers hold one row, like Beta 1.8's nine-slot barrel.
@@ -223,8 +228,15 @@ impl Painting {
 }
 
 pub struct Game {
+    /// The world the player is in: the overworld, or the Nether after a
+    /// portal. The other one is parked in `overworld`/`nether`.
     pub world: World,
+    /// The overworld while the player is in the Nether.
+    overworld: World,
+    /// The Nether while the player is in the overworld.
+    nether: World,
     pub gen: WorldGen,
+    nether_gen: NetherGen,
     pub player: Player,
     pub entities: Vec<Entity>,
     pub inventory: Inventory,
@@ -258,11 +270,12 @@ pub struct Game {
     /// unique within a session.
     next_entity_id: u64,
     /// Edited chunks that were unloaded before the next save, serialized so a
-    /// build survives being walked away from. Written by `to_bytes` and put back
-    /// by `generate_chunk`; bounded by `DETACHED_BUDGET`.
-    detached: HashMap<ChunkPos, Vec<u8>>,
+    /// build survives being walked away from. Keyed by dimension and position,
+    /// because both worlds share the x/z range. Written by `to_bytes` and put
+    /// back by `generate_chunk`; bounded by `DETACHED_BUDGET`.
+    detached: HashMap<(u8, ChunkPos), Vec<u8>>,
     /// Order in which entries entered `detached`, so the budget drops the oldest.
-    detached_order: VecDeque<ChunkPos>,
+    detached_order: VecDeque<(u8, ChunkPos)>,
     detached_bytes: usize,
     /// Chunk coordinates unloaded at least once, and the distinct ones since
     /// generated again. Diagnostics for the streaming/unload path: a sweep that
@@ -289,11 +302,13 @@ pub struct Game {
     pub signs: HashMap<(i32, i32, i32), String>,
     /// Pressure plates currently held down, so leaving one releases it.
     plates_on: HashSet<(i32, i32, i32)>,
-    /// Pocket Nether room state: whether the player is inside and where to
-    /// return, plus a short cooldown so the destination portal does not bounce
-    /// them straight back.
-    in_nether: bool,
+    /// True while `world` is the Nether, so the renderer can use its own sky
+    /// and the spawner its own mobs.
+    pub in_nether: bool,
+    /// Where the player stood when the portal took them in.
     return_pos: Vec3,
+    /// Short cooldown so the destination portal does not bounce them straight
+    /// back.
     portal_cooldown: f32,
     pub minecarts: Vec<Minecart>,
     /// Index into `minecarts` while the player is riding one.
@@ -318,9 +333,14 @@ impl Game {
     pub fn new(seed: u64) -> Game {
         let gen = WorldGen::new(seed);
         let world = World::new(seed);
+        let nether = World::new(seed);
+        let nether_gen = NetherGen::new(seed);
         let mut game = Game {
             world,
+            overworld: World::new(seed),
+            nether,
             gen,
+            nether_gen,
             player: Player::new(v3(8.0, 80.0, 8.0)),
             entities: Vec::new(),
             inventory: Inventory::default(),
@@ -474,21 +494,25 @@ impl Game {
         // A chunk that was edited and then unloaded comes back from the detached
         // store, not from the seed: walking away and back must not undo a build.
         let mut from_store = false;
-        let mut chunk = match self.take_detached(pos) {
+        let mut chunk = match self.take_detached(self.dim(), pos) {
             Some(blob) => match Chunk::from_bytes(pos.0, pos.1, &blob) {
                 Some(chunk) => {
                     from_store = true;
                     chunk
                 }
-                None => self.gen.generate(pos.0, pos.1),
+                None => self.generate_terrain(pos),
             },
-            None => self.gen.generate(pos.0, pos.1),
+            None => self.generate_terrain(pos),
         };
         if self.unloaded_ever.contains(&pos) {
             self.reload_events += 1;
             self.reloaded.insert(pos);
         }
-        light::relight_chunk(&mut chunk);
+        if self.in_nether {
+            light::relight_chunk_ambient(&mut chunk, NETHER_AMBIENT);
+        } else {
+            light::relight_chunk(&mut chunk);
+        }
         if from_store {
             // Its blocks are the saved edit; only the light may have gone stale
             // while the chunk was away, so it is rebuilt above and every section
@@ -548,19 +572,23 @@ impl Game {
             self.unload_events += 1;
             self.unloaded_ever.insert(p);
             if chunk.modified {
-                self.detach(p, chunk.to_bytes());
+                self.detach(self.dim(), p, chunk.to_bytes());
             }
         }
         n
     }
 
-    fn detach(&mut self, pos: ChunkPos, blob: Vec<u8>) {
-        if let Some(old) = self.detached.insert(pos, blob) {
+    fn detach(&mut self, dim: u8, pos: ChunkPos, blob: Vec<u8>) {
+        if let Some(old) = self.detached.insert((dim, pos), blob) {
             self.detached_bytes = self.detached_bytes.saturating_sub(old.len());
         }
-        self.detached_order.retain(|p| *p != pos);
-        self.detached_bytes += self.detached.get(&pos).map(|b| b.len()).unwrap_or(0);
-        self.detached_order.push_back(pos);
+        self.detached_order.retain(|p| *p != (dim, pos));
+        self.detached_bytes += self
+            .detached
+            .get(&(dim, pos))
+            .map(|b| b.len())
+            .unwrap_or(0);
+        self.detached_order.push_back((dim, pos));
         while self.detached_bytes > DETACHED_BUDGET {
             let Some(old) = self.detached_order.pop_front() else {
                 break;
@@ -571,11 +599,29 @@ impl Game {
         }
     }
 
-    fn take_detached(&mut self, pos: ChunkPos) -> Option<Vec<u8>> {
-        let blob = self.detached.remove(&pos)?;
+    fn take_detached(&mut self, dim: u8, pos: ChunkPos) -> Option<Vec<u8>> {
+        let blob = self.detached.remove(&(dim, pos))?;
         self.detached_bytes -= blob.len();
-        self.detached_order.retain(|p| *p != pos);
+        self.detached_order.retain(|p| *p != (dim, pos));
         Some(blob)
+    }
+
+    /// 0 = overworld, 1 = Nether. Used for the detached store and the save, so
+    /// the two worlds never trade edits at the same chunk coordinates.
+    fn dim(&self) -> u8 {
+        if self.in_nether {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn generate_terrain(&self, pos: ChunkPos) -> Chunk {
+        if self.in_nether {
+            self.nether_gen.generate(pos.0, pos.1)
+        } else {
+            self.gen.generate(pos.0, pos.1)
+        }
     }
 
     pub fn detached_len(&self) -> usize {
@@ -1025,7 +1071,11 @@ impl Game {
         // which is what made placing feel slow.
         let mut sections = band;
         if let Some(c) = self.world.chunks.get_mut(&pos) {
-            sections |= light::relight_chunk(c);
+            sections |= if self.in_nether {
+                light::relight_chunk_ambient(c, NETHER_AMBIENT)
+            } else {
+                light::relight_chunk(c)
+            };
         }
         self.world.mark_sections(pos.0, pos.1, sections);
         // Light never crosses a chunk border here, so a neighbour only needs its
@@ -1547,79 +1597,165 @@ impl Game {
         }
         self.portal_cooldown = 2.0;
         if self.in_nether {
-            self.player.body.pos = self.return_pos;
-            self.in_nether = false;
-            self.message("Returned from the Nether");
+            self.leave_nether();
         } else {
-            self.return_pos = p;
-            self.build_nether_room();
-            self.in_nether = true;
-            self.player.body.pos = v3(4096.5, 6.0, 4093.5);
-            self.message("Entered the Nether");
+            self.enter_nether();
         }
         self.player.body.vel = v3(0.0, 0.0, 0.0);
         self.dirty_save = true;
     }
 
-    /// A compact, self-contained Nether room. A full second dimension would
-    /// need a second chunk store and its own generator; this pocket keeps the
-    /// portal usable and every block in the same save without that cost.
-    fn build_nether_room(&mut self) {
-        let (cx, cz) = (4096 >> 4, 4096 >> 4);
+    /// Park the overworld, generate the Nether around the scaled arrival point
+    /// (one Nether block per eight overworld blocks, as in Beta 1.8), and stand
+    /// the player in front of a fresh portal.
+    fn enter_nether(&mut self) {
+        self.return_pos = self.player.body.pos;
+        self.park_world();
+        let nether = std::mem::replace(&mut self.nether, World::new(self.seed));
+        self.overworld = std::mem::replace(&mut self.world, nether);
+        self.in_nether = true;
+        // Mobs, arrows and drops belong to the world they were made in. They
+        // are not saved, so the cleanest switch is to let them go rather than
+        // leave an overworld sheep standing in the Nether.
+        self.entities.clear();
+        self.arrows.clear();
+        self.drops.clear();
+        self.xp_orbs.clear();
+        let tx = floor_i(self.return_pos.x / 8.0);
+        let tz = floor_i(self.return_pos.z / 8.0);
         for dz in -1..=1 {
             for dx in -1..=1 {
-                self.generate_chunk(ChunkPos(cx + dx, cz + dz));
+                self.generate_chunk(ChunkPos((tx >> 4) + dx, (tz >> 4) + dz));
             }
         }
-        for y in 5..=15 {
-            for z in 4089..=4103 {
-                for x in 4089..=4103 {
-                    self.world.set_block(x, y, z, b::AIR);
+        let (x, y, z) = self.nether_landing(tx, tz);
+        self.build_nether_portal(x, y, z);
+        self.player.body.pos = v3(x as f32 + 0.5, y as f32, z as f32 + 1.6);
+        self.message("Entered the Nether");
+    }
+
+    fn leave_nether(&mut self) {
+        self.park_world();
+        let over = std::mem::replace(&mut self.overworld, World::new(self.seed));
+        self.nether = std::mem::replace(&mut self.world, over);
+        self.in_nether = false;
+        self.entities.clear();
+        self.arrows.clear();
+        self.drops.clear();
+        self.xp_orbs.clear();
+        // Step off the return portal, or its cooldown would send the player
+        // straight back in and the exit would look like a door that does not
+        // open.
+        let mut p = self.return_pos;
+        let (px, py, pz) = (floor_i(p.x), floor_i(p.y), floor_i(p.z));
+        if self.world.get_block(px, py, pz) == b::PORTAL
+            || self.world.get_block(px, py + 1, pz) == b::PORTAL
+        {
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let (x, z) = (px + dx, pz + dz);
+                if self.world.get_block(x, py, z) == b::AIR
+                    && self.world.get_block(x, py + 1, z) == b::AIR
+                {
+                    p = v3(x as f32 + 0.5, p.y, z as f32 + 0.5);
+                    break;
                 }
             }
         }
-        for z in 4089..=4103 {
-            for x in 4089..=4103 {
-                self.world.set_block(x, 5, z, b::NETHERRACK);
-                self.world.set_block(x, 14, z, b::NETHERRACK);
-            }
-        }
-        for y in 6..=13 {
-            for z in 4089..=4103 {
-                self.world.set_block(4089, y, z, b::NETHERRACK);
-                self.world.set_block(4103, y, z, b::NETHERRACK);
-            }
-            for x in 4089..=4103 {
-                self.world.set_block(x, y, 4089, b::NETHERRACK);
-                self.world.set_block(x, y, 4103, b::NETHERRACK);
-            }
-        }
-        // Lava pool, soul sand bank, glowstone ceiling and the return portal.
-        for z in 4094..=4098 {
-            for x in 4094..=4098 {
-                self.world.set_block(x, 6, z, b::LAVA);
-            }
-        }
-        for (x, z) in [(4092, 4092), (4093, 4092), (4100, 4100)] {
-            self.world.set_block(x, 6, z, b::SOUL_SAND);
-            self.world.set_block(x, 13, z, b::GLOWSTONE);
-        }
-        for y in 6..=9 {
-            self.world.set_block(4094, y, 4091, b::PORTAL);
-            self.world.set_block(4095, y, 4091, b::PORTAL);
-        }
-        for y in 5..=10 {
-            for x in 4093..=4096 {
-                if self.world.get_block(x, y, 4091) == b::AIR {
-                    self.world.set_block(x, y, 4091, b::OBSIDIAN);
+        self.player.body.pos = p;
+        self.message("Returned from the Nether");
+    }
+
+    /// Keep only the chunks around the player in the world being left. The
+    /// parked world must not hold a whole second copy of the streaming window
+    /// in the 64 MB budget; edited chunks go to the detached store instead.
+    fn park_world(&mut self) {
+        let center = ChunkPos::from_block(
+            floor_i(self.player.body.pos.x),
+            floor_i(self.player.body.pos.z),
+        );
+        let dim = self.dim();
+        let doomed: Vec<ChunkPos> = self
+            .world
+            .chunks
+            .keys()
+            .copied()
+            .filter(|p| (p.0 - center.0).abs() > 2 || (p.1 - center.1).abs() > 2)
+            .collect();
+        for p in doomed {
+            if let Some(chunk) = self.world.unload(p) {
+                if chunk.modified {
+                    self.detach(dim, p, chunk.to_bytes());
                 }
             }
         }
-        for y in 6..=9 {
-            self.world.set_block(4094, y, 4091, b::PORTAL);
-            self.world.set_block(4095, y, 4091, b::PORTAL);
+    }
+
+    /// First safe floor near the scaled arrival point: a solid block with three
+    /// air blocks above it, above the lava sea. The roof makes `surface_y`
+    /// useless here, so each column is scanned by hand.
+    fn nether_landing(&mut self, tx: i32, tz: i32) -> (i32, i32, i32) {
+        for r in 0..8i32 {
+            for dz in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs().max(dz.abs()) != r {
+                        continue;
+                    }
+                    let (x, z) = (tx + dx, tz + dz);
+                    for y in (34..=110).rev() {
+                        if !blocks::def(self.world.get_block(x, y, z)).solid {
+                            continue;
+                        }
+                        if self.world.get_block(x, y + 1, z) == b::AIR
+                            && self.world.get_block(x, y + 2, z) == b::AIR
+                            && self.world.get_block(x, y + 3, z) == b::AIR
+                        {
+                            return (x, y + 1, z);
+                        }
+                    }
+                }
+            }
         }
-        self.relight_at(4094, 8, 4094);
+        // No cavern floor close by: carve a small room out of the rock.
+        let y = 48;
+        for yy in y..=y + 4 {
+            for dz in -3..=3 {
+                for dx in -3..=3 {
+                    self.world.set_block(tx + dx, yy, tz + dz, b::AIR);
+                }
+            }
+        }
+        for dz in -4..=4 {
+            for dx in -4..=4 {
+                self.world.set_block(tx + dx, y - 1, tz + dz, b::NETHERRACK);
+            }
+        }
+        (tx, y, tz)
+    }
+
+    /// Obsidian frame with a 2x3 portal, a solid floor in front of it and room
+    /// to stand, so the arrival is never inside rock or over lava.
+    fn build_nether_portal(&mut self, x: i32, y: i32, z: i32) {
+        for dy in -1..=3 {
+            self.world.set_block(x - 1, y + dy, z, b::OBSIDIAN);
+            self.world.set_block(x + 2, y + dy, z, b::OBSIDIAN);
+        }
+        for dx in -1..=2 {
+            self.world.set_block(x + dx, y - 1, z, b::OBSIDIAN);
+            self.world.set_block(x + dx, y + 3, z, b::OBSIDIAN);
+        }
+        for dy in 0..=2 {
+            self.world.set_block(x, y + dy, z, b::PORTAL);
+            self.world.set_block(x + 1, y + dy, z, b::PORTAL);
+        }
+        for dz in 1..=2 {
+            for dx in -1..=2 {
+                for dy in 0..=3 {
+                    self.world.set_block(x + dx, y + dy, z + dz, b::AIR);
+                }
+                self.world.set_block(x + dx, y - 1, z + dz, b::NETHERRACK);
+            }
+        }
+        self.relight_at(x, y, z + 1);
     }
 
     fn tick_pressure_plates(&mut self) {
@@ -3978,13 +4114,18 @@ impl Game {
             if !dark_enough {
                 return;
             }
-            // Underground or night only.
-            let kinds = [
-                MobKind::Zombie,
-                MobKind::Skeleton,
-                MobKind::Creeper,
-                MobKind::Spider,
-            ];
+            // The Nether has its own hostiles: pigmen on every floor and the
+            // odd ghast over a cavern. The overworld keeps its four.
+            let kinds: &[MobKind] = if self.in_nether {
+                &[MobKind::ZombiePigman, MobKind::ZombiePigman, MobKind::Ghast]
+            } else {
+                &[
+                    MobKind::Zombie,
+                    MobKind::Skeleton,
+                    MobKind::Creeper,
+                    MobKind::Spider,
+                ]
+            };
             let kind = kinds[self.rng.below(kinds.len() as u32) as usize];
             let mut e = Entity::new(kind, v3(x as f32 + 0.5, y as f32, z as f32 + 0.5), &mut self.rng);
             e.yaw = self.rng.next_f32() * 6.28;
@@ -3992,6 +4133,10 @@ impl Game {
             self.next_entity_id += 1;
             self.entities.push(e);
         } else {
+            // Nothing passive lives in the Nether.
+            if self.in_nether {
+                return;
+            }
             // Passive mobs only spawn on lit grass in daylight.
             if sky < 9 || self.is_night() {
                 return;
@@ -4036,7 +4181,7 @@ impl Game {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"C3DS");
-        out.push(7); // format version: adds paintings to the v6 layout
+        out.push(8); // format: dimension-tagged chunks and the Nether world
         out.extend_from_slice(&self.seed.to_le_bytes());
         out.extend_from_slice(&self.time_of_day.to_le_bytes());
         out.extend_from_slice(&self.stats.blocks_broken.to_le_bytes());
@@ -4067,23 +4212,22 @@ impl Game {
         // Modified chunks only; the rest regenerate from the seed. Edits to
         // chunks that were unloaded before this save are in `detached` and are
         // written the same way, so walking away from a build does not delete it.
+        // The first list is always the overworld, even when the save is made
+        // in the Nether, so it loads into the same world on every version.
+        let overworld = if self.in_nether {
+            &self.overworld
+        } else {
+            &self.world
+        };
         let modified: Vec<(&ChunkPos, &Chunk)> =
-            self.world.chunks.iter().filter(|(_, c)| c.modified).collect();
-        out.extend_from_slice(&((modified.len() + self.detached_order.len()) as u32).to_le_bytes());
+            overworld.chunks.iter().filter(|(_, c)| c.modified).collect();
+        out.extend_from_slice(&(modified.len() as u32).to_le_bytes());
         for (pos, chunk) in modified {
             let data = chunk.to_bytes();
             out.extend_from_slice(&pos.0.to_le_bytes());
             out.extend_from_slice(&pos.1.to_le_bytes());
             out.extend_from_slice(&(data.len() as u32).to_le_bytes());
             out.extend_from_slice(&data);
-        }
-        for pos in &self.detached_order {
-            if let Some(data) = self.detached.get(pos) {
-                out.extend_from_slice(&pos.0.to_le_bytes());
-                out.extend_from_slice(&pos.1.to_le_bytes());
-                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-                out.extend_from_slice(data);
-            }
         }
         // Containers. Empty ones are not written, so a chest placed and never
         // opened costs nothing in the save.
@@ -4152,6 +4296,37 @@ impl Game {
             out.extend_from_slice(&p.y.to_le_bytes());
             out.extend_from_slice(&p.z.to_le_bytes());
             out.extend_from_slice(&[p.dir, p.w, p.h, p.variant]);
+        }
+        // Nether state: which world the player is in, where they came from, the
+        // Nether's edited chunks and every detached edit tagged by dimension.
+        out.push(if self.in_nether { 1 } else { 0 });
+        out.extend_from_slice(&self.return_pos.x.to_le_bytes());
+        out.extend_from_slice(&self.return_pos.y.to_le_bytes());
+        out.extend_from_slice(&self.return_pos.z.to_le_bytes());
+        let nether = if self.in_nether {
+            &self.world
+        } else {
+            &self.nether
+        };
+        let nether_modified: Vec<(&ChunkPos, &Chunk)> =
+            nether.chunks.iter().filter(|(_, c)| c.modified).collect();
+        out.extend_from_slice(&(nether_modified.len() as u32).to_le_bytes());
+        for (pos, chunk) in nether_modified {
+            let data = chunk.to_bytes();
+            out.extend_from_slice(&pos.0.to_le_bytes());
+            out.extend_from_slice(&pos.1.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&data);
+        }
+        out.extend_from_slice(&(self.detached_order.len() as u32).to_le_bytes());
+        for (dim, pos) in &self.detached_order {
+            if let Some(data) = self.detached.get(&(*dim, *pos)) {
+                out.push(*dim);
+                out.extend_from_slice(&pos.0.to_le_bytes());
+                out.extend_from_slice(&pos.1.to_le_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(data);
+            }
         }
         out
     }
@@ -4326,14 +4501,75 @@ impl Game {
                 }
             }
         }
+        if version >= 8 {
+            let in_nether = take(1)?[0] != 0;
+            game.return_pos.x = f32_at(take(4)?);
+            game.return_pos.y = f32_at(take(4)?);
+            game.return_pos.z = f32_at(take(4)?);
+            let n = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+            for _ in 0..n {
+                let cx = i32::from_le_bytes(take(4)?.try_into().ok()?);
+                let cz = i32::from_le_bytes(take(4)?.try_into().ok()?);
+                let len = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+                let blob = take(len)?;
+                if let Some(mut c) = Chunk::from_bytes(cx, cz, blob) {
+                    c.modified = true;
+                    game.nether.insert_chunk(c);
+                }
+            }
+            let n = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+            for _ in 0..n {
+                let dim = take(1)?[0];
+                let cx = i32::from_le_bytes(take(4)?.try_into().ok()?);
+                let cz = i32::from_le_bytes(take(4)?.try_into().ok()?);
+                let len = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+                let blob = take(len)?;
+                // A detached edit is a whole chunk body, so loading it straight
+                // into its world keeps the old behaviour: the block is there on
+                // the first look, not only after the chunk streams back in.
+                if let Some(mut c) = Chunk::from_bytes(cx, cz, blob) {
+                    c.modified = true;
+                    if dim == 1 {
+                        game.nether.insert_chunk(c);
+                    } else {
+                        game.world.insert_chunk(c);
+                    }
+                }
+            }
+            game.in_nether = in_nether;
+            if in_nether {
+                // The file stores the overworld first; the player is in the
+                // Nether, so make the Nether the active world again.
+                let over = std::mem::replace(
+                    &mut game.world,
+                    std::mem::replace(&mut game.nether, World::new(game.seed)),
+                );
+                game.overworld = over;
+            }
+        }
         // The save file holds block data only: both light channels have to be
         // rebuilt for every loaded chunk, or the world comes back pitch black.
-        let loaded: Vec<ChunkPos> = game.world.chunks.keys().copied().collect();
-        for pos in &loaded {
-            if let Some(c) = game.world.chunks.get_mut(pos) {
-                light::relight_chunk(c);
-                c.dirty = true;
-                c.dirty_sections = u32::MAX;
+        let nether_active = game.in_nether;
+        for (i, world) in [&mut game.world, &mut game.overworld, &mut game.nether]
+            .into_iter()
+            .enumerate()
+        {
+            let ambient = if (i == 0 && nether_active) || i == 2 {
+                NETHER_AMBIENT
+            } else {
+                0
+            };
+            let loaded: Vec<ChunkPos> = world.chunks.keys().copied().collect();
+            for pos in &loaded {
+                if let Some(c) = world.chunks.get_mut(pos) {
+                    if ambient > 0 {
+                        light::relight_chunk_ambient(c, ambient);
+                    } else {
+                        light::relight_chunk(c);
+                    }
+                    c.dirty = true;
+                    c.dirty_sections = u32::MAX;
+                }
             }
         }
         game.update_daylight();
@@ -4377,6 +4613,82 @@ mod tests {
         let y = g.player.body.pos.y;
         assert!(y > 40.0 && y < CHUNK_H as f32, "player at y={y}");
         assert!(g.world.get_block(8, (y as i32) - 1, 8) != b::AIR);
+    }
+
+    #[test]
+    fn a_portal_takes_the_player_into_generated_netherrack() {
+        let mut g = Game::new(5);
+        let y = g.world.spawn_y(8, 8).expect("spawn");
+        for dy in 0..=2 {
+            g.world.set_block(8, y + dy, 8, b::PORTAL);
+        }
+        g.world.set_block(8, y - 1, 8, b::OBSIDIAN);
+        g.player.body.pos = v3(8.5, y as f32, 8.5);
+        g.tick(&Input::default());
+        assert!(g.in_nether, "the portal did not enter the Nether");
+        let p = g.player.body.pos;
+        assert_eq!(
+            g.world.get_block(floor_i(p.x), CHUNK_H as i32 - 1, floor_i(p.z)),
+            b::BEDROCK,
+            "the Nether arrived without a roof"
+        );
+        let under = g.world.get_block(floor_i(p.x), floor_i(p.y) - 1, floor_i(p.z));
+        assert!(
+            matches!(under, b::NETHERRACK | b::SOUL_SAND | b::OBSIDIAN),
+            "player arrived over block {under}"
+        );
+        let sky = g.world.sky_light(floor_i(p.x), floor_i(p.y), floor_i(p.z));
+        assert!(sky >= NETHER_AMBIENT, "the Nether is pitch black: sky {sky}");
+    }
+
+    #[test]
+    fn nether_edits_and_the_return_trip_survive_a_save() {
+        let mut g = Game::new(11);
+        let sp = g.spawn;
+        let (x, z) = (floor_i(sp.x), floor_i(sp.z));
+        let y = floor_i(sp.y);
+        for dy in 0..=2 {
+            g.world.set_block(x, y + dy, z, b::PORTAL);
+        }
+        g.world.set_block(x, y - 1, z, b::OBSIDIAN);
+        g.player.body.pos = v3(x as f32 + 0.5, y as f32, z as f32 + 0.5);
+        g.tick(&Input::default());
+        assert!(g.in_nether);
+        let p = g.player.body.pos;
+        let (bx, by, bz) = (floor_i(p.x) + 3, floor_i(p.y), floor_i(p.z));
+        g.world.set_block(bx, by, bz, b::GLOWSTONE);
+        let mut h = Game::from_bytes(&g.to_bytes()).expect("save did not load");
+        assert!(h.in_nether, "the save forgot the Nether");
+        assert_eq!(
+            h.world.get_block(bx, by, bz),
+            b::GLOWSTONE,
+            "Nether edit lost in the save"
+        );
+        // Stand in the return portal at the landing site and come back out.
+        let q = h.player.body.pos;
+        let mut portal = None;
+        for dz in -3..=3 {
+            for dx in -3..=3 {
+                for dy in 0..=3 {
+                    let (x, yy, z) = (floor_i(q.x) + dx, floor_i(q.y) + dy, floor_i(q.z) + dz);
+                    if h.world.get_block(x, yy, z) == b::PORTAL {
+                        portal = Some((x, yy, z));
+                    }
+                }
+            }
+        }
+        let (px, py, pz) = portal.expect("no return portal in the Nether");
+        h.portal_cooldown = 0.0;
+        h.player.body.pos = v3(px as f32 + 0.5, py as f32, pz as f32 + 0.5);
+        h.tick(&Input::default());
+        assert!(!h.in_nether, "the return portal did not come back");
+        let r = h.player.body.pos;
+        assert!(
+            (r.x - (x as f32 + 0.5)).abs() < 2.5 && (r.z - (z as f32 + 0.5)).abs() < 2.5,
+            "returned to {} {}",
+            r.x,
+            r.z
+        );
     }
 
     #[test]
@@ -5030,7 +5342,7 @@ mod tests {
         // generating enough terrain to overflow it.
         let blob = vec![0u8; DETACHED_BUDGET / 3 + 1024];
         for i in 0..5 {
-            g.detach(ChunkPos(i, 0), blob.clone());
+            g.detach(0, ChunkPos(i, 0), blob.clone());
         }
         assert!(g.detached_bytes() <= DETACHED_BUDGET);
         assert!(g.detached_len() <= 2, "oldest entries should be evicted");
