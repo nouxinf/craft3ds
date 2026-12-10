@@ -926,6 +926,24 @@ mod tests {
     }
 
     #[test]
+    fn water_top_face_samples_the_water_tile() {
+        // Regression: the liquid pass reads these UVs straight into the atlas.
+        // If the top face ever samples another tile the lake loses the blue
+        // water colour and reads as a plain surface.
+        let w = flat_world(b::WATER);
+        let (_, trans) = build_section(&w, ChunkPos(0, 0), 0, 1.0);
+        assert!(trans.liquid, "water mesh not marked liquid");
+        let max_y = trans.verts.iter().map(|v| v.pos[1]).fold(f32::MIN, f32::max);
+        let top: Vec<_> = trans.verts.iter().filter(|v| v.pos[1] == max_y).collect();
+        assert!(top.len() >= 4, "water top face missing");
+        let px: Vec<f32> = top.iter().map(|v| v.uv[0] * 255.0).collect();
+        let py: Vec<f32> = top.iter().map(|v| v.uv[1] * 255.0).collect();
+        let (minx, maxx) = (px.iter().cloned().fold(f32::MAX, f32::min), px.iter().cloned().fold(f32::MIN, f32::max));
+        let (miny, maxy) = (py.iter().cloned().fold(f32::MAX, f32::min), py.iter().cloned().fold(f32::MIN, f32::max));
+        assert!(minx >= 240.0 && maxx <= 255.0 && miny >= 128.0 && maxy <= 143.0);
+    }
+
+    #[test]
     fn empty_section_is_empty() {
         let mut w = World::new(1);
         w.insert_chunk(Chunk::new(0, 0));

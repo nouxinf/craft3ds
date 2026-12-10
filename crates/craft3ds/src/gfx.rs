@@ -1342,8 +1342,14 @@ impl Gfx {
             self.terrain_state(true);
             let env = c3d::C3D_GetTexEnv(0);
             c3d::C3D_TexEnvInit(env);
-            c3d::C3D_TexEnvSrc(env, 3, ctru::GPU_TEXTURE0, ctru::GPU_CONSTANT, ctru::GPU_CONSTANT);
-            c3d::C3D_TexEnvFunc(env, 3, ctru::GPU_MODULATE);
+            // 1 = RGB, 2 = alpha. The colour keeps the atlas tile, but the
+            // alpha comes from the constant alone. Modulating both multiplied
+            // the water tile's own 0.6 alpha by the pass's 0.6 and left only
+            // 0.36 of blue, so lakes looked pale and washed out.
+            c3d::C3D_TexEnvSrc(env, 1, ctru::GPU_TEXTURE0, ctru::GPU_CONSTANT, 0);
+            c3d::C3D_TexEnvFunc(env, 1, ctru::GPU_MODULATE);
+            c3d::C3D_TexEnvSrc(env, 2, ctru::GPU_CONSTANT, 0, 0);
+            c3d::C3D_TexEnvFunc(env, 2, ctru::GPU_REPLACE);
             c3d::C3D_TexEnvColor(env, (0x99u32 << 24) | 0x00FF_FFFF);
             // Not the interface combiner any more: the next terrain draw has to
             // put its own TEV back, so mark the cache as something else.
