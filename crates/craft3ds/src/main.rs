@@ -1120,7 +1120,7 @@ impl App {
                 .map(|h| format!("{:.2}", (h.x as f32 - eye.x) * d.x + (h.y as f32 - eye.y) * d.y + (h.z as f32 - eye.z) * d.z))
                 .unwrap_or_else(|| "none".to_string());
             let mut stats_line = format!(
-                "fps {} sections {} drawn {} tris {} linear_kb {} sec_kb {} chunks {} dirty {} gen_ms {} mesh_ms {} tick_ms {} draw_ms {} frame_ms {} rebuilds {} fail {} fails {} use {} {} {} bk {} pl {} | pos {:.1} {:.1} {:.1} eye {:?} dir {:.2} {:.2} {:.2} sky {} light {} ground {} nether {} seed {} col {} hit {} hp {:.0} dead {} pad {} {} in {:.2} {:.2} vel {:.2} {:.2} {:.2} | {}",
+                "fps {} sections {} drawn {} tris {} linear_kb {} sec_kb {} chunks {} dirty {} gen_ms {} mesh_ms {} tick_ms {} draw_ms {} frame_ms {} rebuilds {} fail {} fails {} use {} {} {} bk {} pl {} | pos {:.1} {:.1} {:.1} eye {:?} dir {:.2} {:.2} {:.2} sky {} light {} ground {} nether {} end {} seed {} col {} hit {} hp {:.0} dead {} pad {} {} in {:.2} {:.2} vel {:.2} {:.2} {:.2} | {}",
                 self.fps as i32,
                 self.sections.len(),
                 st.sections,
@@ -1155,6 +1155,7 @@ impl App {
                 self.game.world.sky_light(p.x as i32, p.y as i32 + 1, p.z as i32),
                 self.game.player.on_ground,
                 self.game.in_nether,
+                self.game.in_end,
                 self.game.seed,
                 column,
                 hit,
@@ -1239,9 +1240,20 @@ impl App {
     /// memory the retention store uses.
     fn diag_line(&self) -> String {
         let p = self.game.player.body.pos;
+        let e = self.game.player.eye();
+        let eye_block = self.game.world.get_block(e.x as i32, e.y as i32, e.z as i32);
+        let dim = if self.game.in_end {
+            "end"
+        } else if self.game.in_nether {
+            "nether"
+        } else {
+            "over"
+        };
         format!(
-            "diag frame {} pos {:.2} {:.2} {:.2} chunks {} unloads {} reloads {} rlcoords {} detached {} detached_kb {} fails {} fails_total {} pend {} rebuilds {} mesh_ms {} cache_n {} cap_kb {} linear_kb {} sec_kb {}\n",
+            "diag frame {} dim {} eye_block {} pos {:.2} {:.2} {:.2} chunks {} unloads {} reloads {} rlcoords {} detached {} detached_kb {} fails {} fails_total {} pend {} rebuilds {} mesh_ms {} cache_n {} cap_kb {} linear_kb {} sec_kb {}\n",
             self.frames,
+            dim,
+            eye_block,
             p.x,
             p.y,
             p.z,
@@ -2218,6 +2230,11 @@ impl App {
     }
 
     fn sky_rgb(&self) -> [u8; 3] {
+        if self.game.in_end {
+            // The End has no sun: a fixed dark violet void, so the pale islands
+            // stand out at any time of day.
+            return [0x0c, 0x07, 0x1a];
+        }
         if self.game.in_nether {
             // No sky under the bedrock roof: the clear colour is the dim red
             // haze of a lava-lit cavern, not the overworld daylight blue.

@@ -1059,11 +1059,11 @@ impl WorldGen {
             };
             self.stronghold_room(chunk, base_x, base_z, ex, ez, 9, 9, sy, 5);
             if dir == 0 {
-                // A small end-portal room, framed in obsidian. The portal is
-                // decorative in this build; there is no End dimension yet.
+                // A small end-portal room, framed in obsidian. Stepping into
+                // the end portal takes the player to the End.
                 for dz in -1..=1 {
                     for dx in -1..=1 {
-                        struct_set(chunk, base_x, base_z, ex + 4 + dx, sy + 1, ez + 4 + dz, b::PORTAL);
+                        struct_set(chunk, base_x, base_z, ex + 4 + dx, sy + 1, ez + 4 + dz, b::END_PORTAL);
                     }
                 }
                 for dz in -2i32..=2 {
@@ -1776,7 +1776,7 @@ mod tests {
                                 b::STONE_BRICKS | b::MOSSY_STONE_BRICKS | b::CRACKED_STONE_BRICKS => {
                                     bricks += 1
                                 }
-                                b::PORTAL => portal += 1,
+                                b::END_PORTAL => portal += 1,
                                 b::IRON_BARS => bars += 1,
                                 _ => {}
                             }

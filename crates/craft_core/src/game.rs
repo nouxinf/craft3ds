@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::blocks::{self, b, Shape};
+use crate::end::{EndGen, END_TOP};
 use crate::fluids::{self, FluidChange};
 use crate::items::{self, Inventory, ItemKind, Stack, INVENTORY_SLOTS};
 use crate::light;
@@ -34,6 +35,9 @@ const NEIGHBOURS6: [(i32, i32, i32); 6] = [
 /// Floor light for the Nether, in the same 0..15 units as a torch. The roof
 /// cuts every sky ray, so without this a cavern away from lava is black.
 const NETHER_AMBIENT: u8 = 8;
+/// The End has no sky either, but its pale stone must still read without a
+/// torch: a brighter floor than the Nether, because nothing there glows.
+const END_AMBIENT: u8 = 11;
 
 pub const CHEST_SLOTS: usize = 27;
 /// Dispensers hold one row, like Beta 1.8's nine-slot barrel.
@@ -235,8 +239,11 @@ pub struct Game {
     overworld: World,
     /// The Nether while the player is in the overworld.
     nether: World,
+    /// The End while the player is somewhere else.
+    end: World,
     pub gen: WorldGen,
     nether_gen: NetherGen,
+    end_gen: EndGen,
     pub player: Player,
     pub entities: Vec<Entity>,
     pub inventory: Inventory,
@@ -305,8 +312,13 @@ pub struct Game {
     /// True while `world` is the Nether, so the renderer can use its own sky
     /// and the spawner its own mobs.
     pub in_nether: bool,
+    /// True while `world` is the End. The three dimensions take turns in
+    /// `world`; the other two wait in `overworld`/`nether`/`end`.
+    pub in_end: bool,
     /// Where the player stood when the portal took them in.
     return_pos: Vec3,
+    /// Where the stronghold portal put the player; the End exit returns here.
+    end_return_pos: Vec3,
     /// Short cooldown so the destination portal does not bounce them straight
     /// back.
     portal_cooldown: f32,
@@ -334,13 +346,17 @@ impl Game {
         let gen = WorldGen::new(seed);
         let world = World::new(seed);
         let nether = World::new(seed);
+        let end = World::new(seed);
         let nether_gen = NetherGen::new(seed);
+        let end_gen = EndGen::new(seed);
         let mut game = Game {
             world,
             overworld: World::new(seed),
             nether,
+            end,
             gen,
             nether_gen,
+            end_gen,
             player: Player::new(v3(8.0, 80.0, 8.0)),
             entities: Vec::new(),
             inventory: Inventory::default(),
@@ -383,7 +399,9 @@ impl Game {
             signs: HashMap::new(),
             plates_on: HashSet::new(),
             in_nether: false,
+            in_end: false,
             return_pos: v3(0.0, 0.0, 0.0),
+            end_return_pos: v3(0.0, 0.0, 0.0),
             portal_cooldown: 0.0,
             minecarts: Vec::new(),
             riding: None,
@@ -508,8 +526,9 @@ impl Game {
             self.reload_events += 1;
             self.reloaded.insert(pos);
         }
-        if self.in_nether {
-            light::relight_chunk_ambient(&mut chunk, NETHER_AMBIENT);
+        let ambient = self.ambient_light();
+        if ambient > 0 {
+            light::relight_chunk_ambient(&mut chunk, ambient);
         } else {
             light::relight_chunk(&mut chunk);
         }
@@ -606,18 +625,34 @@ impl Game {
         Some(blob)
     }
 
-    /// 0 = overworld, 1 = Nether. Used for the detached store and the save, so
-    /// the two worlds never trade edits at the same chunk coordinates.
+    /// 0 = overworld, 1 = Nether, 2 = End. Used for the detached store and the
+    /// save, so the three worlds never trade edits at the same chunk
+    /// coordinates.
     fn dim(&self) -> u8 {
-        if self.in_nether {
+        if self.in_end {
+            2
+        } else if self.in_nether {
             1
         } else {
             0
         }
     }
 
+    /// The light floor for the active world, or 0 for the overworld's sky.
+    fn ambient_light(&self) -> u8 {
+        if self.in_end {
+            END_AMBIENT
+        } else if self.in_nether {
+            NETHER_AMBIENT
+        } else {
+            0
+        }
+    }
+
     fn generate_terrain(&self, pos: ChunkPos) -> Chunk {
-        if self.in_nether {
+        if self.in_end {
+            self.end_gen.generate(pos.0, pos.1)
+        } else if self.in_nether {
             self.nether_gen.generate(pos.0, pos.1)
         } else {
             self.gen.generate(pos.0, pos.1)
@@ -1070,9 +1105,10 @@ impl Game {
         // of the chunk and of all four neighbours, forty meshes per block,
         // which is what made placing feel slow.
         let mut sections = band;
+        let ambient = self.ambient_light();
         if let Some(c) = self.world.chunks.get_mut(&pos) {
-            sections |= if self.in_nether {
-                light::relight_chunk_ambient(c, NETHER_AMBIENT)
+            sections |= if ambient > 0 {
+                light::relight_chunk_ambient(c, ambient)
             } else {
                 light::relight_chunk(c)
             };
@@ -1586,20 +1622,42 @@ impl Game {
             return;
         }
         let p = self.player.body.pos;
-        let in_portal = [
+        let mut in_end_portal = false;
+        let mut in_nether_portal = false;
+        for (x, y, z) in [
             (floor_i(p.x), floor_i(p.y + 0.5), floor_i(p.z)),
             (floor_i(p.x), floor_i(p.y + 1.6), floor_i(p.z)),
-        ]
-        .iter()
-        .any(|(x, y, z)| self.world.get_block(*x, *y, *z) == b::PORTAL);
-        if !in_portal {
+        ] {
+            match self.world.get_block(x, y, z) {
+                b::END_PORTAL => in_end_portal = true,
+                b::PORTAL => in_nether_portal = true,
+                _ => {}
+            }
+        }
+        if !in_end_portal && !in_nether_portal {
             return;
         }
-        self.portal_cooldown = 2.0;
-        if self.in_nether {
-            self.leave_nether();
+        if self.in_end {
+            // Only the exit portal works here; a Nether portal built in the
+            // End would otherwise be a second way home with no return point.
+            if !in_end_portal {
+                return;
+            }
+            self.portal_cooldown = 2.0;
+            self.leave_end();
+        } else if in_end_portal {
+            if self.in_nether {
+                return;
+            }
+            self.portal_cooldown = 2.0;
+            self.enter_end();
         } else {
-            self.enter_nether();
+            self.portal_cooldown = 2.0;
+            if self.in_nether {
+                self.leave_nether();
+            } else {
+                self.enter_nether();
+            }
         }
         self.player.body.vel = v3(0.0, 0.0, 0.0);
         self.dirty_save = true;
@@ -1609,6 +1667,9 @@ impl Game {
     /// (one Nether block per eight overworld blocks, as in Beta 1.8), and stand
     /// the player in front of a fresh portal.
     fn enter_nether(&mut self) {
+        if self.in_end {
+            return;
+        }
         self.return_pos = self.player.body.pos;
         self.park_world();
         let nether = std::mem::replace(&mut self.nether, World::new(self.seed));
@@ -1663,6 +1724,89 @@ impl Game {
         }
         self.player.body.pos = p;
         self.message("Returned from the Nether");
+    }
+
+    /// Park the overworld, load the End around the landing site on the central
+    /// island and build the exit portal there.
+    fn enter_end(&mut self) {
+        self.end_return_pos = self.player.body.pos;
+        self.park_world();
+        let end = std::mem::replace(&mut self.end, World::new(self.seed));
+        self.overworld = std::mem::replace(&mut self.world, end);
+        self.in_end = true;
+        self.in_nether = false;
+        self.entities.clear();
+        self.arrows.clear();
+        self.drops.clear();
+        self.xp_orbs.clear();
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                self.generate_chunk(ChunkPos(cx, cz));
+            }
+        }
+        self.build_end_arrival();
+        self.player.body.pos = v3(0.5, (END_TOP + 1) as f32, 0.5);
+        // Face the open island, not the exit portal, so the first view is the
+        // dimension and not a wall of starfield.
+        self.player.yaw = 0.0;
+        self.player.pitch = 0.0;
+        self.message("Entered the End");
+    }
+
+    fn leave_end(&mut self) {
+        self.park_world();
+        let over = std::mem::replace(&mut self.overworld, World::new(self.seed));
+        self.end = std::mem::replace(&mut self.world, over);
+        self.in_end = false;
+        self.in_nether = false;
+        self.entities.clear();
+        self.arrows.clear();
+        self.drops.clear();
+        self.xp_orbs.clear();
+        // The stronghold portal is where the player came in, so they would
+        // stand inside it on return. Step to the nearest free floor beside it
+        // or the exit would bounce them straight back.
+        let mut p = self.end_return_pos;
+        let (px, py, pz) = (floor_i(p.x), floor_i(p.y), floor_i(p.z));
+        'find: for r in 1..=3i32 {
+            for dz in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs().max(dz.abs()) != r {
+                        continue;
+                    }
+                    let (x, z) = (px + dx, pz + dz);
+                    if self.world.get_block(x, py, z) == b::AIR
+                        && self.world.get_block(x, py + 1, z) == b::AIR
+                        && blocks::def(self.world.get_block(x, py - 1, z)).solid
+                    {
+                        p = v3(x as f32 + 0.5, p.y, z as f32 + 0.5);
+                        break 'find;
+                    }
+                }
+            }
+        }
+        self.player.body.pos = p;
+        self.message("Returned from the End");
+    }
+
+    /// Level the arrival platform on the central island, then open the exit
+    /// portal three blocks in front of the landing spot. Farther away it stays
+    /// out of the first view and still takes a few steps to reach.
+    fn build_end_arrival(&mut self) {
+        let (x, y, z) = (0, END_TOP + 1, 0);
+        for dz in -2..=2 {
+            for dx in -2..=2 {
+                self.world.set_block(x + dx, y - 1, z + dz, b::OBSIDIAN);
+                for dy in 0..3 {
+                    self.world.set_block(x + dx, y + dy, z + dz, b::AIR);
+                }
+            }
+        }
+        self.world.set_block(x, y - 1, z + 3, b::OBSIDIAN);
+        for dy in 0..=1 {
+            self.world.set_block(x, y + dy, z + 3, b::END_PORTAL);
+        }
+        self.relight_at(x, y, z + 3);
     }
 
     /// Keep only the chunks around the player in the world being left. The
@@ -4111,12 +4255,15 @@ impl Game {
             // Hostiles need shade: either it is night, or the spot is covered or
             // lit only by torches, which is what Beta 1.8's spawn rules amount to.
             let dark_enough = block_light <= 7 && (sky < 8 || self.is_night());
-            if !dark_enough {
+            // The End is always dark; its ambient floor would fail the shade
+            // test and leave the islands empty.
+            if !dark_enough && !self.in_end {
                 return;
             }
-            // The Nether has its own hostiles: pigmen on every floor and the
-            // odd ghast over a cavern. The overworld keeps its four.
-            let kinds: &[MobKind] = if self.in_nether {
+            // Every dimension has its own hostiles. The End has endermen only.
+            let kinds: &[MobKind] = if self.in_end {
+                &[MobKind::Enderman]
+            } else if self.in_nether {
                 &[MobKind::ZombiePigman, MobKind::ZombiePigman, MobKind::Ghast]
             } else {
                 &[
@@ -4133,8 +4280,8 @@ impl Game {
             self.next_entity_id += 1;
             self.entities.push(e);
         } else {
-            // Nothing passive lives in the Nether.
-            if self.in_nether {
+            // Nothing passive lives in the Nether or the End.
+            if self.in_nether || self.in_end {
                 return;
             }
             // Passive mobs only spawn on lit grass in daylight.
@@ -4167,9 +4314,29 @@ impl Game {
         self.player.saturation = 5.0;
         self.player.dead = false;
         self.player.body.vel = Vec3::ZERO;
+        // Death in another dimension brings the player home: respawning at the
+        // overworld spawn point while still in the End would drop them into the
+        // void under the islands.
+        if self.in_nether || self.in_end {
+            self.park_world();
+            if self.in_end {
+                self.end = std::mem::replace(
+                    &mut self.world,
+                    std::mem::replace(&mut self.overworld, World::new(self.seed)),
+                );
+            } else {
+                self.nether = std::mem::replace(
+                    &mut self.world,
+                    std::mem::replace(&mut self.overworld, World::new(self.seed)),
+                );
+            }
+            self.in_nether = false;
+            self.in_end = false;
+        }
         let spawn = self.spawn;
         let x = floor_i(spawn.x);
         let z = floor_i(spawn.z);
+        self.generate_chunk(ChunkPos::from_block(x, z));
         let y = self.world.spawn_y(x, z).unwrap_or(SEA_LEVEL + 6);
         self.player.body.pos = v3(x as f32 + 0.5, y as f32, z as f32 + 0.5);
         // Clear nearby hostile mobs so the player is not spawn-killed.
@@ -4181,7 +4348,7 @@ impl Game {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"C3DS");
-        out.push(8); // format: dimension-tagged chunks and the Nether world
+        out.push(9); // format: adds the End, its return point and its chunks
         out.extend_from_slice(&self.seed.to_le_bytes());
         out.extend_from_slice(&self.time_of_day.to_le_bytes());
         out.extend_from_slice(&self.stats.blocks_broken.to_le_bytes());
@@ -4214,7 +4381,7 @@ impl Game {
         // written the same way, so walking away from a build does not delete it.
         // The first list is always the overworld, even when the save is made
         // in the Nether, so it loads into the same world on every version.
-        let overworld = if self.in_nether {
+        let overworld = if self.in_nether || self.in_end {
             &self.overworld
         } else {
             &self.world
@@ -4327,6 +4494,23 @@ impl Game {
                 out.extend_from_slice(&(data.len() as u32).to_le_bytes());
                 out.extend_from_slice(data);
             }
+        }
+        // End state: the dimension flag, the stronghold return point and the
+        // End's edited chunks. Version 8 files end before this block.
+        out.push(if self.in_end { 1 } else { 0 });
+        out.extend_from_slice(&self.end_return_pos.x.to_le_bytes());
+        out.extend_from_slice(&self.end_return_pos.y.to_le_bytes());
+        out.extend_from_slice(&self.end_return_pos.z.to_le_bytes());
+        let end = if self.in_end { &self.world } else { &self.end };
+        let end_modified: Vec<(&ChunkPos, &Chunk)> =
+            end.chunks.iter().filter(|(_, c)| c.modified).collect();
+        out.extend_from_slice(&(end_modified.len() as u32).to_le_bytes());
+        for (pos, chunk) in end_modified {
+            let data = chunk.to_bytes();
+            out.extend_from_slice(&pos.0.to_le_bytes());
+            out.extend_from_slice(&pos.1.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&data);
         }
         out
     }
@@ -4531,6 +4715,8 @@ impl Game {
                     c.modified = true;
                     if dim == 1 {
                         game.nether.insert_chunk(c);
+                    } else if dim == 2 {
+                        game.end.insert_chunk(c);
                     } else {
                         game.world.insert_chunk(c);
                     }
@@ -4547,15 +4733,50 @@ impl Game {
                 game.overworld = over;
             }
         }
+        if version >= 9 {
+            let in_end = take(1)?[0] != 0;
+            game.end_return_pos.x = f32_at(take(4)?);
+            game.end_return_pos.y = f32_at(take(4)?);
+            game.end_return_pos.z = f32_at(take(4)?);
+            let n = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+            for _ in 0..n {
+                let cx = i32::from_le_bytes(take(4)?.try_into().ok()?);
+                let cz = i32::from_le_bytes(take(4)?.try_into().ok()?);
+                let len = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+                let blob = take(len)?;
+                if let Some(mut c) = Chunk::from_bytes(cx, cz, blob) {
+                    c.modified = true;
+                    game.end.insert_chunk(c);
+                }
+            }
+            game.in_end = in_end;
+            if in_end {
+                // The file stores the overworld first; the player is in the
+                // End, so make it the active world again.
+                let over = std::mem::replace(
+                    &mut game.world,
+                    std::mem::replace(&mut game.end, World::new(game.seed)),
+                );
+                game.overworld = over;
+            }
+        }
         // The save file holds block data only: both light channels have to be
         // rebuilt for every loaded chunk, or the world comes back pitch black.
         let nether_active = game.in_nether;
-        for (i, world) in [&mut game.world, &mut game.overworld, &mut game.nether]
-            .into_iter()
-            .enumerate()
+        let end_active = game.in_end;
+        for (i, world) in [
+            &mut game.world,
+            &mut game.overworld,
+            &mut game.nether,
+            &mut game.end,
+        ]
+        .into_iter()
+        .enumerate()
         {
-            let ambient = if (i == 0 && nether_active) || i == 2 {
+            let ambient = if i == 2 || (i == 0 && nether_active) {
                 NETHER_AMBIENT
+            } else if i == 3 || (i == 0 && end_active) {
+                END_AMBIENT
             } else {
                 0
             };
@@ -4685,6 +4906,96 @@ mod tests {
         let r = h.player.body.pos;
         assert!(
             (r.x - (x as f32 + 0.5)).abs() < 2.5 && (r.z - (z as f32 + 0.5)).abs() < 2.5,
+            "returned to {} {}",
+            r.x,
+            r.z
+        );
+    }
+
+    #[test]
+    fn an_end_portal_takes_the_player_to_floating_end_stone() {
+        let mut g = Game::new(7);
+        let sp = g.spawn;
+        let (x, z) = (floor_i(sp.x), floor_i(sp.z));
+        let y = floor_i(sp.y);
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                g.world.set_block(x + dx, y, z + dz, b::END_PORTAL);
+            }
+        }
+        g.player.body.pos = v3(x as f32 + 0.5, y as f32, z as f32 + 0.5);
+        g.tick(&Input::default());
+        assert!(g.in_end, "the end portal did not enter the End");
+        let p = g.player.body.pos;
+        assert!(p.y > 60.0 && p.y < 80.0, "arrived at y={}", p.y);
+        assert_eq!(
+            g.world.get_block(0, END_TOP, 0),
+            b::OBSIDIAN,
+            "the arrival platform is missing"
+        );
+        let sky = g.world.sky_light(floor_i(p.x), floor_i(p.y), floor_i(p.z));
+        assert!(sky >= END_AMBIENT, "the End is pitch black: sky {sky}");
+        assert_eq!(g.world.get_block(0, 10, 0), b::AIR, "no void under the island");
+        // The island is under the platform, not a ground plane at y=0.
+        let mut stone = 0;
+        for z in 2..14 {
+            for x in 2..14 {
+                if matches!(
+                    g.world.get_block(x, END_TOP, z),
+                    b::END_STONE | b::OBSIDIAN
+                ) {
+                    stone += 1;
+                }
+            }
+        }
+        assert!(stone > 100, "only {stone} end stone blocks around the landing");
+    }
+
+    #[test]
+    fn end_edits_and_the_return_trip_survive_a_save() {
+        let mut g = Game::new(13);
+        let sp = g.spawn;
+        let (x, z) = (floor_i(sp.x), floor_i(sp.z));
+        let y = floor_i(sp.y);
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                g.world.set_block(x + dx, y, z + dz, b::END_PORTAL);
+            }
+        }
+        g.player.body.pos = v3(x as f32 + 0.5, y as f32, z as f32 + 0.5);
+        g.tick(&Input::default());
+        assert!(g.in_end);
+        let p = g.player.body.pos;
+        let (bx, by, bz) = (floor_i(p.x) + 3, floor_i(p.y) + 1, floor_i(p.z));
+        g.world.set_block(bx, by, bz, b::OBSIDIAN);
+        let mut h = Game::from_bytes(&g.to_bytes()).expect("save did not load");
+        assert!(h.in_end, "the save forgot the End");
+        assert_eq!(
+            h.world.get_block(bx, by, bz),
+            b::OBSIDIAN,
+            "End edit lost in the save"
+        );
+        // Stand in the exit portal on the arrival platform and come back.
+        let q = h.player.body.pos;
+        let mut portal = None;
+        for dz in -3..=3 {
+            for dx in -3..=3 {
+                for dy in 0..=3 {
+                    let (x, yy, z) = (floor_i(q.x) + dx, floor_i(q.y) + dy, floor_i(q.z) + dz);
+                    if h.world.get_block(x, yy, z) == b::END_PORTAL {
+                        portal = Some((x, yy, z));
+                    }
+                }
+            }
+        }
+        let (px, py, pz) = portal.expect("no exit portal in the End");
+        h.portal_cooldown = 0.0;
+        h.player.body.pos = v3(px as f32 + 0.5, py as f32, pz as f32 + 0.5);
+        h.tick(&Input::default());
+        assert!(!h.in_end, "the exit portal did not come back");
+        let r = h.player.body.pos;
+        assert!(
+            (r.x - (x as f32 + 0.5)).abs() < 3.5 && (r.z - (z as f32 + 0.5)).abs() < 3.5,
             "returned to {} {}",
             r.x,
             r.z

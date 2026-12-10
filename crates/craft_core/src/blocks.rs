@@ -165,6 +165,8 @@ tiles! {
     DISPENSER_TOP => "dispenser_top",
     RAIL_POWERED => "rail_powered",
     RAIL_DETECTOR => "rail_detector",
+    END_STONE => "end_stone",
+    END_PORTAL => "end_portal",
 }
 
 /// Item icons live in the same atlas, after the block tiles.
@@ -965,6 +967,8 @@ blocks! {
     DISPENSER { name: "dispenser", tex: [tile::DISPENSER_SIDE, tile::DISPENSER_SIDE, tile::DISPENSER_TOP, tile::DISPENSER_TOP, tile::DISPENSER_FRONT, tile::DISPENSER_SIDE], shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 3.5, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
     POWERED_RAIL { name: "powered_rail", tex: tex_all(tile::RAIL_POWERED), shape: Shape::Rail, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.7, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
     DETECTOR_RAIL { name: "detector_rail", tex: tex_all(tile::RAIL_DETECTOR), shape: Shape::Rail, solid: false, opaque: false, light: 0, filter: 1, cutout: true, replaceable: true, liquid: false, hardness: 0.7, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    END_STONE { name: "end_stone", tex: tex_all(tile::END_STONE), shape: Shape::Cube, solid: true, opaque: true, light: 0, filter: 15, cutout: false, replaceable: false, liquid: false, hardness: 3.0, tool: Tool::Pickaxe, drop: Drop::SelfBlock },
+    END_PORTAL { name: "end_portal", tex: tex_all(tile::END_PORTAL), shape: Shape::Cube, solid: false, opaque: false, light: 15, filter: 1, cutout: false, replaceable: false, liquid: false, hardness: -1.0, tool: Tool::None, drop: Drop::Nothing },
 }
 
 /// Any block a minecart can roll on.

@@ -375,6 +375,7 @@ fn palette_for(name: &str) -> Palette {
         "clay" => p(160, 165, 180),
         "netherrack" => p(110, 45, 45),
         "soul_sand" => p(85, 70, 55),
+        "end_stone" => p(219, 222, 158),
         "glowstone" => p(230, 200, 110),
         "obsidian" => p(30, 25, 50),
         "tnt_side" | "tnt_top" | "tnt_bottom" => p(200, 60, 50),
@@ -673,6 +674,21 @@ fn generate_tile(name: &str) -> Vec<u16> {
     if name.starts_with("item_") {
         return generate_icon(name, seed);
     }
+    if name == "end_portal" {
+        // A dark window onto the void with a scatter of stars, so it reads as
+        // a different portal from the purple Nether frame.
+        for y in 0..TILE_PX {
+            for x in 0..TILE_PX {
+                let star = hash(x, y, seed) % 29 == 0;
+                px[y * TILE_PX + x] = if star {
+                    rgba4444(196, 176, 255, 255)
+                } else {
+                    rgba4444(10, 7, 24, 255)
+                };
+            }
+        }
+        return px;
+    }
     if pal.alpha == 0 {
         return generate_plant(name, seed);
     }
@@ -738,7 +754,7 @@ fn generate_tile(name: &str) -> Vec<u16> {
                     }
                 }
                 "bedrock" | "stone" | "dirt" | "sand" | "gravel" | "obsidian" | "netherrack"
-                | "soul_sand" | "clay" | "snow" => {
+                | "soul_sand" | "end_stone" | "clay" | "snow" => {
                     if hash(x, y, seed) % 11 == 0 {
                         c = shade(c, -14.0);
                     }

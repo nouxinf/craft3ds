@@ -17,6 +17,7 @@
 
 pub mod blocks;
 pub mod cache;
+pub mod end;
 pub mod fluids;
 pub mod game;
 pub mod items;
